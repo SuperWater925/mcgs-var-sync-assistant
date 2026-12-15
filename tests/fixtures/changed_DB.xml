@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Document>
+  <Engineering version="V21" />
+  <DocumentInfo><ExportSetting>WithDefaults</ExportSetting></DocumentInfo>
+  <SW.Blocks.GlobalDB ID="0">
+    <AttributeList>
+      <Interface>
+        <Sections xmlns="http://www.siemens.com/automation/Openness/SW/Interface/v5">
+          <Section Name="Static">
+            <Member Name="温度设定" Datatype="Real">
+              <AttributeList>
+                <BooleanAttribute Name="ExternalAccessible" SystemDefined="true">true</BooleanAttribute>
+                <BooleanAttribute Name="ExternalVisible" SystemDefined="true">true</BooleanAttribute>
+                <BooleanAttribute Name="ExternalWritable" SystemDefined="true">true</BooleanAttribute>
+              </AttributeList>
+              <Address ByteOffset="0" BitOffset="0" />
+              <Comment>
+                <MultiLanguageText Lang="en-US">Zone 1 setpoint</MultiLanguageText>
+                <MultiLanguageText Lang="zh-CN">一区温度设定值</MultiLanguageText>
+              </Comment>
+            </Member>
+            <Member Name="新名称" Datatype="Int" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="true">
+              <Address ByteOffset="4" BitOffset="0" />
+              <Comment><MultiLanguageText Lang="zh-CN">循环次数</MultiLanguageText></Comment>
+            </Member>
+            <Member Name="类型项" Datatype="Real" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="true">
+              <Address ByteOffset="6" BitOffset="0" />
+            </Member>
+            <Member Name="可见项" Datatype="Bool" ExternalAccessible="true" ExternalVisible="false" ExternalWritable="true">
+              <Address ByteOffset="10" BitOffset="1" />
+            </Member>
+            <Member Name="锁定项" Datatype="Real" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="true">
+              <Address ByteOffset="12" BitOffset="0" />
+              <Comment><MultiLanguageText Lang="zh-CN">设定限幅</MultiLanguageText></Comment>
+            </Member>
+            <Member Name="权限项" Datatype="Int" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="false">
+              <Address ByteOffset="16" BitOffset="0" />
+            </Member>
+            <Member Name="温区" Datatype="Array[1..2] of &quot;UDT_温区&quot;" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="true">
+              <Address ByteOffset="18" BitOffset="0" />
+              <Subelement Path="2"><Address ByteOffset="4" BitOffset="0" /></Subelement>
+            </Member>
+            <Member Name="内部值" Datatype="Int" ExternalAccessible="false" ExternalVisible="true" ExternalWritable="true" />
+            <Member Name="批次号" Datatype="String[20]" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="false" />
+            <Member Name="新增项" Datatype="DInt" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="true">
+              <Address ByteOffset="52" BitOffset="0" />
+            </Member>
+          </Section>
+        </Sections>
+      </Interface>
+      <MemoryLayout>Standard</MemoryLayout>
+      <Name>DB_工艺</Name>
+      <Number>10</Number>
+    </AttributeList>
+  </SW.Blocks.GlobalDB>
+</Document>

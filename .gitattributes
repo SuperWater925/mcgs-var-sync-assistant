@@ -1,0 +1,2 @@
+# Preserve exact source, license and fixture bytes on Windows and in git archive.
+* -text

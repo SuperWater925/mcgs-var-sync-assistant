@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Document>
+  <Engineering version="V21" />
+  <DocumentInfo><ExportSetting>WithDefaults</ExportSetting></DocumentInfo>
+  <SW.Tags.PlcTagTable ID="0">
+    <AttributeList><Name>默认变量表</Name></AttributeList>
+    <ObjectList>
+      <SW.Tags.PlcTag ID="1" CompositionName="Tags">
+        <AttributeList><DataTypeName>Bool</DataTypeName><LogicalAddress>%I0.3</LogicalAddress><Name>启动</Name></AttributeList>
+        <ObjectList>
+          <MultilingualText ID="2" CompositionName="Comment">
+            <ObjectList>
+              <MultilingualTextItem ID="3" CompositionName="Items">
+                <AttributeList><Culture>zh-CN</Culture><Text>启动信号</Text></AttributeList>
+              </MultilingualTextItem>
+            </ObjectList>
+          </MultilingualText>
+        </ObjectList>
+      </SW.Tags.PlcTag>
+      <SW.Tags.PlcTag ID="4" CompositionName="Tags">
+        <AttributeList><DataTypeName>Int</DataTypeName><LogicalAddress>%MW4</LogicalAddress><Name>不可见</Name></AttributeList>
+      </SW.Tags.PlcTag>
+      <SW.Tags.PlcTag ID="5" CompositionName="Tags">
+        <AttributeList><DataTypeName>HW_DEVICE</DataTypeName><Name>硬件标识</Name></AttributeList>
+      </SW.Tags.PlcTag>
+      <SW.Tags.PlcTag ID="6" CompositionName="Tags">
+        <AttributeList><DataTypeName>Bool</DataTypeName><LogicalAddress>%M3.2</LogicalAddress><Name>缺少权限</Name></AttributeList>
+      </SW.Tags.PlcTag>
+    </ObjectList>
+  </SW.Tags.PlcTagTable>
+</Document>

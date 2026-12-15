@@ -1,0 +1,12 @@
+﻿变量名,数据类型,地址,读写,注释,分组,PLC厂商
+Enable,BOOL,DB10.DBX0.1,RW,总使能,炉区,西门子
+Status,BYTE,DB10.DBB2,只读,状态字节,炉区,Siemens
+Count,INT,DB10.DBW4,读写,产量,炉区,S7-300
+Temp,REAL,DB10.DBD8,R/W,"温度, 摄氏度",炉区,Siemens
+Ready,BOOL,%I0.0,,输入,IO,Siemens
+Lamp,BOOL,%Q1.2,,输出,IO,Siemens
+Alarm,BOOL,%M10.5,,报警,IO,Siemens
+SetPoint,WORD,VW100,,给定,Smart,S7-200 SMART
+Power,DINT,VD200,,功率,Smart,S7-200 SMART
+Mode,BYTE,MB12,,模式,Smart,S7-200 SMART
+Ticks,DWORD,MD20,,节拍,Smart,S7-200 SMART

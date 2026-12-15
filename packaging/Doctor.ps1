@@ -1,0 +1,351 @@
+﻿#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [switch]$Json,
+    [ValidateNotNullOrEmpty()][string]$ReportOut
+)
+
+Set-StrictMode -Version 1.0
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$programFiles64 = $env:ProgramW6432
+if (-not $programFiles64) { $programFiles64 = $env:ProgramFiles }
+$skill = $env:MCGS_ENGINEERING_ROOT
+if (-not $skill) {
+    $installed = Join-Path $HOME '.codex\skills\mcgs-engineering'
+    $repoBridge = Join-Path $root 'bridges\mcgs-engineering'
+    $skill = if ([IO.Directory]::Exists("$installed\scripts") -or -not [IO.Directory]::Exists("$repoBridge\scripts")) {
+        $installed
+    } else { $repoBridge }
+}
+if (-not [IO.Path]::IsPathRooted($skill)) { $skill = Join-Path $root $skill }
+$checks = [Collections.Generic.List[object]]::new()
+
+# 每项独立执行。缺少某个平台时保留其它平台和核心运行环境的检测结果。
+function Invoke-Diagnostic {
+    param([string]$Id, [string]$Name, [ValidateSet('WARN','FAIL')][string]$Severity,
+          [string]$Suggestion, [scriptblock]$Probe)
+    try {
+        $detail = & $Probe
+        $status = 'OK'
+        $Suggestion = ''
+    } catch {
+        $detail = $_.Exception.Message
+        $status = $Severity
+    }
+    $checks.Add([pscustomobject][ordered]@{
+        id = $Id; name = $Name; status = $status; detail = [string]$detail; suggestion = $Suggestion
+    })
+}
+
+function Assert-File([string]$Path) {
+    if (-not [IO.File]::Exists($Path) -or [IO.FileInfo]::new($Path).Length -eq 0) {
+        throw "文件不存在或为空 $Path"
+    }
+}
+
+function Assert-FileDigest([string]$Path, [string]$Expected) {
+    Assert-File $Path
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    if ($actual -ne $Expected) { throw "SHA-256 不符，实际为 $actual，文件 $Path" }
+}
+
+# 从同一份数据文件读取发行要求。损坏时仍保留其余检测项及 JSON 报告。
+$spec = $null
+$specError = '清单内容为空。'
+try {
+    $spec = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Portable-Requirements.psd1')
+} catch {
+    $specError = $_.Exception.Message
+}
+
+Invoke-Diagnostic engine 'Python 同步引擎' FAIL '请恢复 packaging\Portable-Requirements.psd1 及与该版本配套的完整 engine 目录。' {
+    if (-not $spec) { throw "无法加载发行清单。$specError" }
+    $modules = @($spec.RequiredEngineModules)
+    if ($modules.Count -lt 71 -or 'engine/cli.py' -cnotin $modules -or
+        'engine/bridge_paths.py' -cnotin $modules -or 'engine/adapters/hmi/G2SymbolProbe.cs' -cnotin $modules) {
+        throw '引擎清单缺少启动入口、桥接路径模块、G2 探针或其他运行依赖。'
+    }
+    if (@($modules | Sort-Object -Unique).Count -ne $modules.Count) { throw '发行清单包含重复的引擎路径。' }
+    $missing = @(foreach ($file in $modules) {
+        if ($file -notmatch '^engine/(?:[\w.-]+/)*[\w.-]+\.(py|cs)$' -or $file -match '/\.\.?/') {
+            throw "发行清单中存在无效的引擎路径 $file"
+        }
+        $path = Join-Path $root $file
+        if (-not [IO.File]::Exists($path) -or [IO.FileInfo]::new($path).Length -eq 0) { $file }
+    })
+    if ($missing.Count) { throw "引擎文件缺失或为空 $($missing -join '，')" }
+    $py = @($modules -cmatch '\.py$').Count
+    "已核对 $($modules.Count) 个必需源文件，其中 $py 个为 Python 模块。"
+}
+
+Invoke-Diagnostic python 'Python 与 sqlite3' FAIL '请将可用的 Python 3.11+ 加入 PATH，确认标准库包含 sqlite3。' {
+    $exe = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+    if ($exe -match '\\Microsoft\\WindowsApps\\python\.exe$') {
+        throw 'PATH 首项为 Windows 应用执行别名，为避免启动商店，未执行该别名。'
+    }
+    # 不加载用户站点、自定义启动代码或 pyc 缓存，只查询内存数据库。
+    $code = "import sys,sqlite3; print(sys.version.split()[0], sqlite3.connect(':memory:').execute('select sqlite_version()').fetchone()[0])"
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, ('-I -S -B -c "{0}"' -f $code))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        if (-not $child.WaitForExit(10000)) {
+            $child.Kill()
+            throw "解释器探测超过 10 秒 $exe"
+        }
+        $output = $stdout.GetAwaiter().GetResult().Trim()
+        if ($child.ExitCode -ne 0) { throw "Python 或 sqlite3 不可用 $exe $($stderr.GetAwaiter().GetResult().Trim())" }
+        if ($output -notmatch '^(\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+)$' -or [version]$Matches[1] -lt [version]'3.11') {
+            throw "需要 Python 3.11+ 和 sqlite3，检测到 $output $exe"
+        }
+        "Python $($Matches[1])，SQLite $($Matches[2])，$exe"
+    } finally { $child.Dispose() }
+}
+
+Invoke-Diagnostic desktopRuntime '.NET 8 Windows Desktop Runtime' FAIL '请安装 x64 版 .NET 8 Windows Desktop Runtime，检查 DOTNET_ROOT 设置。' {
+    $base = $env:DOTNET_ROOT_X64
+    if (-not $base) { $base = $env:DOTNET_ROOT }
+    if (-not $base) {
+        $base = Get-ItemPropertyValue 'HKLM:\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64' -Name InstallLocation -ErrorAction SilentlyContinue
+    }
+    if (-not $base) { $base = Join-Path $programFiles64 'dotnet' }
+    $desktop = Join-Path $base 'shared\Microsoft.WindowsDesktop.App'
+    $core = Join-Path $base 'shared\Microsoft.NETCore.App'
+    $versions = @(Get-ChildItem -LiteralPath $desktop -Directory -Filter '8.0.*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^8\.0\.\d+$' -and [IO.File]::Exists("$($_.FullName)\PresentationFramework.dll") } |
+        Sort-Object { [version]$_.Name } -Descending)
+    $runtime = @(Get-ChildItem -LiteralPath $core -Directory -Filter '8.0.*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^8\.0\.\d+$' -and [IO.File]::Exists("$($_.FullName)\coreclr.dll") })
+    if (-not $versions -or -not $runtime) { throw "$base 缺少 Microsoft.WindowsDesktop.App 8.0 或 Microsoft.NETCore.App 8.0。" }
+    $versions[0].FullName
+}
+
+Invoke-Diagnostic netFramework '.NET Framework 4.8' FAIL '请安装或启用 .NET Framework 4.8 或更高版本。' {
+    # https://learn.microsoft.com/dotnet/framework/install/how-to-determine-which-versions-are-installed
+    $release = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release
+    if ($release -lt 528040) { throw "Release $release 低于 4.8 要求。" }
+    $version = if ($release -ge 533320) { '4.8.1+' } else { '4.8' }
+    "$version，Release $release"
+}
+
+Invoke-Diagnostic skill 'mcgs-engineering' FAIL '请解压同版源码包，并将 MCGS_ENGINEERING_ROOT 指向其中的 bridges\mcgs-engineering 目录。' {
+    Assert-File "$skill\scripts\tia_manifest_model.py"
+    Assert-File "$skill\scripts\plc_export_tia_tags.py"
+    $skill
+}
+
+Invoke-Diagnostic turnkey 'Stu + Pro 整合包' WARN '请安装与技能配套的 1214pros7plus_online_delete_v2 整合包，核对 Codex 和 Gemini 两端的 turnkey-location.json、Stu 源码清单和业务引擎版本。' {
+    $expectedRelease = '1214pros7plus_online_delete_v2'
+    $stuHash = '29A367732DF11CF2EC843023C289E7D8EE16247F019E5CC69B79B2BF71584F8C'
+    $stuSource = '03640E3217D160C086E218867DF74C970D10BAC7B0EC0684CC166DA863CE9477'
+    $proHash = 'E71ADBB8104367A487E963AD05721738E10456DEA0702F374C4647A6CAB4BA83'
+    $locator = Join-Path $skill 'turnkey-location.json'
+    if (-not [IO.File]::Exists($locator)) {
+        throw '只有桥接源码或缺少本机整合包指针，无法验证在线工程能力。'
+    }
+    Assert-File $locator
+    $config = [IO.File]::ReadAllText($locator) | ConvertFrom-Json
+    $bundle = [string]$config.bundle_root
+    if ($bundle -notmatch '^[A-Za-z]:[\\/]') { throw "$locator 未指定本机整合包的绝对路径。" }
+    if ($config.schema -ne 1 -or $config.release -cne $expectedRelease -or $config.stu_engine_sha256 -ne $stuHash -or
+        $config.stu_engine_source_sha256 -ne $stuSource -or $config.packaged_engine_sha256 -ne $proHash) {
+        throw "技能指针版本 $($config.release) 或业务引擎摘要与 $expectedRelease 不匹配。"
+    }
+    # 引擎会同时读取默认双端指针和显式指定的技能根。不要用单端成功代表 v2 已就绪。
+    $pointer = $config | ConvertTo-Json -Depth 12 -Compress
+    $installs = @("$HOME\.codex\skills\mcgs-engineering", "$HOME\.gemini\config\skills\mcgs-engineering")
+    $peers = @($installs | Where-Object { [IO.File]::Exists((Join-Path $_ 'turnkey-location.json')) })
+    if ($skill -in $installs -or $peers.Count) { $peers = $installs }
+    foreach ($base in $peers) {
+        $peer = Join-Path $base 'turnkey-location.json'
+        Assert-File $peer
+        $peerInfo = [IO.File]::ReadAllText($peer) | ConvertFrom-Json
+        if (($peerInfo | ConvertTo-Json -Depth 12 -Compress) -cne $pointer) {
+            throw "Stu v2 技能指针不一致，请核对 $peer 和 $locator"
+        }
+    }
+    $manifest = Join-Path $bundle 'bundle.json'
+    Assert-File $manifest
+    $meta = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+    $families = @($meta.products | ForEach-Object { $_.family })
+    if ('stu' -notin $families -or 'pro' -notin $families -or -not $meta.business_engine -or -not $meta.business_engines.stu) {
+        throw "$manifest 缺少 Stu 或 Pro 的产品与业务引擎声明。"
+    }
+    if ($meta.release -ne $expectedRelease -or
+        $meta.business_engine.Replace('\','/') -ne 'engine/business/McgsEngineering.Portable.dll' -or
+        $meta.business_engines.stu.Replace('\','/') -ne 'engine/business/stu/McgsStuBusinessEngine.dll') {
+        throw "整合包 $manifest 的版本或业务引擎声明与 $expectedRelease 不匹配。"
+    }
+    Assert-FileDigest (Join-Path $bundle $meta.business_engine) $proHash
+    Assert-FileDigest (Join-Path $bundle $meta.business_engines.stu) $stuHash
+    # 按 Stu 的约定对排序后的 [文件名, 摘要] 数组求哈希，忽略清单缩进与行尾。
+    $stuManifest = Join-Path $bundle 'engine/business/stu/stu-engine-manifest.json'
+    Assert-File $stuManifest
+    $stu = [IO.File]::ReadAllText($stuManifest) | ConvertFrom-Json
+    if ($stu.family -cne 'stu' -or $stu.file -cne 'McgsStuBusinessEngine.dll' -or $stu.sha256 -ne $stuHash) {
+        throw "Stu v2 引擎声明不匹配 $stuManifest"
+    }
+    [string[]]$rows = @(foreach ($row in $stu.sources) {
+        ConvertTo-Json -InputObject @($row.file, $row.sha256) -Compress
+    })
+    [Array]::Sort($rows, [StringComparer]::Ordinal)
+    $bytes = [Text.Encoding]::UTF8.GetBytes(('[' + ($rows -join ',') + ']'))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') }
+    finally { $sha.Dispose() }
+    if ($actual -ne $stuSource) { throw "Stu v2 源码清单摘要不匹配 $stuManifest" }
+    $package = Join-Path $skill 'references\package-files.sha256.json'
+    Assert-FileDigest $package $meta.source_package_sha256
+    $files = ([IO.File]::ReadAllText($package) | ConvertFrom-Json).files
+    foreach ($name in 'run.ps1','scripts/turnkey.py','scripts/stu_native_client.py',
+        'scripts/stu_project_lifecycle.py','scripts/sync_plc_to_hmi_online.py') {
+        $record = @($files | Where-Object { $_.file -eq $name })
+        if ($record.Count -ne 1) { throw "技能清单缺少唯一记录 $name" }
+        Assert-FileDigest (Join-Path $skill $name) $record[0].sha256
+    }
+    "已核对 $expectedRelease 整合包指针、Stu v2 零关闭增删改及原地改名所需的引擎、Pro 长名引擎、源码清单和关键脚本。仅检查磁盘文件，未连接编辑器。$bundle"
+}
+
+# 对照采集器搜索路径，只读取程序集名称，不加载厂商代码，不枚举博图会话。
+function Find-PublicApi([int]$Major) {
+    $folders = @("$programFiles64\Siemens\Automation\Portal V$Major\PublicAPI\V$Major")
+    $key = "HKLM:\SOFTWARE\Siemens\Automation\Openness\$Major.0\PublicAPI"
+    if (Test-Path -LiteralPath $key) {
+        $keys = @(Get-Item -LiteralPath $key) + @(Get-ChildItem -LiteralPath $key -Recurse -Depth 2)
+        foreach ($item in $keys) {
+            if ($item.Name -match '\\net(?!48)\d') { continue }
+            foreach ($name in @('Siemens.Engineering.Base', 'Siemens.Engineering', 'Path', '')) {
+                $path = $item.GetValue($name) -as [string]
+                if (-not $path -or -not [IO.Path]::IsPathRooted($path)) { continue }
+                if ([IO.File]::Exists($path)) { $path = Split-Path -Parent $path }
+                $folders += $path
+            }
+        }
+    }
+    foreach ($folder in ($folders | Select-Object -Unique)) {
+        foreach ($dir in @("$folder\net48", $folder)) {
+            $dlls = @("$dir\Siemens.Engineering.dll")
+            if ([IO.File]::Exists("$dir\Siemens.Engineering.Base.dll") -and [IO.File]::Exists("$dir\Siemens.Engineering.Step7.dll")) {
+                $dlls = @("$dir\Siemens.Engineering.Base.dll", "$dir\Siemens.Engineering.Step7.dll")
+            }
+            $valid = $true
+            foreach ($dll in $dlls) {
+                try {
+                    if (-not [IO.File]::Exists($dll) -or [Reflection.AssemblyName]::GetAssemblyName($dll).Version.Major -ne $Major) {
+                        $valid = $false
+                    }
+                } catch { $valid = $false }
+            }
+            if ($valid) { return "V$Major $dir" }
+        }
+    }
+}
+
+Invoke-Diagnostic publicApi 'TIA PublicAPI V18–V21' WARN '如需在线采集，请安装目标工程对应版本的 Openness PublicAPI。已有导出可离线解析。' {
+    $versions = @(foreach ($major in 18..21) { Find-PublicApi $major })
+    if (-not $versions) { throw '未找到采集器可用的 V18–V21 net48 组件。' }
+    $versions -join '，'
+}
+
+Invoke-Diagnostic opennessGroup 'Siemens TIA Openness 本地组' WARN '如需连接博图，请由管理员核对当前账户的组成员资格。更改后重新登录。' {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $group = "$env:COMPUTERNAME\Siemens TIA Openness"
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (-not $principal.IsInRole($group)) { throw "当前登录令牌未包含 $group。" }
+        '当前登录令牌已包含此组。未检查采集器应用授权。'
+    } finally { $identity.Dispose() }
+}
+
+# 同时检查默认目录和卸载信息中的自定义目录，绝不执行卸载命令。
+$uninstall = 'Microsoft\Windows\CurrentVersion\Uninstall'
+$installed = @(Get-ItemProperty -Path "HKLM:\SOFTWARE\$uninstall\*", "HKLM:\SOFTWARE\WOW6432Node\$uninstall\*", "HKCU:\SOFTWARE\$uninstall\*" -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match 'McgsStu|McgsPro|iFA Evolution' })
+$products = @(
+    @{ id='mcgsStu'; name='McgsStu'; dir='McgsStu'; exe='Program\McgsSetStu.exe' }
+    @{ id='mcgsPro'; name='McgsPro'; dir='McgsPro'; exe='Program\McgsSetPro.exe' }
+    @{ id='ifa'; name='iFA Evolution'; dir='Inovance\iFA Evolution'; exe='Bin\iFA.exe' }
+)
+foreach ($product in $products) {
+    Invoke-Diagnostic $product.id $product.name WARN "使用此平台前请确认 $($product.name) 已安装且可读取 $($product.exe)。" {
+        $programFiles32 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+        $roots = @("$env:SystemDrive\$($product.dir)", "$programFiles64\$($product.dir)", "$programFiles32\$($product.dir)")
+        foreach ($record in $installed) {
+            if ($record.DisplayName -notlike "*$($product.name)*") { continue }
+            if ($record.InstallLocation) { $roots += $record.InstallLocation }
+            if ($record.UninstallString -match '^"?(.+?)\\Program\\') { $roots += $Matches[1] }
+        }
+        foreach ($dir in ($roots | Select-Object -Unique)) {
+            $exe = [IO.Path]::Combine($dir, $product.exe)
+            if ([IO.File]::Exists($exe)) { return $exe }
+        }
+        throw "未在默认位置或安装记录中找到 $($product.exe)。"
+    }
+}
+
+Invoke-Diagnostic port '127.0.0.1:18765' WARN '请核对监听服务。健康的已有引擎可以复用，其他服务占用时可用启动参数 -Port 指定空闲端口。' {
+    $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    $bound = @($listeners | Where-Object { $_.Port -eq 18765 -and $_.Address.ToString() -in '127.0.0.1','0.0.0.0','::' })
+    if ($bound) { throw "检测到监听 $($bound -join '，')，未连接服务。" }
+    '未发现本机 TCP 监听。'
+}
+
+Invoke-Diagnostic collector 'TiaOpennessCollector.exe' FAIL '请恢复发行包内已定版的采集器及其配置文件。不要把 Siemens DLL 复制到输出目录。' {
+    $dir = Join-Path $root 'collectors\TiaOpennessCollector\bin\Release\net48'
+    $exe = Join-Path $dir 'TiaOpennessCollector.exe'
+    Assert-File $exe
+    Assert-File "$exe.config"
+    $vendor = @(Get-ChildItem -LiteralPath $dir -File -Force -Recurse -Filter 'Siemens.*.dll')
+    if ($vendor) { throw "输出目录存在厂商 DLL $($vendor.Name -join '，')" }
+    if (-not $spec) { throw "无法加载发行清单。$specError" }
+    Assert-FileDigest $exe $spec.CollectorSha256
+    "输出目录及子目录无 Siemens DLL，SHA-256 $($spec.CollectorSha256)"
+}
+
+Invoke-Diagnostic app 'PlcMcgsSync.App.exe' FAIL '请恢复完整的 WPF Release 目录，包括 EXE、DLL、deps.json 和 runtimeconfig.json。' {
+    $base = Join-Path $root 'app\PlcMcgsSync.App\bin\Release\net8.0-windows\PlcMcgsSync.App'
+    foreach ($suffix in '.exe','.dll','.deps.json','.runtimeconfig.json') { Assert-File "$base$suffix" }
+    foreach ($suffix in '.deps.json','.runtimeconfig.json') { $null = [IO.File]::ReadAllText("$base$suffix") | ConvertFrom-Json }
+    if (-not $spec) { throw "无法加载发行清单。$specError" }
+    Assert-FileDigest "$base.exe" $spec.AppExeSha256
+    Assert-FileDigest "$base.dll" $spec.AppSha256
+    "$base.exe，EXE SHA-256 $($spec.AppExeSha256)，DLL SHA-256 $($spec.AppSha256)"
+}
+
+$summary = [ordered]@{ OK = 0; WARN = 0; FAIL = 0 }
+foreach ($check in $checks) { $summary[$check.status]++ }
+$result = [ordered]@{
+    schema = 'PlcMcgsSync.Doctor/v1'
+    generatedUtc = [DateTime]::UtcNow.ToString('o')
+    root = $root
+    ok = $summary.FAIL -eq 0
+    summary = $summary
+    checks = $checks
+}
+if ($Json -or $ReportOut) { $output = $result | ConvertTo-Json -Depth 5 }
+if ($ReportOut) {
+    $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportOut)
+    if ([IO.Path]::GetExtension($target) -ne '.json') { throw '请将 -ReportOut 指向 .json 报告文件。' }
+    if ([IO.File]::Exists($target)) {
+        $old = [IO.File]::ReadAllText($target) | ConvertFrom-Json
+        if ($old.schema -ne $result.schema) { throw "拒绝覆盖非 Doctor 报告文件 $target" }
+    }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    [IO.File]::WriteAllText($target, $output, [Text.UTF8Encoding]::new($false))
+}
+if ($Json) { Write-Output $output }
+else {
+    foreach ($check in $checks) {
+        Write-Output ("[{0}] {1}  {2}" -f $check.status, $check.name, $check.detail)
+        if ($check.suggestion) { Write-Output "    建议  $($check.suggestion)" }
+    }
+    Write-Output "合计  OK $($summary.OK)  WARN $($summary.WARN)  FAIL $($summary.FAIL)"
+}
+if (-not $result.ok) { exit 1 }
+exit 0

@@ -1,0 +1,57 @@
+{
+  "schema": "mcgs-portable-build/v1",
+  "source_manifest_sha256": "a105299430a3d350425bf3d8362931eedf55c655c93e40e2bdf140a5dd7d7940",
+  "reference_modules": {
+    "editor": {
+      "basename": "McgsSetPro.exe"
+    },
+    "mfc": {
+      "basename": "MFC110u.DLL"
+    },
+    "common": {
+      "basename": "common.dll"
+    },
+    "msvcr110.dll": {
+      "basename": "msvcr110.DLL"
+    },
+    "qt5core.dll": {
+      "basename": "Qt5Core.dll"
+    },
+    "msvcp110.dll": {
+      "basename": "msvcp110.DLL"
+    },
+    "h5u_modbustcp.ui": {
+      "basename": "H5U_MODBUSTCP.ui"
+    },
+    "mcgsiot.ui": {
+      "basename": "McgsIoT.ui"
+    },
+    "monidevdrv.ui": {
+      "basename": "monidevdrv.ui"
+    },
+    "drawmulbtn.dll": {
+      "basename": "drawmulbtn.dll"
+    },
+    "alarmscrollbar.ui": {
+      "basename": "AlarmScrollBar.ui"
+    },
+    "xypicture.ui": {
+      "basename": "XYPicture.ui"
+    },
+    "alarmtableview.ui": {
+      "basename": "AlarmTableView.ui"
+    },
+    "drawrecipe.ui": {
+      "basename": "DrawRecipe.ui"
+    },
+    "drawsliderfill.dll": {
+      "basename": "drawsliderfill.dll"
+    },
+    "qt5gui.dll": {
+      "basename": "Qt5Gui.dll"
+    },
+    "qt5svg.dll": {
+      "basename": "Qt5Svg.dll"
+    }
+  }
+}

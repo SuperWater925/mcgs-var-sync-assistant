@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201">
+  <fileHeader companyName="Example" productName="iFA" productVersion="1" creationDateTime="2026-01-01T00:00:00"/>
+  <contentHeader name="FreeTagFixture">
+    <coordinateInfo><fbd><scaling x="1" y="1"/></fbd><ld><scaling x="1" y="1"/></ld><sfc><scaling x="1" y="1"/></sfc></coordinateInfo>
+  </contentHeader>
+  <types><dataTypes/><pous/></types>
+  <instances><configurations/></instances>
+  <addData>
+    <data name="http://www.3s-software.com/plcopenxml/gvl" handleUnknown="implementation">
+      <globalVars name="触摸屏保持">
+        <variable name="启动">
+          <type><BOOL/></type>
+          <addData><data name="http://www.3s-software.com/plcopenxml/attributes" handleUnknown="implementation">
+            <Attributes><attribute name="symbol" value="readwrite"/></Attributes>
+          </data></addData>
+        </variable>
+        <variable name="温度">
+          <type><REAL/></type>
+          <addData><data name="http://www.3s-software.com/plcopenxml/attributes" handleUnknown="implementation">
+            <Attributes><attribute name="symbol" value="readonly"/></Attributes>
+          </data></addData>
+          <documentation><xhtml xmlns="http://www.w3.org/1999/xhtml">实测温度</xhtml></documentation>
+        </variable>
+        <variable name="批次">
+          <type><string length="12"/></type>
+          <addData><data name="http://www.3s-software.com/plcopenxml/attributes" handleUnknown="implementation">
+            <Attributes><attribute name="symbol" value="readwrite"/></Attributes>
+          </data></addData>
+        </variable>
+        <variable name="温区">
+          <type><array><dimension lower="1" upper="2"/><baseType><INT/></baseType></array></type>
+          <addData><data name="http://www.3s-software.com/plcopenxml/attributes" handleUnknown="implementation">
+            <Attributes><attribute name="symbol" value="readwrite"/></Attributes>
+          </data></addData>
+        </variable>
+        <variable name="未发布"><type><BOOL/></type></variable>
+      </globalVars>
+    </data>
+    <data name="http://www.3s-software.com/plcopenxml/gvl" handleUnknown="implementation">
+      <globalVars name="点动">
+        <variable name="写命令">
+          <type><BOOL/></type>
+          <addData><data name="http://www.3s-software.com/plcopenxml/attributes" handleUnknown="implementation">
+            <Attributes><attribute name="symbol" value="writeonly"/></Attributes>
+          </data></addData>
+        </variable>
+      </globalVars>
+    </data>
+  </addData>
+</project>

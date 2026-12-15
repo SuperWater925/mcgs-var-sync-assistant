@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Document>
+  <Engineering version="V21" />
+  <DocumentInfo><ExportSetting>WithDefaults</ExportSetting></DocumentInfo>
+  <SW.Types.PlcStruct ID="0">
+    <AttributeList>
+      <Interface>
+        <Sections xmlns="http://www.siemens.com/automation/Openness/SW/Interface/v5">
+          <Section Name="None">
+            <Member Name="温度" Datatype="Real" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="false">
+              <Address ByteOffset="0" BitOffset="0" />
+              <Comment><MultiLanguageText Lang="zh-CN">实测温度</MultiLanguageText></Comment>
+            </Member>
+          </Section>
+        </Sections>
+      </Interface>
+      <Name>UDT_温区</Name>
+    </AttributeList>
+  </SW.Types.PlcStruct>
+</Document>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Symbolconfiguration>
+  <Header>
+    <ProjectInfo name="plc" devicename="PLC_1" appname="Application" codeId="00000000-0000-0000-0000-000000000000" dataId="00000000-0000-0000-0000-000000000000" identity="00000000-0000-0000-0000-000000000000" buildMode="0" version="1.4.0.0" />
+  </Header>
+  <TypeList>
+    <TypeSimple name="T_BOOL" size="1" iecname="BOOL" typeclass="Bool" />
+    <TypeSimple name="T_REAL" size="4" iecname="REAL" typeclass="Real" />
+    <TypeSimple name="T_STRING12" size="13" iecname="STRING(12)" typeclass="String" />
+    <TypeSimple name="T_INT" size="2" iecname="INT" typeclass="Int" />
+    <TypeArray name="T_ARRAY__1__2__OF__INT" size="4" iecname="ARRAY [1..2] OF INT" typeclass="Array" basetype="T_INT">
+      <ArrayDim minrange="1" maxrange="2" />
+    </TypeArray>
+  </TypeList>
+  <NodeList>
+    <Node name="Application">
+      <Node name="触摸屏保持">
+        <Node name="启动" type="T_BOOL" access="readwrite" offset="0" />
+        <Node name="温度" type="T_REAL" access="readonly" offset="0" />
+        <Node name="批次" type="T_STRING12" access="readwrite" offset="0" />
+        <Node name="温区" type="T_ARRAY__1__2__OF__INT" access="readwrite" offset="0" />
+      </Node>
+      <Node name="点动">
+        <Node name="写命令" type="T_BOOL" access="writeonly" offset="0" />
+      </Node>
+    </Node>
+  </NodeList>
+</Symbolconfiguration>

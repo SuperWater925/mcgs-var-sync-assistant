@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <ApplicationIcon>Sync.ico</ApplicationIcon>
+    <RootNamespace>PlcMcgsSync.App</RootNamespace>
+    <Product>MCGS 变量同步助手</Product>
+    <Description>PLC 与 MCGS 工程绑定、差异审核和快照管理</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Sync.ico" />
+  </ItemGroup>
+</Project>

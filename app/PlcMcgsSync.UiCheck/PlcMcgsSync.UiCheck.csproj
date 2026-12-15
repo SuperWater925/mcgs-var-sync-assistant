@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../PlcMcgsSync.App/*.xaml" LogicalName="%(Filename)%(Extension)" />
+    <!-- Inspect call sites as text only. Do not compile or execute desktop code here. -->
+    <EmbeddedResource Include="../PlcMcgsSync.App/MainWindow.xaml.cs;../PlcMcgsSync.App/MainWindow.Events.cs;../PlcMcgsSync.App/MainWindow.Operations.cs"
+                      LogicalName="%(Filename)%(Extension)" WithCulture="false" />
+    <EmbeddedResource Include="../PlcMcgsSync.App/BindingWindow.xaml.cs;../PlcMcgsSync.App/DiffPanel.xaml.cs"
+                      LogicalName="%(Filename)%(Extension)" WithCulture="false" />
+    <EmbeddedResource Include="../PlcMcgsSync.App/TrayService.cs" LogicalName="TrayService.cs" WithCulture="false" />
+    <EmbeddedResource Include="../PlcMcgsSync.App/DesktopPrompts.cs" LogicalName="DesktopPrompts.cs" WithCulture="false" />
+  </ItemGroup>
+</Project>

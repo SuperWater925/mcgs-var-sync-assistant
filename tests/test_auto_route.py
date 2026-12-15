@@ -1,0 +1,324 @@
+"""Route discovery tests never enumerate running editors or invoke a live CLI."""
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from engine.adapters.hmi import auto_route as route, readonly_inventory as inventory
+from engine.adapters.hmi.mcgs_pro_bridge import ProBridge
+from engine.adapters.hmi.mcgs_stu_bridge import _skill_root
+from engine.core.hmi_reference_scanner import VariableReferenceReport
+from engine.core.reconciler import ReconcileAction, reconcile
+from engine.ir.models import BindingConfig, CanonicalTagIR
+
+
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.project = self.root / "现场.MCS"
+        self.project.write_bytes(b"test target")
+        self.binding = BindingConfig(hmi_project_path=str(self.project))
+        self.processes = self.enterContext(patch.object(route, "_stu_processes", return_value={}))
+        self.transport, self.owner_query = route._ps, route._peer_has_handle
+        self.cli = self.enterContext(patch.object(route, "_ps", side_effect=self.receipt))
+        self.pro = self.enterContext(patch.object(ProBridge, "from_binding"))
+        self.release = self.enterContext(patch.object(route, "_released", return_value=True))
+        self.peer = self.enterContext(patch.object(route, "_peer_has_handle", return_value=False))
+        self.opened = {}
+
+    def connect(self, pid, path, created=1234):
+        self.opened[pid] = path
+        self.processes.return_value[pid] = created
+
+    def receipt(self, work, cli, *args):
+        self.assertTrue(Path(work).is_relative_to(self.root))
+        if cli == "turnkey":
+            pid = int(args[4])
+            self.assertEqual(args, ("prepare-online", "--family", "stu", "--pid", str(pid), "--no-download"))
+            return dict(status="connected", family="stu", project_written=False,
+                        target=dict(pid=pid, creation_filetime=self.processes.return_value[pid],
+                                    editor=str(self.root / "McgsSetStu.exe")))
+        self.assertEqual(cli, "native-engineering")
+        self.assertEqual(args[:3], ("--family", "stu", "--connection"))
+        self.assertEqual(args[4:8], ("inspect", "--project", str(self.project), "--id"))
+        target = json.loads(Path(args[3]).read_bytes())["target"]
+        actual = str(self.opened[target["pid"]])
+        return dict(op="inspect", engine_family="McgsStu", ok=True, read_only=True,
+                    process_id=target["pid"], creation_filetime=target["creation_filetime"],
+                    project_path=actual, application_project_path=actual, request_id=args[-1])
+
+    def resolve(self, **changes):
+        return route.resolve_route(replace(self.binding, **changes), self.root)
+
+    def test_auto_uses_file_when_closed_online_rejects_and_offline_never_attaches(self):
+        self.assertEqual(self.resolve().hmi_mode, "offline_mcs")
+        with self.assertRaisesRegex(ValueError, "打开"):
+            self.resolve(hmi_mode="online_stu")
+        self.processes.reset_mock()
+        self.assertEqual(self.resolve(hmi_mode="offline_mcs").hmi_mode, "offline_mcs")
+        self.processes.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_lock_sidecar_and_actual_share_violation_block_offline_routes(self):
+        sidecar = self.project.with_suffix(".ldb")
+        sidecar.write_bytes(b"existing lock")
+        for mode in ("auto", "offline_mcs"):
+            with self.assertRaisesRegex(ValueError, route._BUSY):
+                self.resolve(hmi_mode=mode)
+        self.assertEqual(sidecar.read_bytes(), b"existing lock")
+        self.release.assert_not_called()
+        sidecar.unlink()
+        self.release.return_value = False
+        with self.assertRaisesRegex(ValueError, "占用"):
+            self.resolve()
+        if sys.platform == "win32":
+            from engine.adapters.hmi.mcgs_stu_bridge import _released
+            self.release.side_effect = _released
+            with self.project.open("rb"), self.assertRaisesRegex(ValueError, "占用"):
+                self.resolve(hmi_mode="offline_mcs")
+            self.assertEqual(self.resolve(hmi_mode="offline_mcs").hmi_mode, "offline_mcs")
+
+    def test_exact_open_project_preferred_over_sidecar_and_cache_revalidated(self):
+        self.project.with_suffix(".ldb").touch()
+        self.connect(41, self.root / "别的.MCS")
+        self.connect(42, self.project)
+        auto = self.resolve()
+        self.assertEqual(auto.hmi_mode, "online_stu")
+        connection = auto.hmi_options["connection"]
+        self.assertEqual(json.loads(Path(connection).read_bytes())["target"]["pid"], 42)
+        self.assertEqual(self.binding.hmi_options, {})
+        self.cli.reset_mock()
+        second = self.resolve(hmi_mode="online_stu")
+        self.assertEqual(second.hmi_options["connection"], connection)
+        self.assertEqual([c.args[1] for c in self.cli.call_args_list], ["native-engineering"])
+        self.assertEqual(self.cli.call_args.args[5], connection)
+        self.peer.assert_called_once_with(self.project, {41})
+        self.opened[42] = self.root / "切换工程.MCS"
+        with self.assertRaisesRegex(ValueError, "占用"):
+            self.resolve()
+        self.release.assert_not_called()
+
+    def test_same_run_pinned_reuse_never_dispatches_another_tool(self):
+        self.connect(20, self.root / "无工程.MCS")
+        self.connect(42, self.project)
+        chosen = self.resolve()
+        path = Path(chosen.hmi_options["connection"])
+        data = path.read_bytes()
+        digest = sha256(data).hexdigest()
+        self.cli.reset_mock()
+        checked = route.verify_stu_reuse(chosen, self.root, digest)
+        self.assertIs(checked, chosen)
+        path.write_bytes(data + b"\n")
+        for sha in (digest, sha256(path.read_bytes()).hexdigest()):
+            with self.assertRaisesRegex(ValueError, "身份变化"):
+                route.verify_stu_reuse(chosen, self.root, sha)
+        path.write_bytes(data)
+        self.peer.return_value = True
+        with self.assertRaisesRegex(ValueError, "其他实例"):
+            route.verify_stu_reuse(chosen, self.root, digest)
+        self.peer.return_value = False
+        self.connect(11, self.project)
+        with self.assertRaisesRegex(ValueError, "其他实例"):
+            route.verify_stu_reuse(chosen, self.root, digest)
+        del self.processes.return_value[11]
+        self.connect(42, self.project, created=3456)
+        with self.assertRaisesRegex(ValueError, "身份变化"):
+            route.verify_stu_reuse(chosen, self.root, digest)
+        self.cli.assert_not_called()
+
+    def test_changed_roster_or_new_project_handle_forces_duplicate_check(self):
+        self.connect(40, self.root / "其他.MCS")
+        self.connect(42, self.project)
+        self.resolve()
+        self.opened[40] = self.project
+        self.peer.return_value = True
+        self.cli.reset_mock()
+        with self.assertRaisesRegex(ValueError, "多个"):
+            self.resolve()
+        ids = [json.loads(Path(call.args[5]).read_bytes())["target"]["pid"] for call in self.cli.call_args_list]
+        self.assertEqual(ids, [42, 40])
+        self.peer.return_value = False
+        self.opened[40] = self.root / "其他.MCS"
+        self.resolve()
+        self.connect(43, self.project)
+        with self.assertRaisesRegex(ValueError, "多个"):
+            self.resolve()
+
+    def test_inspect_in_isolated_python_without_powershell(self):
+        args = ("native-engineering", "--family", "stu", "--connection", str(self.root / "c.json"),
+                "inspect", "--project", str(self.project), "--id", "inspect-000")
+        with patch.object(route, "run_json", return_value={"ok": True}) as run, \
+                patch.object(route, "_prepare_ps", side_effect=AssertionError("pwsh")):
+            self.assertEqual(self.transport(self.root, *args), {"ok": True})
+        argv = run.call_args.args[0]
+        self.assertEqual(run.call_args.kwargs["cwd"], self.root)
+        self.assertEqual(argv[:5], [sys.executable, "-I", "-B", "-X", "utf8"])
+        self.assertEqual(argv[-len(args):], list(args))
+        self.assertFalse(any(Path(part).name in ("pwsh", "pwsh.exe") for part in argv))
+
+    def test_empty_instance_fails_once_then_target_is_probed_first(self):
+        self.connect(20, "")
+        self.connect(42, self.project)
+        inspected = []
+
+        def cli(work, command, *args):
+            if command == "native-engineering":
+                pid = json.loads(Path(args[3]).read_bytes())["target"]["pid"]
+                inspected.append(pid)
+                if pid == 20:
+                    raise RuntimeError("未打开工程")
+            return self.receipt(work, command, *args)
+
+        self.cli.side_effect = cli
+        self.resolve()
+        self.resolve()
+        self.assertEqual(inspected, [20, 42, 42])
+
+    def test_file_ownership_query_checks_only_isolated_copy(self):
+        self.assertFalse(self.owner_query(self.project, set()))
+        with self.project.open("rb"):
+            self.assertTrue(self.owner_query(self.project, {os.getpid()}))
+            if sys.platform == "win32":
+                self.assertFalse(self.owner_query(self.project, {0x7fffffff}))
+
+    def test_explicit_connection_is_pinned_to_process_start_and_project(self):
+        self.connect(41, self.project)
+        connection = self.resolve().hmi_options
+        self.cli.reset_mock()
+        self.assertEqual(self.resolve(hmi_options=connection).hmi_mode, "online_stu")
+        self.cli.assert_called_once()
+        self.connect(41, self.project, created=999)
+        self.cli.reset_mock()
+        with self.assertRaisesRegex(ValueError, "打开"):
+            self.resolve(hmi_options=connection, hmi_mode="online_stu")
+        self.cli.assert_not_called()
+        self.assertNotEqual(self.resolve().hmi_options, connection)
+
+    def test_two_confirmed_instances_block_rather_than_choose_first(self):
+        self.connect(21, self.project)
+        self.connect(22, self.project)
+        with self.assertRaisesRegex(ValueError, "多个"):
+            self.resolve()
+        self.release.assert_not_called()
+
+    def test_unverified_inspect_receipts_never_select_online(self):
+        self.connect(21, self.project)
+        for bad in (dict(request_id="other"), dict(ok=False), dict(read_only=False),
+                    dict(process_id=22), dict(creation_filetime=8), dict(application_project_path=""),
+                    dict(native_outcome_unknown=True), dict(write_attempted=True)):
+            def invalid(*args):
+                report = self.receipt(*args)
+                return dict(report, **bad) if report.get("op") == "inspect" else report
+            self.cli.side_effect = invalid
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "打开"):
+                self.resolve(hmi_mode="online_stu")
+
+    def test_pro_scope_native_identity_and_offline_fallback(self):
+        project = self.root / "现场.MCP"
+        project.write_bytes(b"Pro")
+        self.binding = BindingConfig(hmi_platform="mcgs_pro", hmi_project_path=str(project))
+        self.assertEqual(self.resolve().hmi_mode, "offline_mcp")
+        with self.assertRaisesRegex(ValueError, "打开"):
+            self.resolve(hmi_mode="online_pro")
+        self.pro.assert_not_called()
+        scope = self.root / "p.scope.json"
+        scope.write_text("{}")
+        conn = self.root / "pro.json"
+        target = dict(pid=33, creation_filetime=555, editor=str(self.root / "McgsSetPro.exe"))
+        conn.write_text(json.dumps(dict(family="pro", status="connected", target=target,
+                                        scope_config=str(scope), scope_sha256="a" * 64)))
+        opts = {"connection": str(conn)}
+        self.pro.return_value.editor = dict(process_id=33, creation_filetime=555)
+        self.assertEqual(self.resolve(hmi_options=opts).hmi_mode, "online_pro")
+        self.pro.return_value.catalog.assert_called_once()
+        self.pro.return_value.editor["creation_filetime"] += 1
+        with self.assertRaisesRegex(ValueError, "PID"):
+            self.resolve(hmi_options=opts, hmi_mode="online_pro")
+        project.with_suffix(".ldb").touch()
+        with self.assertRaisesRegex(ValueError, "占用"):
+            self.resolve(hmi_options=opts)
+
+    def test_invalid_target_and_readonly_driver_never_discover_processes(self):
+        for changes in (dict(hmi_project_path=r"\\server\public\p.MCS"), dict(plc_platform="tabular_plc"),
+                        dict(hmi_project_path=str(self.root / "missing.MCS"))):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                self.resolve(**changes)
+        self.processes.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_installed_argparse_definitions_accept_both_commands_without_dispatch(self):
+        scripts = _skill_root() / "scripts"
+        if not (scripts / "turnkey.py").is_file():
+            # The command/receipt tests above also cover machines without the optional skill.
+            return
+        self.connect(31, self.project)
+        self.resolve()
+        # Compile only argument declarations. Neither CLI entry point is called.
+        code = """
+import ast, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import turnkey, stu_native_client
+for module, argv in [(turnkey, sys.argv[2:8]), (stu_native_client, sys.argv[8:])]:
+    source = Path(module.__file__).read_text(encoding='utf-8-sig')
+    main = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+    end = next(i for i, n in enumerate(main.body) if isinstance(n, ast.Assign)
+               and isinstance(n.value, ast.Call) and getattr(n.value.func, 'attr', '') == 'parse_args')
+    ns = vars(module).copy()
+    exec(compile(ast.Module(body=main.body[:end], type_ignores=[]), module.__file__, 'exec'), ns)
+    ns['parser'].parse_args(argv)
+"""
+        prepare, inspect = self.cli.call_args_list
+        subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(scripts),
+                        *prepare.args[2:], *inspect.args[4:]], cwd=self.root, check=True, timeout=10,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.binding = BindingConfig(plc_platform="tabular_plc", hmi_driver="modbus_tcp")
+        entry = dict(path="40001", name="温度", kind=2, obj_id=17, bound=1, rw_dir=None)
+        self.row = dict(name="设备0", ui_path="Modbus_TCP.ui", count=1, channels=[entry],
+                        status=dict(name="", path="状态"))
+        self.proof = VariableReferenceReport("温度", 17, False, ("设备0:40001",), ("画面1",), False)
+        self.raw = dict(rows=[self.row], references={"温度": self.proof},
+                        objects=[dict(name="温度", obj_id=17, kind=2, comment="数据")])
+        self.enterContext(patch.object(inventory, "_read_copy", return_value=(None, None, None, self.raw)))
+
+    def test_unique_address_matches_tag_without_inferring_from_alias(self):
+        tag = CanonicalTagIR(canonical_key="tabular_plc::modbus::Temp@40001:", platform="tabular_plc",
+                             symbolic_path="Temp", logical_address="40001", mcgs_kind=2)
+        channels, variables, refs = inventory.read_inventory(self.binding, plc_tags=[tag])
+        ch, = channels
+        self.assertEqual((ch.hmi_channel_path, ch.symbolic_path, ch.hmi_var_id), ("40001", "Temp", 17))
+        self.assertEqual(ch.references, ["画面1"])
+        self.assertEqual(variables[0].bound_channels, ("40001",))
+        result = reconcile([tag], channels, variables, refs)
+        self.assertEqual(result.items[0].action, ReconcileAction.MATCHED)
+        second = replace(tag, canonical_key="tabular_plc::modbus::Temp2@40001:", symbolic_path="Temp2")
+        ambiguous = inventory.read_inventory(self.binding, plc_tags=[tag, second])[0][0]
+        self.assertEqual(ambiguous.canonical_key, "")
+
+    def test_invalid_driver_or_incomplete_inventory_raises(self):
+        with self.assertRaisesRegex(ValueError, "驱动不匹配"):
+            inventory.read_inventory(replace(self.binding, hmi_driver="xinje_plc"))
+        self.row["count"] = 2
+        with self.assertRaisesRegex(ValueError, "通道清单"):
+            inventory.read_inventory(self.binding)
+        self.raw["references"].clear()
+        with self.assertRaisesRegex(ValueError, "ObjData"):
+            inventory.read_inventory(self.binding)
+
+    def test_codesys_symbolic_channels_preserve_iec_path(self):
+        self.row["ui_path"] = "OPCUAClient.ui"
+        self.row["channels"][0]["path"] = "GVL.Temp"
+        b = replace(self.binding, plc_platform="codesys_plcopen", hmi_driver="auto")
+        channels, _, refs = inventory.read_inventory(b)
+        self.assertEqual(channels[0].canonical_key, "codesys_plcopen::GVL.Temp")
+        self.assertFalse(refs["温度"].scan_complete)

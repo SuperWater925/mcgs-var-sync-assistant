@@ -1,0 +1,260 @@
+<UserControl x:Class="PlcMcgsSync.App.DiffPanel" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="VisibleIf"/>
+        <SolidColorBrush x:Key="ReferenceInk" Color="#98500A"/>
+        <Style x:Key="CellText" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="NoWrap"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            <Setter Property="ToolTip" Value="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="ReviewCheck" TargetType="CheckBox">
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="VerticalAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <!-- The transparent surface is the hit target, not just the 20px tick. -->
+                        <Grid x:Name="HitArea" Background="Transparent" SnapsToDevicePixels="True">
+                            <Border x:Name="Box" Width="20" Height="20" CornerRadius="5" Background="White"
+                                    BorderThickness="1.5" BorderBrush="#869CAD" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                            <Path x:Name="Mark" Data="M 0 5 L 4 9 L 12 0" Stroke="White" StrokeThickness="2"
+                                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed"/>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="HitArea" Property="Background" Value="#E4F4F0"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="HitArea" Property="Background" Value="#D5EFE9"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="{StaticResource Accent}"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                                <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="{x:Null}">
+                                <Setter TargetName="Box" Property="Background" Value="{StaticResource Accent}"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                                <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Mark" Property="Data" Value="M 0 0 H 10"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Box" Property="Background" Value="#EFF3F5"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="#CAD4DD"/>
+                                <Setter Property="Cursor" Value="Arrow"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="PickCell" TargetType="DataGridCell">
+            <EventSetter Event="PreviewMouseLeftButtonDown" Handler="PickCellPressed"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="DataGridCell">
+                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="PickHeader" TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+        </Style>
+        <Style x:Key="QuickAction" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="Padding" Value="13,0"/>
+            <Setter Property="Margin" Value="0,0,7,0"/>
+        </Style>
+    </UserControl.Resources>
+    <Border Style="{StaticResource Card}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Grid Margin="16,8">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <DockPanel>
+                    <ContentControl x:Name="PlanMode" DockPanel.Dock="Right" ContentTemplate="{StaticResource ExecutionTemplate}" Margin="12,0,0,0"/>
+                    <TextBlock x:Name="Info" DockPanel.Dock="Right" Style="{StaticResource Sub}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                    <TextBlock x:Name="TitleText" Style="{StaticResource Heading}" TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+                </DockPanel>
+                <DockPanel Grid.Row="1" Margin="0,6,0,0" LastChildFill="False">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="PickAll" Content="全选" Click="SelectAllVisible" Style="{StaticResource QuickAction}"
+                                FontWeight="SemiBold" Foreground="{StaticResource Accent}" Background="#E9F6F2" BorderBrush="#B4DDD2"
+                                ToolTip="选中当前列表中所有可同步的变量，也包括画面或脚本正在使用的变量"/>
+                        <Button x:Name="PickSafe" Content="仅选可自动同步项" Click="SelectSafe" Style="{StaticResource QuickAction}"
+                                ToolTip="只选中当前列表中可以自动同步的变量，取消其他勾选"/>
+                        <Button x:Name="ClearSelection" Content="清空" Click="ClearChecked" Style="{StaticResource QuickAction}"
+                                ToolTip="取消所有勾选"/>
+                        <Border Width="1" Background="{StaticResource Rule}" Margin="7,4,14,4"/>
+                        <ComboBox x:Name="Tier" SelectionChanged="FilterChanged" Width="146" Height="32" FontSize="13"
+                                  SelectedIndex="0" ToolTip="按处理方式筛选">
+                            <ComboBoxItem>全部变更</ComboBoxItem>
+                            <ComboBoxItem>需手动选择</ComboBoxItem>
+                            <ComboBoxItem>可自动同步</ComboBoxItem>
+                            <ComboBoxItem>已拦截</ComboBoxItem>
+                            <ComboBoxItem>画面或脚本在用</ComboBoxItem>
+                        </ComboBox>
+                        <ComboBox x:Name="ActionFilter" SelectionChanged="FilterChanged" Width="154" Height="32" FontSize="13" Margin="8,0,0,0"
+                                  DisplayMemberPath="Value" SelectedValuePath="Key" ToolTip="按修改内容筛选"/>
+                    </StackPanel>
+                    <Button x:Name="Export" DockPanel.Dock="Right" Content="导出对比结果" Margin="8,0,0,0"
+                            Style="{StaticResource QuickAction}" Click="ExportReport"
+                            ToolTip="导出全部对比结果，包括筛选隐藏和未勾选的变量"/>
+                </DockPanel>
+            </Grid>
+            <!-- Flat view, no frozen columns. The six widths fit the smallest supported viewport. -->
+            <DataGrid Grid.Row="1" x:Name="ItemsGrid" FrozenColumnCount="0" CanUserSortColumns="False"
+                      CanUserReorderColumns="False" CanUserResizeColumns="False" EnableColumnVirtualization="False"
+                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                      RowHeight="58" MinRowHeight="58" ColumnHeaderHeight="40" HeadersVisibility="Column"
+                      PreviewKeyDown="GridKeyDown" SelectionChanged="SelectReference">
+                <DataGrid.Columns>
+                    <DataGridTemplateColumn Width="52" MinWidth="52" MaxWidth="52" CellStyle="{StaticResource PickCell}"
+                                            HeaderStyle="{StaticResource PickHeader}">
+                        <DataGridTemplateColumn.Header>
+                            <CheckBox x:Name="HeaderCheck" Style="{StaticResource ReviewCheck}" Click="ToggleAllVisible" MinWidth="48" MinHeight="36"
+                                      AutomationProperties.Name="全选或取消当前可选变量" ToolTip="全选或取消当前列表中可同步的变量，包括画面或脚本正在使用的变量"/>
+                        </DataGridTemplateColumn.Header>
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <CheckBox x:Name="RowCheck" Style="{StaticResource ReviewCheck}" IsEnabled="{Binding Available}"
+                                          MinWidth="48" MinHeight="48"
+                                          IsChecked="{Binding Selected,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}"
+                                          Click="SelectCheckedRow" ToolTip="{Binding Impact}" ToolTipService.ShowOnDisabled="True"
+                                          AutomationProperties.Name="{Binding Path}"/>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTemplateColumn Header="修改内容" Width="116" MinWidth="116" MaxWidth="116">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <Border CornerRadius="11" Padding="8,3" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                        Background="{Binding Tint}" ToolTip="{Binding ActionName}">
+                                    <TextBlock Text="{Binding ShortAction}" TextWrapping="Wrap" TextAlignment="Center" Foreground="{Binding Color}" FontSize="12" FontWeight="SemiBold"/>
+                                </Border>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTemplateColumn Header="PLC 变量" Width="1.35*" MinWidth="186">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Path}" Style="{StaticResource CellText}" FontWeight="SemiBold"/>
+                                    <TextBlock Text="{Binding ShortSummary}" Margin="0,3,0,0" Foreground="{StaticResource Muted}" FontSize="12">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock" BasedOn="{StaticResource CellText}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Rename}" Value="True">
+                                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                    <ComboBox Margin="0,2,0,0" FontSize="12" Height="24" Padding="6,0" IsEnabled="{Binding CanChangeRename}"
+                                              ItemsSource="{Binding Modes}" DisplayMemberPath="Value" SelectedValuePath="Key"
+                                              SelectedValue="{Binding RenameMode,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}"
+                                              Visibility="{Binding Rename,Converter={StaticResource VisibleIf}}"
+                                              AutomationProperties.Name="改名方式" ToolTip="{Binding RenameDescription}"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTemplateColumn Header="触摸屏变量名" Width="1.15*" MinWidth="150">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <DockPanel VerticalAlignment="Center">
+                                    <Path DockPanel.Dock="Right" Visibility="{Binding Item.AliasLocked,Converter={StaticResource VisibleIf}}"
+                                          Margin="6,0,1,0" VerticalAlignment="Center" Data="M 1 6 H 11 V 14 H 1 Z M 3 6 V 4 A 3 3 0 0 1 9 4 V 6 M 6 9 V 11"
+                                          Stroke="{StaticResource Muted}" StrokeThickness="1.5" StrokeLineJoin="Round" ToolTip="名称已锁定"/>
+                                    <TextBlock Text="{Binding Item.HmiVarName}" Style="{StaticResource CellText}"
+                                               FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"/>
+                                </DockPanel>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                    <DataGridTextColumn Header="类型" Width="0.62*" MinWidth="110" Binding="{Binding Type}" ElementStyle="{StaticResource CellText}"/>
+                    <DataGridTemplateColumn Header="画面使用情况" Width="0.95*" MinWidth="208">
+                        <DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate>
+                                <Border Background="{Binding StatusTint}" CornerRadius="11" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                        Padding="8,3" ToolTip="{Binding Impact}">
+                                    <TextBlock Text="{Binding StatusLabel}" Foreground="{Binding StatusInk}"
+                                               FontSize="12" TextTrimming="CharacterEllipsis"/>
+                                </Border>
+                            </DataTemplate>
+                        </DataGridTemplateColumn.CellTemplate>
+                    </DataGridTemplateColumn>
+                </DataGrid.Columns>
+            </DataGrid>
+            <TextBlock Grid.Row="1" x:Name="Empty" Margin="0,35,0,0" IsHitTestVisible="False"
+                       Foreground="{StaticResource Muted}" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+            <Border Grid.Row="2" x:Name="ReferencePanel" Background="#F7F9FB" Visibility="Collapsed"
+                    BorderBrush="{StaticResource Rule}" BorderThickness="0,1,0,0">
+                <StackPanel>
+                    <ToggleButton x:Name="DetailToggle" Height="32" Cursor="Hand" HorizontalContentAlignment="Stretch"
+                                  AutomationProperties.Name="展开或收起变量详情">
+                        <ToggleButton.Template>
+                            <ControlTemplate TargetType="ToggleButton">
+                                <Border x:Name="Line" Background="Transparent" Padding="16,0">
+                                    <DockPanel>
+                                        <Path x:Name="Arrow" Data="M 0 0 L 4 4 L 8 0" Stroke="{StaticResource Muted}"
+                                              StrokeThickness="1.5" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                                        <TextBlock Text="详情" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" Margin="0,0,12,0"/>
+                                        <ContentPresenter VerticalAlignment="Center"/>
+                                    </DockPanel>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsChecked" Value="True">
+                                        <Setter TargetName="Arrow" Property="Data" Value="M 0 4 L 4 0 L 8 4"/>
+                                    </Trigger>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Line" Property="Background" Value="#ECF2F6"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </ToggleButton.Template>
+                        <TextBlock x:Name="DetailSummary" Style="{StaticResource CellText}" FontSize="12"
+                                   Text="{Binding DetailText}"/>
+                    </ToggleButton>
+                    <ScrollViewer x:Name="ReferenceScroll" MaxHeight="78" VerticalScrollBarVisibility="Auto"
+                                  Visibility="{Binding IsChecked,ElementName=DetailToggle,Converter={StaticResource VisibleIf}}">
+                        <TextBlock x:Name="ReferenceLines" Margin="16,1,16,9" TextWrapping="Wrap" FontSize="12" LineHeight="19"/>
+                    </ScrollViewer>
+                </StackPanel>
+            </Border>
+            <Border Grid.Row="3" BorderBrush="{StaticResource Rule}" BorderThickness="0,1,0,0" Padding="16,6">
+                <DockPanel>
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" Margin="12,0,0,0">
+                        <Button x:Name="DryButton" Content="写入前检查" ToolTip="检查已选变量，保留工程原样" Click="Submit" Margin="0,0,8,0"/>
+                        <Button x:Name="ApplyButton" Content="同步已选变量" Style="{StaticResource PrimaryButton}" Click="Submit"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                        <DockPanel>
+                            <TextBlock x:Name="Counts" FontWeight="SemiBold" Style="{StaticResource CellText}"/>
+                            <TextBlock x:Name="ForceWarning" Foreground="{StaticResource ReferenceInk}" FontWeight="SemiBold"
+                                       Margin="12,0,0,0" Visibility="Collapsed" Style="{StaticResource CellText}"/>
+                        </DockPanel>
+                        <TextBlock x:Name="Receipt" Style="{StaticResource Sub}" TextWrapping="NoWrap" Margin="0,3,0,0"
+                                   ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </Grid>
+    </Border>
+</UserControl>

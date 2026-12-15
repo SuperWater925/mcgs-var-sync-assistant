@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+namespace PlcMcgsSync.App;
+
+public partial class MainWindow : Window
+{
+    private readonly HttpClient _http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromMinutes(5) };
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly CancellationTokenSource _session = new();
+    private readonly EngineApiClient _api;
+    private readonly StartupOptions _options;
+    private readonly UiSettings _settings = new();
+    private readonly string? _engineRoot = StartupOptions.FindEngineRoot();
+    private readonly EventPoller _poller = new();
+    private readonly IDesktopPrompts _prompts;
+    private readonly List<string> _diagnosticMessages = [];
+    private string _diagnosticSummary = "";
+    private TrayService? _tray;
+    private (string Binding, string Run)? _notice;
+    private DateTimeOffset _connectedAt;
+    private bool _busy, _polling, _connected, _exit, _initializing = true;
+    private CancellationToken Token => _session.Token;
+    private BindingRow? Current => Projects.SelectedItem as BindingRow;
+
+    internal MainWindow(StartupOptions options, IDesktopPrompts prompts)
+    {
+        _options = options;
+        _http.BaseAddress = _options.Endpoint;
+        _prompts = prompts;
+        _api = new EngineApiClient(_http);
+        InitializeComponent();
+        ShowNotificationSetting(_settings.SystemNotificationsEnabled);
+        ShowAlwaysOnTop(_settings.AlwaysOnTop);
+        _settings.NotificationsChanged += ShowNotificationSetting;
+        _settings.AlwaysOnTopChanged += ShowAlwaysOnTop;
+        Activated += (_, _) => RefreshWindowSettings();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        Review.Requested += SubmitReview;
+        _timer.Tick += async (_, _) =>
+        {
+            _settings.Refresh();
+            await Poll();
+        };
+        // Also support a window created directly by a host. Tray startup never needs Loaded.
+        Loaded += async (_, _) => await StartSessionAsync();
+        Closing += HideToTray;
+        Closed += (_, _) =>
+        {
+            _timer.Stop();
+            _settings.NotificationsChanged -= ShowNotificationSetting;
+            _settings.AlwaysOnTopChanged -= ShowAlwaysOnTop;
+            _session.Cancel();
+            _session.Dispose();
+            _tray?.Dispose();
+            _http.Dispose();
+        };
+    }
+
+    private void ShowNotificationSetting(bool enabled) => SystemNotifications.IsChecked = enabled;
+
+    private void ToggleSystemNotifications(object sender, RoutedEventArgs e) =>
+        _settings.SystemNotificationsEnabled = SystemNotifications.IsChecked == true;
+
+    private void ToggleAlwaysOnTop(object sender, RoutedEventArgs e) =>
+        _settings.AlwaysOnTop = AlwaysOnTop.IsChecked == true;
+
+    private void ShowAlwaysOnTop(bool enabled)
+    {
+        AlwaysOnTop.IsChecked = enabled;
+        Topmost = enabled;
+    }
+
+    private void RefreshWindowSettings()
+    {
+        _settings.Refresh();
+        if (Topmost != _settings.AlwaysOnTop) ShowAlwaysOnTop(_settings.AlwaysOnTop);
+    }
+
+    internal async Task StartSessionAsync()
+    {
+        if (_tray != null || _exit) return;
+        _tray = new TrayService(_settings, Open, ScanAll, Exit);
+        _initializing = false;
+        await Run(LoadSource, "正在连接本地服务…");
+        if (!_exit) _timer.Start();
+    }
+
+    private async void Open()
+    {
+        RefreshWindowSettings();
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        await OpenNotice();
+    }
+
+    private void Exit()
+    {
+        if (_busy)
+        {
+            const string message = "请在当前操作完成后退出。";
+            Note(message);
+            _tray?.Notify("操作尚未完成", message);
+            return;
+        }
+        _exit = true;
+        System.Windows.Application.Current.Shutdown();
+    }
+
+    private void HideToTray(object? sender, CancelEventArgs e)
+    {
+        if (_exit || _tray == null) return;
+        e.Cancel = true;
+        Hide();
+    }
+
+    private static void ShowMessage(TextBlock target, string text)
+    {
+        target.Text = Display.SingleLine(text);
+        target.ToolTip = text;
+    }
+
+    private void Note(string text, bool warning = false)
+    {
+        ShowMessage(Status, text);
+        Status.Foreground = (Brush)FindResource(warning ? "Danger" : "Ink");
+    }
+
+    private void RecordActivity(string text, bool warning = false)
+    {
+        ShowMessage(Activity, text);
+        Note(text, warning);
+    }
+
+    // Keep the original service messages available across health refreshes, in memory only.
+    internal void RecordDiagnostic(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message) || _diagnosticMessages.FirstOrDefault() == message) return;
+        _diagnosticMessages.Remove(message);
+        _diagnosticMessages.Insert(0, message);
+        if (_diagnosticMessages.Count > 8) _diagnosticMessages.RemoveAt(8);
+        RefreshDiagnostics();
+    }
+
+    private void RefreshDiagnostics()
+    {
+        string text = _diagnosticSummary;
+        if (_diagnosticMessages.Count != 0)
+            text += "\n最近的原始信息\n" + string.Join("\n", _diagnosticMessages);
+        if (Diagnostics.Text != text) Diagnostics.Text = text;
+    }
+
+    // Foreground commands serialize writes and freeze selection and source until their response arrives.
+    private async Task Run(Func<Task> action, string progress)
+    {
+        if (_busy || _exit) return;
+        _busy = true;
+        Workspace.IsEnabled = Reconnect.IsEnabled = ReviewNotice.IsEnabled = false;
+        Note(progress);
+        try { await action(); }
+        catch (Exception ex)
+        {
+            if (_exit) return;
+            RecordDiagnostic(ex.Message);
+            if (ex is HttpRequestException { StatusCode: null })
+            {
+                SetConnection(null);
+                Note("无法连接本地服务，请点击「重新连接」。", true);
+            }
+            else Note(ex is OperationCanceledException ? "等待时间过长，请先查看同步记录，再决定是否重试。"
+                : Display.FriendlyError(ex.Message), true);
+        }
+        finally
+        {
+            Workspace.IsEnabled = Reconnect.IsEnabled = ReviewNotice.IsEnabled = true;
+            _busy = false;
+        }
+    }
+
+    private void SetConnection(HealthInfo? health)
+    {
+        if (_connected && health == null) _poller.Reconnect();
+        if (!_connected && health != null) _connectedAt = DateTimeOffset.UtcNow;
+        _connected = health != null;
+        Connection.Text = _connected ? "服务正常" : "未连接";
+        Light.Fill = (Brush)FindResource(_connected ? "Accent" : "Danger");
+        WatchStatus.Text = _connected ? $"自动监控 {health!.ActiveWatchers.Length} / {Projects.Items.Count} 个工程" : "无法查看监控状态";
+        _diagnosticSummary = $"服务地址    {_options.Address}    ·    {Connection.Text}" +
+            (health == null ? "" : $"    ·    版本 {health.Version}") + "\n" +
+            _options.DescribePaths(health, _engineRoot);
+        RefreshDiagnostics();
+        ProjectCount.Text = _connected ? $"共 {Projects.Items.Count} 个工程，{health!.ActiveWatchers.Length} 个正在监控" : "尚未连接本地服务";
+        EmptyTitle.Text = _connected ? "还没有添加工程" : "本地服务未连接";
+        EmptyHint.Text = _connected ? "点击「添加工程」，选择 PLC 和触摸屏工程。" : "请点击「重新连接」。";
+        NoProjects.Visibility = Projects.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        Add.ToolTip = _connected ? "选择要同步的 PLC 和触摸屏工程" : "可以先填写工程设置，连接本地服务后才能保存。";
+        UpdateSelection();
+    }
+
+    private void UpdateSelection()
+    {
+        var row = Current;
+        bool valid = row != null && _connected;
+        bool writable = valid && ExecutionBadge.CanWrite(row!.Binding);
+        Edit.IsEnabled = Remove.IsEnabled = RefreshHistory.IsEnabled = valid;
+        Watch.IsEnabled = Scan.IsEnabled = valid;
+        ScanAndSync.IsEnabled = Adopt.IsEnabled = Review.CanSubmit = writable;
+        Restore.IsEnabled = writable && Backups.SelectedItem != null;
+        Watch.Content = row?.Watching == true ? "停止自动监控" : "开启自动监控";
+        CurrentPolicy.Text = row?.Policy ?? "";
+        PolicyBadge.Visibility = row == null ? Visibility.Collapsed : Visibility.Visible;
+        PolicyHint.Text = row?.Binding.SyncPolicy switch
+        {
+            "option_a" => "画面和脚本未用到的变量自动同步，其余请手动确认。",
+            "option_b" => "请在「变量对比」里勾选要同步的变量。",
+            _ => "请选择工程，或点击「添加工程」。"
+        };
+        if (valid && !writable) PolicyHint.Text = "只能对比变量和导出表格，暂不支持写入。";
+        SelectedTitle.Text = row == null ? "未选择工程" : $"{row.Binding.Name}    /    {row.Plc}   →   {row.Binding.HmiDevice}";
+        Scope.Text = row?.Binding.Name ?? "本地服务";
+        TopMode.Content = _connected ? row?.Badge : null;
+        TopMode.Visibility = TopMode.Content == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void ClearData()
+    {
+        Review.Present(null);
+        Runs.ItemsSource = null;
+        Backups.ItemsSource = null;
+        RunTitle.Text = "同步记录";
+        BackupTitle.Text = "自动备份";
+        OpenRun.IsEnabled = Restore.IsEnabled = false;
+    }
+
+    private void ProjectChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing) return;
+        ClearData();
+        UpdateSelection();
+    }
+
+    private async void ChangeTab(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || e.OriginalSource != Pages || !_connected || Current == null || _busy) return;
+        if (Pages.SelectedIndex == 2 || Pages.SelectedIndex == 1 &&
+            (Review.Plan == null || _notice?.Binding == Current.Id))
+            await Run(async () =>
+            {
+                await LoadHistory(Current, Pages.SelectedIndex == 1);
+                Note(Pages.SelectedIndex == 1 && Review.Plan == null ? "暂时没有需要确认的变量。" : "已读取最新记录。");
+            }, "正在读取同步记录…");
+    }
+
+    private async Task<HealthInfo> CheckHealth(CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        return await _api.HealthAsync(timeout.Token);
+    }
+
+    private async Task RefreshBindings(string? selectedId = null)
+    {
+        selectedId ??= Current?.Id;
+        var health = await CheckHealth(Token);
+        var rows = (await _api.GetBindingsAsync(Token)).Select(b =>
+            new BindingRow(b, health.ActiveWatchers.Contains(b.BindingId))).ToArray();
+        Projects.ItemsSource = rows;
+        Projects.SelectedItem = rows.FirstOrDefault(r => r.Id == selectedId) ?? rows.FirstOrDefault();
+        SetConnection(health);
+        if (Current != null && Pages.SelectedIndex != 0) await LoadHistory(Current, true);
+    }
+
+    private async Task LoadSource()
+    {
+        Pages.SelectedIndex = 0;
+        Projects.ItemsSource = null;
+        ClearData();
+        SetConnection(null);
+        ShowMessage(Activity, "暂无监控记录");
+        await RefreshBindings();
+        Note("已连接本地服务。");
+    }
+
+    private async void Reload(object sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        await RefreshBindings();
+        Note("工程列表已刷新。");
+    }, "正在刷新…");
+}

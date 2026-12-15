@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="PlcMcgsSync.App/PlcMcgsSync.App.csproj" />
+  <Project Path="PlcMcgsSync.SelfTest/PlcMcgsSync.SelfTest.csproj" />
+  <Project Path="PlcMcgsSync.UiCheck/PlcMcgsSync.UiCheck.csproj" />
+</Solution>

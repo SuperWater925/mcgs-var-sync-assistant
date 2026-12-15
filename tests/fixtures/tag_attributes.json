@@ -1,0 +1,7 @@
+{
+  "默认变量表": {
+    "启动": {"ExternalAccessible": true, "ExternalVisible": true, "ExternalWritable": false},
+    "不可见": {"ExternalAccessible": true, "ExternalVisible": false, "ExternalWritable": true},
+    "硬件标识": {"ExternalAccessible": true, "ExternalVisible": true, "ExternalWritable": false}
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "source": "plcopen:plcopen.xml",
+  "project": {
+    "name": "plc",
+    "device_name": "PLC_1",
+    "app_name": "Application",
+    "code_id": "00000000-0000-0000-0000-000000000000",
+    "data_id": "00000000-0000-0000-0000-000000000000",
+    "identity": "00000000-0000-0000-0000-000000000000"
+  },
+  "device_prefix": "设备0",
+  "summary": {
+    "container_count": 2,
+    "top_level_var_count": 5,
+    "user_type_count": 0,
+    "flat_tag_count": 6,
+    "by_mcgs_kind": {
+      "1_bool": 2,
+      "2_numeric": 3,
+      "3_string": 1
+    },
+    "warnings": []
+  },
+  "tags": [
+    {
+      "plc_tag": "Application.触摸屏保持.启动",
+      "hmi_name": "设备0_Application_触摸屏保持_启动",
+      "iec_type": "BOOL",
+      "typeclass": "Bool",
+      "mcgs_kind": 1,
+      "access": "readwrite",
+      "gvl": "触摸屏保持",
+      "container_kind": "GVL",
+      "size": 1
+    },
+    {
+      "plc_tag": "Application.触摸屏保持.温度",
+      "hmi_name": "设备0_Application_触摸屏保持_温度",
+      "iec_type": "REAL",
+      "typeclass": "Real",
+      "mcgs_kind": 2,
+      "access": "readonly",
+      "gvl": "触摸屏保持",
+      "container_kind": "GVL",
+      "size": 4,
+      "comment": "实测温度"
+    },
+    {
+      "plc_tag": "Application.触摸屏保持.批次",
+      "hmi_name": "设备0_Application_触摸屏保持_批次",
+      "iec_type": "STRING(12)",
+      "typeclass": "String",
+      "mcgs_kind": 3,
+      "access": "readwrite",
+      "gvl": "触摸屏保持",
+      "container_kind": "GVL",
+      "size": 13
+    },
+    {
+      "plc_tag": "Application.触摸屏保持.温区[1]",
+      "hmi_name": "设备0_Application_触摸屏保持_温区_1_",
+      "iec_type": "INT",
+      "typeclass": "Int",
+      "mcgs_kind": 2,
+      "access": "readwrite",
+      "gvl": "触摸屏保持",
+      "container_kind": "GVL",
+      "size": 2
+    },
+    {
+      "plc_tag": "Application.触摸屏保持.温区[2]",
+      "hmi_name": "设备0_Application_触摸屏保持_温区_2_",
+      "iec_type": "INT",
+      "typeclass": "Int",
+      "mcgs_kind": 2,
+      "access": "readwrite",
+      "gvl": "触摸屏保持",
+      "container_kind": "GVL",
+      "size": 2
+    },
+    {
+      "plc_tag": "Application.点动.写命令",
+      "hmi_name": "设备0_Application_点动_写命令",
+      "iec_type": "BOOL",
+      "typeclass": "Bool",
+      "mcgs_kind": 1,
+      "access": "writeonly",
+      "gvl": "点动",
+      "container_kind": "GVL",
+      "size": 1
+    }
+  ]
+}

@@ -1,0 +1,297 @@
+<Window x:Class="PlcMcgsSync.App.BindingWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="＋ 添加工程" Width="900" Height="860" MinWidth="660" MinHeight="320"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Style="{StaticResource BaseWindow}"
+        FocusManager.FocusedElement="{Binding ElementName=BindingName}">
+    <Window.Resources>
+        <Style x:Key="Section" TargetType="Border" BasedOn="{StaticResource Card}">
+            <Setter Property="Margin" Value="0,14,0,0"/>
+            <Setter Property="Padding" Value="20,16"/>
+        </Style>
+        <Style x:Key="SectionIcon" TargetType="Path">
+            <Setter Property="Stroke" Value="{StaticResource Accent}"/>
+            <Setter Property="StrokeThickness" Value="1.6"/>
+            <Setter Property="StrokeLineJoin" Value="Round"/>
+            <Setter Property="StrokeStartLineCap" Value="Round"/>
+            <Setter Property="StrokeEndLineCap" Value="Round"/>
+            <Setter Property="Width" Value="22"/>
+            <Setter Property="Height" Value="22"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,0,10,0"/>
+        </Style>
+        <Style x:Key="Field" TargetType="TextBlock">
+            <Setter Property="Width" Value="104"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="Hint" TargetType="TextBlock" BasedOn="{StaticResource Sub}">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="TextTrimming" Value="None"/>
+            <Setter Property="Margin" Value="0,6,0,0"/>
+        </Style>
+        <Style x:Key="BrowseButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Margin" Value="10,0,0,0"/>
+            <Setter Property="MinWidth" Value="88"/>
+        </Style>
+        <Style x:Key="InspectButtonStyle" TargetType="Button" BasedOn="{StaticResource BrowseButton}">
+            <Setter Property="MinWidth" Value="122"/>
+        </Style>
+    </Window.Resources>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      Focusable="False" PanningMode="VerticalOnly">
+            <StackPanel x:Name="FormFields" Margin="20,18,20,20" MaxWidth="1024">
+                <DockPanel Margin="2,0">
+                    <TextBlock Text="工程名称" Style="{StaticResource Heading}" FontSize="16" Margin="0,0,16,0"/>
+                    <CheckBox x:Name="AutoWatch" Content="自动监控工程" DockPanel.Dock="Right"
+                              VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="20,0,0,0"
+                              ToolTip="保存 PLC 工程时检查变量变化，按下方设置自动同步或等待手动确认。"/>
+                    <TextBox x:Name="BindingName" AutomationProperties.Name="工程名称"/>
+                </DockPanel>
+
+                <Border Style="{StaticResource Section}">
+                    <StackPanel>
+                        <DockPanel>
+                            <Path Style="{StaticResource SectionIcon}"
+                                  Data="M5,5 H17 V17 H5 Z M9,9 H13 V13 H9 Z M8,2 V5 M14,2 V5 M8,17 V20 M14,17 V20 M2,8 H5 M2,14 H5 M17,8 H20 M17,14 H20"/>
+                            <TextBlock Text="PLC 工程与变量" Style="{StaticResource Heading}"/>
+                            <ComboBox x:Name="PlcPlatform" SelectedValuePath="Tag" Width="300" HorizontalAlignment="Right"
+                                      AutomationProperties.Name="PLC 软件或文件类型">
+                                <ComboBoxItem Content="西门子博图（TIA Portal）" Tag="tia_portal"/>
+                                <ComboBoxItem Content="汇川 iFA Evolution" Tag="inovance_ifa"/>
+                                <ComboBoxItem Content="通用 PLC 变量表（CSV / TSV / XLSX）" Tag="tabular_plc"/>
+                                <ComboBoxItem Content="CODESYS / PLC 变量文件（XML）" Tag="codesys_plcopen"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <DockPanel Margin="0,14,0,0">
+                            <TextBlock x:Name="SourceLabel" Text="PLC 工程" Style="{StaticResource Field}"/>
+                            <Button x:Name="FolderButton" DockPanel.Dock="Right" Style="{StaticResource BrowseButton}"
+                                    Content="选文件夹…" Click="BrowseFolder" AutomationProperties.Name="选择 iFA 工程文件夹"/>
+                            <Button DockPanel.Dock="Right" Style="{StaticResource BrowseButton}" Click="BrowsePlc"
+                                    Content="选文件…" AutomationProperties.Name="选择 PLC 工程或变量文件"/>
+                            <TextBox x:Name="PlcPath" AutomationProperties.Name="PLC 工程路径"
+                                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                        </DockPanel>
+                        <TextBlock x:Name="SourceHint" Style="{StaticResource Hint}" Margin="104,6,0,0"/>
+                        <TextBlock x:Name="OfflineXml" Style="{StaticResource Hint}" Margin="104,6,0,0"
+                                   Visibility="Collapsed" Foreground="#924A0E" TextWrapping="NoWrap"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <Grid x:Name="IfaFields" Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="104"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="全局变量表" Style="{StaticResource Field}"/>
+                            <TextBox x:Name="GvlNames" Grid.Column="1" AutomationProperties.Name="全局变量表"
+                                     ToolTip="填写要读取的全局变量表（GVL）名称，如 GVL_温区, GVL_报警。留空读取全部。"/>
+                            <TextBlock Text="iFA 接口地址" Style="{StaticResource Field}" Grid.Row="1" Margin="0,12,0,0"/>
+                            <DockPanel Grid.Row="1" Grid.Column="1" Margin="0,12,0,0">
+                                <CheckBox x:Name="UseOpenApi" Content="从 iFA 在线读取" DockPanel.Dock="Right"
+                                          VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="18,0,0,0"
+                                          ToolTip="默认读取工程文件。在线读取需在本机启用 iFA OpenApi，与触摸屏的写入方式无关。"/>
+                                <TextBox x:Name="IfaAddress" AutomationProperties.Name="iFA 在线读取地址"
+                                         ToolTip="仅在线读取时使用，默认地址为 http://127.0.0.1:9000。"/>
+                            </DockPanel>
+                        </Grid>
+                        <Grid x:Name="FileFields" Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="104"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="124"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="厂商（可选）" Style="{StaticResource Field}"/>
+                            <ComboBox x:Name="Vendor" Grid.Column="1" SelectedValuePath="Tag" AutomationProperties.Name="厂商">
+                                <ComboBoxItem Content="不限厂商" Tag=""/>
+                                <ComboBoxItem Content="西门子 S7" Tag="siemens"/>
+                                <ComboBoxItem Content="三菱" Tag="mitsubishi"/>
+                                <ComboBoxItem Content="信捷" Tag="xinje"/>
+                                <ComboBoxItem Content="Modbus" Tag="modbus"/>
+                                <ComboBoxItem x:Name="CodesysVendor" Content="CODESYS" Tag="codesys"/>
+                            </ComboBox>
+                            <TextBlock Grid.Column="2" Text="变量名开头" TextAlignment="Center" Style="{StaticResource Field}"/>
+                            <TextBox x:Name="Prefixes" Grid.Column="3" AutomationProperties.Name="变量名开头（可选）"
+                                     ToolTip="只读取以指定文字开头的变量。多项用逗号隔开，留空读取全部。"/>
+                        </Grid>
+                        <DockPanel Margin="0,12,0,0">
+                            <TextBlock x:Name="CpuLabel" Text="CPU 名称" Style="{StaticResource Field}"/>
+                            <Button x:Name="InspectCpuButton" DockPanel.Dock="Right" Content="查找 CPU" Click="InspectCpus"
+                                    Style="{StaticResource InspectButtonStyle}" ToolTip="查找 PLC 工程中的 CPU，不修改工程。"/>
+                            <TextBox x:Name="PlcCpu" AutomationProperties.Name="CPU 名称"
+                                     ToolTip="只有一台 CPU 时可留空。多台时请填写名称，或查找后选择。"/>
+                        </DockPanel>
+                        <StackPanel Margin="104,0,0,0">
+                            <WrapPanel>
+                                <TextBlock Text="只有一台 CPU 时可留空" Style="{StaticResource Hint}" Margin="0,6,20,0"
+                                           VerticalAlignment="Center"/>
+                                <CheckBox x:Name="AllowHeadlessOpen" IsChecked="False" Visibility="Collapsed"
+                                          Content="未打开工程时，允许在后台只读打开" FontSize="12"
+                                          Margin="0,6,0,0" VerticalContentAlignment="Center" Foreground="{StaticResource Muted}"
+                                          ToolTip="优先在已打开的博图工程中查找。后台打开约需 20 至 60 秒，不修改工程。"/>
+                            </WrapPanel>
+                            <ComboBox x:Name="CpuChoices" Margin="0,10,0,0" Visibility="Collapsed" MaxDropDownHeight="300"
+                                      AutomationProperties.Name="选择找到的 CPU" TextSearch.TextPath="Name"
+                                      IsSynchronizedWithCurrentItem="False">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock TextTrimming="CharacterEllipsis" MaxWidth="535" ToolTip="{Binding Name}">
+                                            <Run Text="{Binding Name, Mode=OneWay}" FontWeight="SemiBold"/>
+                                            <Run Text="  ·  " Foreground="{StaticResource Muted}"/>
+                                            <Run Text="{Binding Description, Mode=OneWay}" Foreground="{StaticResource Muted}"/>
+                                        </TextBlock>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                            <TextBlock x:Name="CpuStatus" Visibility="Collapsed" Style="{StaticResource Hint}"
+                                       FontSize="13" AutomationProperties.LiveSetting="Polite"/>
+                            <TextBlock x:Name="CpuNotice" Visibility="Collapsed" Style="{StaticResource Hint}"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Section}">
+                    <StackPanel>
+                        <DockPanel>
+                            <Path Style="{StaticResource SectionIcon}"
+                                  Data="M3,3 H19 Q20,3 20,4 V15 Q20,16 19,16 H3 Q2,16 2,15 V4 Q2,3 3,3 Z M11,16 V20 M7,20 H15 M2,12 H20"/>
+                            <TextBlock Text="触摸屏工程（MCGS）" Style="{StaticResource Heading}"/>
+                            <ComboBox x:Name="HmiPlatform" SelectedValuePath="Tag" Width="300" HorizontalAlignment="Right"
+                                      AutomationProperties.Name="触摸屏组态软件">
+                                <ComboBoxItem Content="McgsStu（.MCS）" Tag="mcgs_stu"/>
+                                <ComboBoxItem Content="McgsPro（.MCP）" Tag="mcgs_pro"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <DockPanel Margin="0,14,0,0">
+                            <TextBlock x:Name="TargetLabel" Text="触摸屏工程" Style="{StaticResource Field}"/>
+                            <Button DockPanel.Dock="Right" Style="{StaticResource BrowseButton}" Click="BrowseHmi"
+                                    Content="选文件…" AutomationProperties.Name="选择触摸屏工程"/>
+                            <TextBox x:Name="HmiPath" AutomationProperties.Name="触摸屏工程路径"
+                                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                        </DockPanel>
+                        <DockPanel Margin="0,12,0,0">
+                            <TextBlock Text="设备名称" Style="{StaticResource Field}"/>
+                            <Button x:Name="InspectButton" DockPanel.Dock="Right" Content="查找设备" Click="InspectDevices"
+                                    Style="{StaticResource InspectButtonStyle}" ToolTip="从触摸屏工程中读取设备、驱动和通道，不启动组态软件，也不修改工程。"/>
+                            <TextBox x:Name="HmiDevice" AutomationProperties.Name="设备名称"
+                                     ToolTip="请填写触摸屏工程“设备窗口”里的设备名称。"/>
+                        </DockPanel>
+                        <DockPanel>
+                            <TextBlock x:Name="DeviceLabel" Text="选择设备" Style="{StaticResource Field}"
+                                       Margin="0,12,0,0" Visibility="Collapsed"/>
+                            <ComboBox x:Name="Devices" Margin="0,12,0,0" AutomationProperties.Name="找到的触摸屏工程设备"
+                                      Visibility="Collapsed" MaxDropDownHeight="300">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <DockPanel ToolTip="{Binding Detail}">
+                                            <TextBlock FontWeight="SemiBold" Foreground="{Binding Color}" Text="{Binding State}" Margin="0,0,12,0"/>
+                                            <TextBlock Text="{Binding Description}" TextTrimming="CharacterEllipsis" MaxWidth="535"/>
+                                        </DockPanel>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock x:Name="DeviceHint" Style="{StaticResource Hint}" Margin="104,6,0,0"
+                                   Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+                        <DockPanel Margin="0,12,0,0">
+                            <TextBlock Text="通信驱动" Style="{StaticResource Field}"/>
+                            <ComboBox x:Name="HmiDriver" SelectedValuePath="Key" DisplayMemberPath="Value"
+                                      AutomationProperties.Name="通信驱动" MaxDropDownHeight="380"/>
+                        </DockPanel>
+                        <DockPanel Margin="0,12,0,0">
+                            <TextBlock Text="写入方式" Style="{StaticResource Field}"/>
+                            <ComboBox x:Name="HmiMode" SelectedValuePath="Tag" AutomationProperties.Name="写入方式"
+                                      Width="206" VerticalAlignment="Center">
+                                <ComboBoxItem Tag="auto" Content="自动模式"/>
+                                <ComboBoxItem Tag="online" Content="在线同步"/>
+                                <ComboBoxItem Tag="offline" Content="离线写入"/>
+                            </ComboBox>
+                            <TextBlock x:Name="ModeHint" Style="{StaticResource Hint}" Margin="14,0,0,0"
+                                       VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                        </DockPanel>
+                        <Border x:Name="CompatibilityStrip" CornerRadius="8" Margin="0,14,0,0" Padding="14,10">
+                            <DockPanel>
+                                <TextBlock x:Name="CatalogSource" DockPanel.Dock="Right" Style="{StaticResource Sub}"
+                                           Margin="12,1,0,0" Foreground="#48596B"/>
+                                <StackPanel>
+                                    <TextBlock x:Name="CompatibilityTitle" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="CompatibilityHint" TextWrapping="Wrap" FontSize="13" Margin="0,3,0,0"
+                                               AutomationProperties.LiveSetting="Polite"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Section}">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource SectionIcon}"
+                                  Data="M2,6 H6 M10,6 H20 M2,16 H12 M16,16 H20 M6,4 H10 V8 H6 Z M12,14 H16 V18 H12 Z"/>
+                            <TextBlock Text="同步方式" Style="{StaticResource Heading}"/>
+                        </StackPanel>
+                        <WrapPanel Margin="0,6,0,0">
+                            <RadioButton x:Name="OptionA" GroupName="SyncPolicy" VerticalContentAlignment="Center"
+                                         Margin="0,8,28,0" Content="自动同步"/>
+                            <RadioButton x:Name="OptionB" GroupName="SyncPolicy" VerticalContentAlignment="Center"
+                                         Margin="0,8,0,0" Content="手动确认"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="PolicyHint" Style="{StaticResource Hint}"/>
+                        <DockPanel>
+                            <TextBlock x:Name="DirectionLabel" Text="读写权限设置" Style="{StaticResource Field}"
+                                       Margin="0,14,0,0"/>
+                            <ComboBox x:Name="Direction" Margin="0,14,0,0" SelectedValuePath="Tag"
+                                      AutomationProperties.Name="读写权限设置"
+                                      ToolTip="这里只设置触摸屏通道的读写权限，不会修改 PLC 工程。">
+                                <ComboBoxItem Content="全部可读写（默认）" Tag="native"/>
+                                <ComboBoxItem Content="按 PLC 权限" Tag="tia"/>
+                            </ComboBox>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" Background="White" BorderBrush="{StaticResource Rule}"
+                BorderThickness="0,1,0,0" Padding="20,12">
+            <DockPanel MaxWidth="1024">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" x:Name="FormButtons">
+                    <Button Content="取消" IsCancel="True" MinWidth="88"/>
+                    <Button x:Name="SaveButton" Content="保存设置" Style="{StaticResource PrimaryButton}" IsDefault="True"
+                            MinWidth="112" Margin="10,0,0,0" Click="SaveBinding" ToolTipService.ShowOnDisabled="True"/>
+                </StackPanel>
+                <Grid Margin="0,0,14,0" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding ToolTip, ElementName=SaveButton}" TextWrapping="Wrap"
+                               Foreground="{StaticResource Muted}" FontSize="13">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding IsEnabled, ElementName=SaveButton}" Value="False"/>
+                                            <Condition Binding="{Binding Text, ElementName=ValidationError}" Value=""/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </MultiDataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <TextBlock x:Name="ValidationError" Foreground="{StaticResource Danger}" MaxHeight="58"
+                               TextWrapping="Wrap" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </Grid>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Document>
+  <Engineering version="V21" />
+  <DocumentInfo><ExportSetting>WithDefaults</ExportSetting></DocumentInfo>
+  <SW.TechnologicalObjects.TechnologicalObject ID="0">
+    <AttributeList>
+      <Interface>
+        <Sections xmlns="http://www.siemens.com/automation/Openness/SW/Interface/v5">
+          <Section Name="Static">
+            <Member Name="位置" Datatype="Real" ExternalAccessible="true" ExternalVisible="true" ExternalWritable="false" />
+          </Section>
+        </Sections>
+      </Interface>
+      <Name>轴</Name>
+    </AttributeList>
+  </SW.TechnologicalObjects.TechnologicalObject>
+</Document>

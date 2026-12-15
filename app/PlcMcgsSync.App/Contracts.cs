@@ -1,0 +1,183 @@
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace PlcMcgsSync.App;
+
+// All HTTP property names use JsonNamingPolicy.SnakeCaseLower.
+// Nullable flags preserve the distinction between an old engine and an explicit negative receipt.
+public record ExecutionEvidence
+{
+    public string? HmiMode { get; init; }
+    public string? ExecutionMode { get; init; }
+    public bool? RealWriteSupported { get; init; }
+    public bool? NativeCompileVerified { get; init; }
+    public ExecutionEvidence? Receipt { get; init; }
+}
+
+public sealed record BindingInfo : ExecutionEvidence
+{
+    public BindingInfo() => HmiMode = "auto";
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BindingId { get; init; }
+    public string Name { get; init; } = "";
+    public string PlcPlatform { get; init; } = "tia_portal";
+    public string PlcProjectPath { get; init; } = "";
+    public string PlcCpu { get; init; } = "";
+    public Dictionary<string, JsonElement> PlcFilter { get; init; } = new();
+    public string HmiPlatform { get; init; } = "mcgs_stu";
+    public string HmiProjectPath { get; init; } = "";
+    public string HmiDevice { get; init; } = "";
+    public string HmiDriver { get; init; } = "auto";
+    public Dictionary<string, JsonElement> HmiOptions { get; init; } = new();
+    public string SyncPolicy { get; init; } = "option_a";
+    [JsonPropertyName("s7plus_direction_policy")]
+    public string S7PlusDirectionPolicy { get; init; } = "native";
+    public bool AutoWatchEnabled { get; init; }
+}
+
+// Only send editable configuration. In particular, never replay a run's execution evidence.
+internal sealed record BindingUpsertRequest(
+    string? BindingId, string Name, string PlcPlatform, string PlcProjectPath, string PlcCpu,
+    Dictionary<string, JsonElement> PlcFilter, string HmiPlatform, string HmiProjectPath,
+    string HmiDevice, string SyncPolicy,
+    [property: JsonPropertyName("s7plus_direction_policy")] string S7PlusDirectionPolicy,
+    bool AutoWatchEnabled, string HmiMode, string? HmiDriver, Dictionary<string, JsonElement>? HmiOptions)
+{
+    public static BindingUpsertRequest From(BindingInfo b)
+    {
+        // The inactive address is a form preference, not a parameter of the offline collector.
+        var filter = new Dictionary<string, JsonElement>(b.PlcFilter);
+        if (b.PlcPlatform == PlatformOptions.Ifa && filter.TryGetValue("ifa_mode", out var mode) && mode.ToString() == "offline")
+            filter.Remove("ifa_addr");
+        return new(b.BindingId, b.Name, b.PlcPlatform, b.PlcProjectPath, b.PlcCpu, filter,
+            b.HmiPlatform, b.HmiProjectPath, b.HmiDevice, b.SyncPolicy, b.S7PlusDirectionPolicy,
+            b.AutoWatchEnabled, ExecutionBadge.NormalizeMode(b.HmiMode), b.HmiDriver == "auto" ? null : b.HmiDriver,
+            b.HmiOptions.Count == 0 ? null : b.HmiOptions);
+    }
+}
+
+public sealed record DriverSpec(string DriverId, string DisplayName, string[] UiPatterns,
+    string AddressingMode, string[] SupportedHmiPlatforms, string[] CompatiblePlcPlatforms,
+    string[] RealWriteHmiPlatforms, bool RealWriteSupported,
+    [property: JsonPropertyName("supports_s7plus_direction_policy")] bool SupportsS7PlusDirectionPolicy,
+    string Notes);
+public sealed record DriverCompatibility(bool Compatible, string Severity, string RecommendedDriver,
+    string ResolvedDriver, bool RealWriteSupported, string Reason);
+public sealed record DriverRegistry(DriverSpec[] Drivers, DriverCompatibility? Compatibility)
+{
+    [JsonIgnore] public bool IsFallback { get; init; }
+}
+public sealed record HmiDeviceInfo(string DeviceRow, string DeviceName, string DriverId, string DriverDisplayName,
+    string UiModule, string UiPath, string AddressingMode, int ChannelCount, bool RealWriteSupported,
+    bool? Compatible, string? CompatibilitySeverity, string? CompatibilityReason);
+public sealed record HmiInspection(string HmiProjectPath, string ProjectFamily, string HmiPlatform,
+    string ProjectSha256, int DeviceCount, HmiDeviceInfo[] Devices)
+{
+    [JsonIgnore] public bool IsFallback { get; init; }
+}
+
+public sealed record PlcCpuInfo(string Name, int DbCount, int TagTableCount, int UdtCount, string Summary)
+{
+    [JsonIgnore] public string Description => string.IsNullOrWhiteSpace(Summary)
+        ? $"{DbCount} 个数据块 · {TagTableCount} 个变量表 · {UdtCount} 个自定义类型" : Display.Friendly(Summary);
+}
+public sealed record PlcCpuInspection(bool Ok, string PlcPlatform, string PlcProjectPath, string AccessMode,
+    int CpuCount, string? RecommendedCpu, PlcCpuInfo[] Cpus, long ElapsedMs, string Note)
+{
+    [JsonIgnore] public bool IsFallback { get; init; }
+
+    // Multiple CPUs always require an explicit choice. Preserve a matching choice when editing.
+    internal PlcCpuInfo? InitialSelection(string currentName) =>
+        !Ok ? null : Cpus.Length == 1 ? Cpus[0] : Cpus.FirstOrDefault(c => c.Name == currentName.Trim());
+}
+
+public record HealthInfo(string Service, string Version, string[] ActiveWatchers) : ExecutionEvidence
+{
+    public string? StateDir { get; init; }
+    public string? DbPath { get; init; }
+    public string? LogPath { get; init; }
+}
+public record WatchResult(string BindingId, bool Watching);
+public record AdoptBaselineResult(string? BindingId = null, int AdoptedCount = 0, int SkippedCount = 0,
+    string? Message = null) : ExecutionEvidence
+{
+    public string? RunId { get; init; }
+    public bool CountReported { get; init; } = true;
+}
+public record ScanOptions(string Trigger = "manual", string? RawRoot = null, bool ForceFull = false, bool AutoExecuteSafe = false);
+public record ScanResult(string RunId, SyncPlan Plan, JsonElement? AutoAppliedResult = null) : ExecutionEvidence;
+public record ApplyRequest(string RunId, string[] ItemIds, Dictionary<string, string> RenameModes, bool DryRun);
+public record ApplyResult(string RunId, string Status, int AppliedCount, int SkippedCount, string? BackupId = null,
+    JsonElement[]? Details = null) : ExecutionEvidence;
+public record RollbackResult(string BackupId, string RestoredPath, string Sha256) : ExecutionEvidence;
+public record EngineEvent(long Id, string BindingId, string RunId, string Kind, string Title, string Message, string CreatedAt)
+    : ExecutionEvidence;
+public record BackupInfo(string BackupId, string BindingId, string SourcePath, string BackupPath, string SourceSha256,
+    string CreatedAt, string? BakPath = null, string? RestoredAt = null);
+public record RunInfo(string RunId, string BindingId, string Trigger, string Policy, string Status, string StartedAt,
+    string? FinishedAt = null, string? BackupId = null, string? ErrorMessage = null, SyncPlan? Plan = null,
+    PlanSummary? Summary = null, string[]? AppliedIds = null) : ExecutionEvidence;
+public record SyncPlan(string RunId, string BindingId, string Policy, string GeneratedAt, PlanSummary Summary, DiffItem[] Items)
+    : ExecutionEvidence;
+public record PlanSummary(int TotalItems, int AutoApplyCount, int RequireConfirmCount, Dictionary<string, int>? ByAction = null);
+
+public sealed record DiffItem
+{
+    public string ItemId { get; init; } = "";
+    public string Action { get; init; } = "";
+    public string ExecutionTier { get; init; } = "";
+    public string CanonicalKey { get; init; } = "";
+    public string SymbolicPath { get; init; } = "";
+    public string? OldSymbolicPath { get; init; }
+    public string HmiVarName { get; init; } = "";
+    public long? HmiVarId { get; init; }
+    public bool AliasLocked { get; init; }
+    public string? OldType { get; init; }
+    public string? NewType { get; init; }
+    public string? OldAccess { get; init; }
+    public string? NewAccess { get; init; }
+    public string? OldComment { get; init; }
+    public string? NewComment { get; init; }
+    public double Confidence { get; init; }
+    public bool RequiresReferenceCheck { get; init; }
+    public bool? ReferenceChecked { get; init; }
+    public bool? ScanComplete { get; init; }
+    public bool BlockedByReferences { get; init; }
+    public bool Blocked { get; init; }
+    public bool HasConflict { get; init; }
+    public bool IsSystem { get; init; }
+    public string[]? BoundChannels { get; init; }
+    public string? CleanupMode { get; init; }
+    // Missing evidence and an explicitly empty reference scan have different meanings.
+    public string[]? HmiReferences { get; init; }
+    // Keep legacy device-window references available for inspection without changing the wire contract.
+    [JsonIgnore] internal string[]? RawHmiReferences { get; init; }
+    public string Reason { get; init; } = "";
+}
+
+public interface IEngineApi
+{
+    Task<HealthInfo> HealthAsync(CancellationToken ct = default);
+    Task<PlcCpuInspection> InspectPlcCpusAsync(string plcPlatform, string plcProjectPath,
+        bool allowHeadlessOpen = false, Dictionary<string, JsonElement>? plcFilter = null, CancellationToken ct = default);
+    Task<DriverRegistry> GetDriversAsync(string? plcPlatform = null, string? hmiPlatform = null,
+        string? hmiDriver = null, string? hmiMode = null, CancellationToken ct = default);
+    Task<HmiInspection> InspectHmiDevicesAsync(string hmiProjectPath, string? hmiPlatform = null,
+        string? plcPlatform = null, CancellationToken ct = default);
+    Task<BindingInfo[]> GetBindingsAsync(CancellationToken ct = default);
+    Task<BindingInfo> SaveBindingAsync(BindingInfo binding, CancellationToken ct = default);
+    Task<string> DeleteBindingAsync(string id, CancellationToken ct = default);
+    Task<AdoptBaselineResult> AdoptBaselineAsync(string bindingId, CancellationToken ct = default);
+    Task<ScanResult> ScanAsync(string id, ScanOptions options, CancellationToken ct = default);
+    Task<ApplyResult> ApplyAsync(string id, ApplyRequest request, CancellationToken ct = default);
+    Task<RunInfo[]> GetRunsAsync(string id, CancellationToken ct = default);
+    Task<EngineEvent[]> GetEventsAsync(long sinceId, CancellationToken ct = default);
+    Task<WatchResult> SetWatchAsync(string id, bool start, CancellationToken ct = default);
+    Task<BackupInfo[]> GetBackupsAsync(string id, CancellationToken ct = default);
+    Task<RollbackResult> RollbackAsync(string id, string backupId, CancellationToken ct = default);
+}

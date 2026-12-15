@@ -1,0 +1,1656 @@
+{
+  "schema": 1,
+  "kind": "unbound selected internal API source delivery",
+  "original_task_root": "D:\\unbound-task-root",
+  "original_install_root": "C:\\unbound-install-root",
+  "original_engineering_relative_root": "coverage-20261101/usable-edit-0001",
+  "source_count": 178,
+  "sources": [
+    {
+      "name": "bootstrap__NativeTrialActions.cs",
+      "sha256": "f4375e73836880624e90ef8aed956a724b0a211eac23e9754088e76051bd9cbe"
+    },
+    {
+      "name": "coverage-20261101__controls__NativeButtonReferenceReader.cs",
+      "sha256": "1a8d9522e5476bbb256f5e3e1572bc2fc737d43a37286be4b3de6de52342d71c"
+    },
+    {
+      "name": "coverage-20261101__controls__NativeControlGeometryReadonlyProfile.cs",
+      "sha256": "2aadc5aa597f3682d321ebda093ec1f3b82906c47a8ce34594f1f8479b92e6fd"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeLiveLabelTrialProfile.cs",
+      "sha256": "3596aa8b18fa2641b6f3c3a363e3c1f23e699aab4d85056aab55a459a9c767fa"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeLivePage31FlushProfile.cs",
+      "sha256": "fd88045b13bcc62dc14217bef237d3402b408a50edc7bb52145ea33ba3463dc6"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeMainCtrlPersistenceProfile.cs",
+      "sha256": "f8ee9bf50eebe099198c32370cb6b4084191a56840bc7dc239018b85247ed6c6"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeMainCtrlRestorationTrialProfile.cs",
+      "sha256": "3f862b42bdc7c53c466a779c30e1b89d9520e82a542b7d1f92f1a286219b8b9f"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeReferenceRenameTrialProfile.cs",
+      "sha256": "ca06e171c7188d617c004e14a3cb7c126cdbf9a626f292583490e0b182e7b625"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeReferencesViewProfile.cs",
+      "sha256": "d81a2737d91a58910e547ce847658869ea3716aaefb0c1b04ff3da762ce0bf33"
+    },
+    {
+      "name": "coverage-20261101__references-view__NativeReferencesViewProfileV2.cs",
+      "sha256": "b7f18633320248b0c09b7db60f59fc40c6ecef7a122bb6993ff8037e7b45beda"
+    },
+    {
+      "name": "extensions__control__NativeControlExtensionProfile.v2.cs",
+      "sha256": "83f7c338aafddf24e90eb8928242c904e92d731e0d8ef6d488397c5035d22d84"
+    },
+    {
+      "name": "extensions__control__NativeStandardControlsExtensionProfile.v3.cs",
+      "sha256": "090585a9a8c22c54427c2691ca2bd84452b3ef234f26a13c412c754b5e4ddb07"
+    },
+    {
+      "name": "extensions__page__NativePageDeleteExtensionProfile.cs",
+      "sha256": "eb8419244cec864ca3dbc749ab1d1d0dda2877f5055519740860ec97176aa380"
+    },
+    {
+      "name": "extensions__page__NativePageExtensionProfile.cs",
+      "sha256": "c59674efb160f4f460cca36e9b5001947aa7fd72694fe5e7417456fe694230a8"
+    },
+    {
+      "name": "extensions__page__NativePageSizeExtensionProfile.cs",
+      "sha256": "d4b8727e9b8b699fe641231b5809ead7fc48cf198865f208908557c7860a0552"
+    },
+    {
+      "name": "extensions__strategy__delete__NativeTemporaryStrategyCreator.cs",
+      "sha256": "0a9317fa2936b0a30bb52c0c89a6d933aa5db3b1d88fdf3a8bfac257cb26db91"
+    },
+    {
+      "name": "extensions__strategy__NativeStrategyExtensionProfile.cs",
+      "sha256": "698bdd6ff85cfb7ba445fcc451c25106c1879a6942a9fa7d6224fcd9ab8d7b12"
+    },
+    {
+      "name": "extensions__strategy__NativeStrategyTriggerCursorProbe.cs",
+      "sha256": "6153874cbff81360bde70dc839d81a91b0c8c5f781a203fccd0e3525175fba68"
+    },
+    {
+      "name": "extensions__strategy__registration__NativeStrategyRegistrationRepair.cs",
+      "sha256": "8dd2f1941c8a85425514d9af1c9e34f8b745438476cc6360a610c1bf8424bf6f"
+    },
+    {
+      "name": "NativeAlarmDefinitionEditing.v4.cs",
+      "sha256": "6071fe0057098f5bc501769040f61e9933cb51230c44a51729d043ab0284ec60"
+    },
+    {
+      "name": "NativeAlarmRawCapture.cs",
+      "sha256": "ef39528d7bcd6bdfaa149ddf68339b66a81caad63e05446ca8b10440d1775b4d"
+    },
+    {
+      "name": "NativeAlarmTypedSpecification.cs",
+      "sha256": "2621a70b67eab4d2adf83dfb812a5543ac3738985e62b3a566c91239e893159d"
+    },
+    {
+      "name": "NativeAnimationListEditing.cs",
+      "sha256": "8a613a3999771d81f75cae01dcdd4ca0e77c759e63869cb2d1001d18612ac470"
+    },
+    {
+      "name": "NativeAnimationOwnedValues.cs",
+      "sha256": "a3d54dd9efa94b2b7d0c8741728be64031a6bc1ade97fa3acd88136365219204"
+    },
+    {
+      "name": "NativeAnimationOwnerIndex.cs",
+      "sha256": "c60a7da7ddc4d81b985a5c444703a01c4cf7ee814ba68aa453a499e6734a369e"
+    },
+    {
+      "name": "NativeBinaryIdentity.cs",
+      "sha256": "65bc20602c3ffc8f7d3e8b30d389dd26a04909c905c092fb1ffa3981d6ac0f11"
+    },
+    {
+      "name": "NativeButtonActionEditing.cs",
+      "sha256": "d2e6f87d0d1eba9491aeef75495d5eede703cc106cae838a73a7b852fee6643d"
+    },
+    {
+      "name": "NativeChunkedRawMemory.cs",
+      "sha256": "d0aa2f8f8f296269a8b0b057137480ec0eff0d0771e81e1efbb882725ecfa90f"
+    },
+    {
+      "name": "NativeCodeRelocation.cs",
+      "sha256": "6821ae3676af8d08568bddb5c79640422fe8102a6e1611e89f2ed8799c43b9b8"
+    },
+    {
+      "name": "NativeContainedBitmapNodes.cs",
+      "sha256": "2211058ffdacaf6a083ae54c3aa251a78ca9ce303478f95f16ac65524963157b"
+    },
+    {
+      "name": "NativeContainedImageMembers.cs",
+      "sha256": "2707dd862dac4e4cc2372f295b7431d4164c57cceda1c0b11ef5eebaf7f78a01"
+    },
+    {
+      "name": "NativeControlAnimationEditing.cs",
+      "sha256": "a07f69b9e779df3246fed18bdd8cfc793fe4fb58d2511f0f61698ecbcf7be0a1"
+    },
+    {
+      "name": "NativeControlComponentSelection.cs",
+      "sha256": "82ada5ac31cf5cd8c4a4ce694ba228062fd855e59e607db4f443cffd7f1d43f9"
+    },
+    {
+      "name": "NativeControlEventEditing.v9.cs",
+      "sha256": "f00cf543789089a27b6b17173131f5c57f29b3c054aeacdd6248980f9576cde2"
+    },
+    {
+      "name": "NativeControlGeometryBatch.cs",
+      "sha256": "7f54f2e88c5718944366e7cb712d221f49281c2b4449ff8c4982ee99c2e382c0"
+    },
+    {
+      "name": "NativeControlHistoryContext.cs",
+      "sha256": "7251730dadc1375a3901d3874a4de5c299e6cda4c7d7852a952d3e6b80ac4a2f"
+    },
+    {
+      "name": "NativeControlPropertyBatch.cs",
+      "sha256": "22b3065046c0ee4589b9df1ef2f579ee3f5a36f36e7aaae0c01fe16853a70f69"
+    },
+    {
+      "name": "NativeControlPropertyEditing.cs",
+      "sha256": "c49c1e90d6327ef937c99d579ec157f429f12a14580ab120e76355f0b1983d61"
+    },
+    {
+      "name": "NativeControlReferencedRename.cs",
+      "sha256": "3503fbe360fe4d3805571a090c80128bbf81800e9fc89a0d0eb386e2fb95240d"
+    },
+    {
+      "name": "NativeControlSliderFillVisual.v2.cs",
+      "sha256": "16a0a7b1cca3a66ffca4f10e80f125e52afe4b88699a16f0ebd4369f181fe910"
+    },
+    {
+      "name": "NativeCurrentTemplateControlFactories.cs",
+      "sha256": "06a05a7afce4c2b861e2147416637dc676988c2465eb415416ad98aa70ebbe7f"
+    },
+    {
+      "name": "NativeCurrentTemplateControlOperations.cs",
+      "sha256": "57b25b440917db2cf8c65b4700dc751a95c22e6fbab74401328f6b603b2de09f"
+    },
+    {
+      "name": "NativeCurveTableCollectionEditing.cs",
+      "sha256": "3e16e4886c710febf57ecde4899425eaa098e9e8d2aa441c5861f735574fe44e"
+    },
+    {
+      "name": "NativeCurveTableCollectionReadonly.cs",
+      "sha256": "a1e56eb3ae300b6acc1fc1b59a0d90ebe5188e5388ec08e5fbd963cf13bf9af1"
+    },
+    {
+      "name": "NativeDataBatchEditing.cs",
+      "sha256": "d7e6eddbba09a86d9b731b3d42dfbd8a5242617cb58e91b1847d810bf795d228"
+    },
+    {
+      "name": "NativeDataEngineering.cs",
+      "sha256": "515f69498db6b86cdc84d44e0a8c6e77ce35398887e374852299756c7c429d3d"
+    },
+    {
+      "name": "NativeDataGroupDeleting.cs",
+      "sha256": "25436fdb4c16872f5578d5b23def9dda1b704004a0fdddba2ee89ce87ce31eab"
+    },
+    {
+      "name": "NativeDataGroupsAndArrays.cs",
+      "sha256": "f89d194eb69a40878672d01000e40072c5be851520574afdeb42637bf11aa678"
+    },
+    {
+      "name": "NativeDataLogicalCatalog.cs",
+      "sha256": "75b1e69ef8f72fb441c7f0c4a89e2c42ad2eb9714bd4aaee81d00365846ea5ea"
+    },
+    {
+      "name": "NativeDataPrototypeEditing.v3.cs",
+      "sha256": "f0ecc60ceab1a046bafcd7012bf53d7ca5849bbce5bbd7c7e0b4c1150db247ef"
+    },
+    {
+      "name": "NativeDataReferencedRename.cs",
+      "sha256": "16177804fb126754f1054e0ef464edcaecab4cddef053ea32331625d2b683e1c"
+    },
+    {
+      "name": "NativeDesignerPreviewContext.cs",
+      "sha256": "364dd854cc57c340ef76a2790be8f30fff9a5ad98887862b6282438f3bf11eff"
+    },
+    {
+      "name": "NativeDomainProjectCheck.cs",
+      "sha256": "fcf6f7a18db1badbcc5a75db049fc1c37845a69eec4eda01b920f81af2c3e941"
+    },
+    {
+      "name": "NativeDynamicCollections.cs",
+      "sha256": "48c08f10fc76769008d0153b1e2cd305f6f2688b6522e034e05f465bae8e1335"
+    },
+    {
+      "name": "NativeEngineeringBatch.cs",
+      "sha256": "855b56de7ab1d464a108d1a0b3bc27f9d6dec55e37be96629b974e892bc2a7c9"
+    },
+    {
+      "name": "NativeEngineeringComparisonEvidence.cs",
+      "sha256": "96ac72683caf1240890ea681ae20aec152222dff50b26ddf290b378538c3be68"
+    },
+    {
+      "name": "NativeEngineeringDirectExecution.cs",
+      "sha256": "d9baed41a72d3720bbd361112e621e0a7bb5d9b3f4865a7212b638407ff1f535"
+    },
+    {
+      "name": "NativeEngineeringFileHashes.cs",
+      "sha256": "93447631ee2b68a989b13f404b8dc21b6482cd32fadc274bc588e34e8a187487"
+    },
+    {
+      "name": "NativeEngineeringLargeReceipt.cs",
+      "sha256": "4fd19f17dc41d7d227a1b6be5f4780ffdb5fbda16d68124ef02b60d28f8c0251"
+    },
+    {
+      "name": "NativeEngineeringNewModules.cs",
+      "sha256": "f41898aeb223f9fba0b518132c9cebc972c6ac824b87efb49d5b428d351fd535"
+    },
+    {
+      "name": "NativeEngineeringProjectScope.cs",
+      "sha256": "8c79835fcf2b1844f393c7f8ed08221a3fb5e564e6ce849a1d2e3f08ced40d43"
+    },
+    {
+      "name": "NativeEventSpecificationContract.cs",
+      "sha256": "35f0839ed40fcb3eafc054bf2a7963ccfa701a26726dd9483775512fb48afad6"
+    },
+    {
+      "name": "NativeExtensionDispatch.functional.cs",
+      "sha256": "b0a82380f3224028cd5c4156ed58fdb1e2bbec1159cf59d855af1bbdecbf355c"
+    },
+    {
+      "name": "NativeHeadlessReferenceRenameProfile.cs",
+      "sha256": "5b32517db059d8ffb06ac05f3a8a39bc7b1acc01d86dba6ad6a30c7ac7f777bd"
+    },
+    {
+      "name": "NativeHistoryStoreProjection.cs",
+      "sha256": "aed8eb6a4a097ec882f77916ffc37495f425b14d18c877511bf2bae3fc824a2f"
+    },
+    {
+      "name": "NativeLabelMetadataReadonlyProfile.cs",
+      "sha256": "529b73129e072dbb7d4b5934469f2e74f489f2248fa0200108a917d9df49d7f1"
+    },
+    {
+      "name": "NativeLabelScalarCachedReadonlyProfile.cs",
+      "sha256": "07900241ccad85c48ebd89414aad5aaae5bf4042b6f0852b322f582b78350c3f"
+    },
+    {
+      "name": "NativeLabelScalarReadonlyProfile.cs",
+      "sha256": "2f31d579b251597011ef85a3cb75157328dec7a34c245a35d2674c5dae5a2f54"
+    },
+    {
+      "name": "NativeLazyFunctionProfile.cs",
+      "sha256": "9152f9c19e3ba8c0194d6b887cc440a36714ec8b982e6a20115e51d5e95a4373"
+    },
+    {
+      "name": "NativeLinguistEditing.v2.cs",
+      "sha256": "5a541f458b5fe4be4c32bbe7e7c3bea5bf29e2b0203d9f607009fbf4620535de"
+    },
+    {
+      "name": "NativeLinguistManagementEditing.v3.cs",
+      "sha256": "123ea11fcec81aebecd120c968a8126340c36033587d2fd230602f31dc262a94"
+    },
+    {
+      "name": "NativeLinguistOpenViewsRefresh.cs",
+      "sha256": "a231e5edddcf0e3a6e51b632c5ebcb048b1156f4c10f596ee89c1f46fca4fabe"
+    },
+    {
+      "name": "NativeManagementLists.cs",
+      "sha256": "3a1e6145d5231158a02db9c2db4871f99d3133ab777f55fccdc1ffc5bad9f988"
+    },
+    {
+      "name": "NativeMulButtonVisualEditing.v2.cs",
+      "sha256": "be725e7c63050a3730343da19ed75fc9415e94c1dd29b1af7081ddeb71eebf7b"
+    },
+    {
+      "name": "NativeObjectTraversal.cs",
+      "sha256": "1ccdb44b2e306c5c69c37cc05196391fa04d43234a5fce5bfa43e7d258d4b40d"
+    },
+    {
+      "name": "NativeOpaqueDrawState.cs",
+      "sha256": "ccc4bef815ed15ca729643caf2ef2a255deff652f6499acf736f993ab2b09ec3"
+    },
+    {
+      "name": "NativeOperations.functional.cs",
+      "sha256": "86934acb24b1d3a4a75ada49345f31a7d178466d36323090360f122287484268"
+    },
+    {
+      "name": "NativeOriginalFontValue.cs",
+      "sha256": "cfd73b5d86897abf7bef29d613fa55941abc56a9b541a70587330a9909e29714"
+    },
+    {
+      "name": "NativePageControlPreparation.cs",
+      "sha256": "5022c064b3eaa22fc2da12b38eb1d1ad8ac2f9faecc7fc8df5cdf6abdc6a7fe6"
+    },
+    {
+      "name": "NativePageDocumentProperties.v3.cs",
+      "sha256": "996681dc1ecad5906516f3632c3ee99396b6bf968720cf561ff5fdfbd3f849ea"
+    },
+    {
+      "name": "NativePageDuplicateProfile.reusable.cs",
+      "sha256": "7b48318674e70c0636e6bc487f520cd78848e4c8344635b197b5decd63e417a2"
+    },
+    {
+      "name": "NativePageEventDefinitionCatalog.v2.cs",
+      "sha256": "c7ebc24cf761b404cbf5be8d81883c33f717aa0390aa54386b057b64b180fc56"
+    },
+    {
+      "name": "NativePageEventListEditing.v4.cs",
+      "sha256": "a88d28d6a68b0355b0ea6b679e429054b601a5892ccdd2e3bae1b9cc127a7829"
+    },
+    {
+      "name": "NativePageEventSourceEditing.v2.cs",
+      "sha256": "c8e19601e39918f4d45b1b308d54a0cd02d8f56f09dae7f03683a188f103b649"
+    },
+    {
+      "name": "NativePageHistoryEditing.cs",
+      "sha256": "6918b70ef0419034acfc1c76ed6de2abaa9c261adfc0d607372434ee595b8c18"
+    },
+    {
+      "name": "NativePageViewOperations.cs",
+      "sha256": "84c09281fedf38782c2e7a3607df46cae73e0e430ea9a86de17ef7ae687b609e"
+    },
+    {
+      "name": "NativePersistenceEditing.cs",
+      "sha256": "638b0df10c7f1528570a72b80bbf70b15f8bbd5c73ef23e82821e0f5e2ebe175"
+    },
+    {
+      "name": "NativePictureContainedReferences.v2.cs",
+      "sha256": "06d1d085e3f79a47fd7474909e9ff2e6c09d22a2a49236e51d71e0f762b7c6aa"
+    },
+    {
+      "name": "NativePicturePrivateRasterReplacement.cs",
+      "sha256": "2853b6febc4788ca8222005533f3326546cbac1fd1cd2c45511a4689dd8f2833"
+    },
+    {
+      "name": "NativePictureResourceEditing.v5.cs",
+      "sha256": "cf79cbf1901f4ce1be8c97be03439e8a6e4abe546b6aa92841d5016a1f50ed21"
+    },
+    {
+      "name": "NativePictureResources.ReferencePersistence.cs",
+      "sha256": "f123bf482e53f473be762ae534b064abea1083a06990e04e434bdd297b116d4c"
+    },
+    {
+      "name": "NativePictureResources.v3.cs",
+      "sha256": "ab197ec486a317f486d8f12f2104719b3f61367f093f2629d0eaf72eadce33d7"
+    },
+    {
+      "name": "NativePictureVectorCreation.cs",
+      "sha256": "d1f5b0e376217135a33c8563637267007c8382ff14a93d469026fb30fc7408f3"
+    },
+    {
+      "name": "NativePreparedDrawingCommands.cs",
+      "sha256": "12aa9e1ad79d511538036f611a859c1d3ef2bf589bb35ea594a1174a24693cf6"
+    },
+    {
+      "name": "NativePreparedPageCopy.v2.cs",
+      "sha256": "14b88a89b93760c0e3222a6b8021f67efa6ae540d2f15bc8701b89ac66da92b3"
+    },
+    {
+      "name": "NativePreparedPageOperations.NameCache.cs",
+      "sha256": "21bea3cf473f872e209722061e81b75928b90a347f18c6b19dd80f18bcd061fe"
+    },
+    {
+      "name": "NativePreparedPageOperations.v2.cs",
+      "sha256": "95061232378eb24cd68cbc8f0bee4c8c7d18a26091e0762a13fa75b99972e15a"
+    },
+    {
+      "name": "NativePreparedRootSave.cs",
+      "sha256": "c5085a1426dc5cae6517bbfcaba18caad1b70dceb791539324c62277652cc150"
+    },
+    {
+      "name": "NativePreparedStandardControlOperations.cs",
+      "sha256": "9dbc1170bb2bc038ae5d7e9e39fd3833c281967b423d1596b24d1e1aba542561"
+    },
+    {
+      "name": "NativeProjectCompileDiagnostics.cs",
+      "sha256": "d08a416393e304c59fcc026fa164d6ec1cfce8a6c77c8993fda0459d93a4b3e0"
+    },
+    {
+      "name": "NativeProjectLifecycle.cs",
+      "sha256": "b5de64da88b8ed162058e038332e90d9536b961d38429c71a493778c67d6c585"
+    },
+    {
+      "name": "NativePropertyKeyWarmupProfile.cs",
+      "sha256": "67975b40f023d96f1183fdae5ad3b6e0927846e178116a46c76ae7a6c76fffe2"
+    },
+    {
+      "name": "NativePropertyTarget.cs",
+      "sha256": "2d14c71d3b9f301afb1de501a41c0710ead3fc098f984387debebb6b7862ae36"
+    },
+    {
+      "name": "NativeRawPictureDrawTree.v2.cs",
+      "sha256": "3f25a5d5e834754849aa65fa93685d02e8901af062f7d7027d4b1eb3edeb6581"
+    },
+    {
+      "name": "NativeRecipeMatrixEditing.cs",
+      "sha256": "93e5ae2a3f9c7821d5e7ebc054601996a7394d8be26153248ac70c31377a6877"
+    },
+    {
+      "name": "NativeRecipePersistenceContract.cs",
+      "sha256": "d7c786bbf9ced542a108d6698054db7e35e55e0a6465d2b9462df1f98570329a"
+    },
+    {
+      "name": "NativeRecipeStoreProjection.cs",
+      "sha256": "a9b56812b830418221c4f73083bd6a77521a23a56e2956ba2380d7f3515becce"
+    },
+    {
+      "name": "NativeReferencedObjectRename.cs",
+      "sha256": "7417e087619c20e66af2f5909718d0e0cff0d8bdce3ba65c38df20f654fffe47"
+    },
+    {
+      "name": "NativeReferencedPageEditing.cs",
+      "sha256": "be8f358db7acb6d81ba34772c07a753814cea0a4b0875c81469c7eb16279b610"
+    },
+    {
+      "name": "NativeReferenceModulePersistence.cs",
+      "sha256": "40a8104cd63dd844920e934114836ea16065fe04ef94a7f8812f2c74d5141617"
+    },
+    {
+      "name": "NativeReferenceProgCompiler.cs",
+      "sha256": "ecd5d47ca6c873a28421f31b2d5290ada2f81911b07df98f8eda71dc33a2ba4f"
+    },
+    {
+      "name": "NativeReferenceRedirection.cs",
+      "sha256": "372069f35b131af716a399253a1919a9b84663c4fd01658b26a4752ae8bbc51d"
+    },
+    {
+      "name": "NativeReferenceSynchronization.cs",
+      "sha256": "97a988fbdca2e367fc81079b71ee02b3acbb3c3c8e2dbbb411b76cb3b785da81"
+    },
+    {
+      "name": "NativeRequestPipeline.cs",
+      "sha256": "527781ed2709865072bb097888b2f07288f781f63f57fa689188ce890de37a6f"
+    },
+    {
+      "name": "NativeStrategyAdoptionCompletion.cs",
+      "sha256": "634672def4f273fec5f0a1b0dd55f564e9fd2232bb29489277040250341cf9b0"
+    },
+    {
+      "name": "NativeStrategyAdoptionDiagnostic.cs",
+      "sha256": "12ea897c580ea6941eb8fd60858048e6f3d75db1f323e9d23738c0379fe4031c"
+    },
+    {
+      "name": "NativeStrategyCanonicalOwnership.cs",
+      "sha256": "2042c0eb4d65362240f60ef924331dac20df67237849aa2eb8d65f8ab3836af2"
+    },
+    {
+      "name": "NativeStrategyCanonicalSourceEditing.cs",
+      "sha256": "817e0f0948bfb2321867c08e3f3865694e59d0650375c16138dbacee6d0d7927"
+    },
+    {
+      "name": "NativeStrategyConditionSemantics.cs",
+      "sha256": "3adfdf5eedec1e121e8acc2317d823188b5e2a1e3e8b8b81fd4410c122dee4eb"
+    },
+    {
+      "name": "NativeStrategyDeleteExtensionProfile.reusable.cs",
+      "sha256": "afc16ccf2ec1d561d09c4141a0c6c040177a0abee45793eb885aca9448b02239"
+    },
+    {
+      "name": "NativeStrategyDocumentClosing.v4.cs",
+      "sha256": "bf37f56b6bfb58b8e5158378ec57a9b43a35c785eb60912a158d60b6ccaeffca"
+    },
+    {
+      "name": "NativeStrategyEventEdge.cs",
+      "sha256": "77d5710d5be218587fae212ac42c43304b48a33c81c4cf489271071db699ed94"
+    },
+    {
+      "name": "NativeStrategyLifecycleCatalog.cs",
+      "sha256": "f8922b5c8d8b1df27f181b59c477baa8a4752e59e92bfbbb72d8954a34d2ef70"
+    },
+    {
+      "name": "NativeStrategyLifecycleEditing.v2.cs",
+      "sha256": "e471530a608d6ab6a7af28758544bd2e2dec941c95280c60a226e0e6242b9490"
+    },
+    {
+      "name": "NativeStrategyLifecyclePrepared.v3.cs",
+      "sha256": "0b90f61d289da14298e3bf024a724bd7f376ec4d86e3f9da06d0305ae4e3c3af"
+    },
+    {
+      "name": "NativeStrategyLifecycleProfile.reusable.v3.cs",
+      "sha256": "91e5243213b4e5282871c53e531a7d13f871d6f88767bf629f4d7e9f4f1d1d92"
+    },
+    {
+      "name": "NativeStrategyLifecycleStorage.v2.cs",
+      "sha256": "1a9ba3797fe299903f7689ddad3d59d629cbd7c72cabf09b262ace9ad1960d77"
+    },
+    {
+      "name": "NativeStrategyNodeEditing.cs",
+      "sha256": "669a60171da4952d00a1b648e72ec8118111f491a3d2db1da3e824ebcfbfce0b"
+    },
+    {
+      "name": "NativeStrategyOwnedGeneration.cs",
+      "sha256": "ba58e32090c204d9f9168d7318f8225c0b9e3f0968104747b4e7ccf4cbf7f26d"
+    },
+    {
+      "name": "NativeStrategyProductCapabilities.cs",
+      "sha256": "39c85a1f8ce9f9f159c4eaf18b5bab99e778c81cf908d2ebce4a678edb4f5049"
+    },
+    {
+      "name": "NativeStrategyProgSourceNormalization.cs",
+      "sha256": "cf5fc699d426aebd99b8fe9f4a503205047ab0db90dc13875d9031a61d379748"
+    },
+    {
+      "name": "NativeStrategyProtectedCopy.cs",
+      "sha256": "2ede3a01737a019dadbcf55aafd3816cfc8a35bc61b344a8ba28b07f4b93c9e6"
+    },
+    {
+      "name": "NativeStrategyProviderTemplates.cs",
+      "sha256": "c89bc3af085233fbb85e571dad56ec51928013b88b3cb60a512a46c12416b195"
+    },
+    {
+      "name": "NativeStrategyRootAddGeneration.cs",
+      "sha256": "b82680528a3c17df29baea63283cdd872c54e8a95570938592306918857884c4"
+    },
+    {
+      "name": "NativeStrategySourceBatchEditing.cs",
+      "sha256": "0f7b5a413833548069237a4130989208f9268ff4adeff78e65ec91df2d09a87d"
+    },
+    {
+      "name": "NativeStrategyStandardSvrEditing.cs",
+      "sha256": "418687c9e89cb8afe58e7ef421e0427a2aff7c62977a3c24f4b8b9df6b36c51f"
+    },
+    {
+      "name": "NativeStrategyTriggerContextEditing.cs",
+      "sha256": "637f2aa8c273cb9e233fe4657428c4e05fde2808654a3193b130694f6a57c2d6"
+    },
+    {
+      "name": "NativeStrategyTriggerProperties.cs",
+      "sha256": "7156949077bcae754dbabc601f5902b7cf2e588384d4dd66eb8115ed92e12a7e"
+    },
+    {
+      "name": "NativeStrategyTypedParameterEditing.v5.cs",
+      "sha256": "5d1ea7c4648c7558b29b8f273d23d3fa924b1984b73bdb6bcfc0754649d39e17"
+    },
+    {
+      "name": "NativeStrategyTypedParameterFields.v3.cs",
+      "sha256": "9c37dc448a3f683751b50141906bbea62601d4af068ee7ed34ba141f71306013"
+    },
+    {
+      "name": "NativeStrategyWorkingContextEditing.v2.cs",
+      "sha256": "dcab119d1bd74883033b5b915f554d1bf59a6e5f00dc76d98b2ff8ad0d5f7d57"
+    },
+    {
+      "name": "NativeStrategyWorkingModelEditing.cs",
+      "sha256": "15be3e684e40b1aa5444cb09bdf43f228b360cc951aefc298c23c48fc150e0c3"
+    },
+    {
+      "name": "NativeStrategyWorkingSynchronization.cs",
+      "sha256": "ecd4e320a8a8a3de89edc76e0560f86d587220109dcf1e236f9f1facfea0be2c"
+    },
+    {
+      "name": "NativeTypedPropertyCollector.cs",
+      "sha256": "3d04015fd3797c55653589b30a045befdcacfc25db87fa0f60b2d86f3391913b"
+    },
+    {
+      "name": "NativeTypedPropertyDispatcher.cs",
+      "sha256": "da1e71483766f3a0d940b2c46389b6363b48779965960b65ad003d11dbcce249"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.ConfiguredPersistence.v4.cs",
+      "sha256": "9f2e4ae55ce738261ee8392999b4943e46478d6cf5912f54603c57dbe784d303"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.DeviceTree.v3.cs",
+      "sha256": "6d64a9ffa1f7e4aa14ba71651cfd8d1bcb7de7ad47afe7773aed51261d7ef9cd"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.DriverCache.v7.cs",
+      "sha256": "1e010363080751468c491ade1cf3946fabdf11daf89a76f92e0bbbc80c0728f7"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.DriverCatalog.v3.cs",
+      "sha256": "5d962c8653693df0b145db9e4373c21575503c2b2474aa8d326dcb7f312896b0"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.DriverH5UCache.v3.cs",
+      "sha256": "7ac8a1a9d2dbc8de9feadeab1452f5e6d3cc042763f19e50899033461d69e0c9"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.DriverProperties.v6.cs",
+      "sha256": "9ba4428bb3e82dc7547d81d584801d39a4bcfe3cb9fd1dcbd0244986a00ec063"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.InPlaceProperties.v2.cs",
+      "sha256": "a4afac7c4aa794607a824dddabeb8b044b1fd2986c095c199ca0fbc4020979ce"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.InstalledDriverAdd.v4.cs",
+      "sha256": "c1385ed5e1044d71e524aea8db0022c206b8eb7ba8be3e90ca24e124145df56d"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.MemoryDriverCache.cs",
+      "sha256": "c887676dee61f62685db734187ca9b226b0b5f4d4b430f90598b8700d647e8ce"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.ReferencedRename.v2.cs",
+      "sha256": "536ff47a05b0ea3f61291eb590c69a5fe6fbbe8f5f9f281fae324c97ec1b94c4"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.ReferencePersistence.cs",
+      "sha256": "c20421889a9091802cd9e98b93ea4e537d8b0e1c0f8c39b759f3385111df5998"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.v10.cs",
+      "sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e"
+    },
+    {
+      "name": "NativeUsableEditPermit.cs",
+      "sha256": "47475ea1c64f74ab89e4b90a74c562006d5181e65b87877785e746863e37c9ba"
+    },
+    {
+      "name": "NativeUsableEditSnapshot.cs",
+      "sha256": "592e41bc5f3c928119929c4fc26f4e6b3499cbbb482159b820c1f4273556dcef"
+    },
+    {
+      "name": "NativeUsableLabelEditor.cs",
+      "sha256": "8c2d84ebcc4d254b32922d00dfb2a11ab660fcf3ca308c57b1a2b068d71cab1f"
+    },
+    {
+      "name": "NativeUsableStrategyDeleteBatch.cs",
+      "sha256": "2d71a9561a09ba6bfc2a3cc7e5462ddb8bfbc9791ebb1dc14dbfcf2a2ab1fd9c"
+    },
+    {
+      "name": "NativeUsableStrategySourceBatch.cs",
+      "sha256": "9fe27259165a2c3e6a2ce68e43dc0d23fb5eacab49602bdf7ecc683bc3135b9f"
+    },
+    {
+      "name": "strategy-properties__NativeLabelProfile.cs",
+      "sha256": "2190d1d89d5b408d77cca1d1a8adf8ece56f72a6a18c6293fb8a49a0d51be715"
+    },
+    {
+      "name": "strategy-properties__NativeStrategyProfile.cs",
+      "sha256": "04e55346a30e0416f6c1eeb7ac1c3194a083d3bd16c702f8646fad96357b999a"
+    },
+    {
+      "name": "NativeLayout.cs",
+      "sha256": "b52c28197b7400671bac8dc6709cbacb9939ac71cfceeb47de75a8c055c61013"
+    },
+    {
+      "name": "NativeOriginalHistoryObservation.cs",
+      "sha256": "2d5b266d0d454f31260d81259fcbe8fc3851e4c1e9d74fba07fb2b6a15abe68f"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.S7Plus.cs",
+      "sha256": "18767b158c6408dfcc8a167fe115242875014c698a1b1bb7b4bef05be5c8ea2a"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.S7PlusData.cs",
+      "sha256": "8cdb3ba733037503607cabf6bcd73e7dc4b28d4f6e9e0f4dba487d33112f4a71"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.S7PlusHost.cs",
+      "sha256": "499917a4d24ae1764448d3eee6f8f9bc7cf495690275547414b0ee9ea0471f0f"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.S7PlusPayload.cs",
+      "sha256": "b62fd14962a7d37a4f83158796fe55d8147f7805a29349cd15d50d85aa1083f3"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.S7PlusPlan.cs",
+      "sha256": "50e7230f38651e8ffa5a6a8ff548e2e75582305f3aa9e6e7e31fed9f9e53fcde"
+    },
+    {
+      "name": "ProS7Companion.cs",
+      "sha256": "05c25f182cbf3ca292a51ce34068084e03a90866f8ac80d933c22c4cb5b71ab3"
+    },
+    {
+      "name": "ProS7Driver.cs",
+      "sha256": "63f78bcd42e1f4347327d54814cff5eabf49867bf4a6ef37530a054b160c56f5"
+    },
+    {
+      "name": "ProS7Native.cs",
+      "sha256": "258ab26ddabb5634fbc7e72a3ad5c820028d898ac1ca05086b8721c51ff60453"
+    },
+    {
+      "name": "ProS7RoleBinding.cs",
+      "sha256": "f2b029f9293f4defdeb30172c27e7f1b1578d278b2308c07edd0fb1233598c32"
+    },
+    {
+      "name": "ProS7Source.cs",
+      "sha256": "206d34ca4e652eca67312b78fee7c2e933f68e70a5cb347313a3ae15953f49cd"
+    },
+    {
+      "name": "StuS7PlusCaseFold.cs",
+      "sha256": "42aae79eac35ce8a737b6123870b608c67b718cecdece409e962cd2a6f3a8659"
+    },
+    {
+      "name": "NativeUsableDeviceBatch.S7PlusFrontend.cs",
+      "sha256": "8545c47d139121ba93cf3086013fca04873aa054ac888e12b0ccb46fa1886717"
+    }
+  ],
+  "owned_artifacts": [
+    {
+      "task_relative_file": "coverage-20261101/controls/button-action-layout-proof.json",
+      "sha256": "69c63105ae3252cb1820ed75d3f8b6f33929b68366f844cd3fc615a0f35a7250",
+      "origin_sha256_aliases": [
+        "fd9c51516a33dd6208bc6fbff3424faaecd8e5903968c6efd451fa7f09872b5a"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/controls/button-edit-metadata-static-0001/button-edit-metadata-condition-data-guards.json",
+      "sha256": "bc09e6aa0cbf94c2637e338d705f8f787f46e9f28dc4b7a1a22dd69734fa62e8"
+    },
+    {
+      "task_relative_file": "coverage-20261101/controls/button-edit-metadata-static-0001/button-edit-metadata-profile-candidate.json",
+      "sha256": "d7eb4c24d9beb3b419b31e01226971bc2dc2073d797e3faa8c9121b2526ff0a8"
+    },
+    {
+      "task_relative_file": "coverage-20261101/controls/button-edit-metadata-static-0001/register-typed-helper-sink-eh-independent-supplement-0001.json",
+      "sha256": "2bc69dea4027c6291ac4a350a86b15d348a1a7d254c66d6fac2cc0bbe0f39047"
+    },
+    {
+      "task_relative_file": "coverage-20261101/controls/button-reference-read-profile.json",
+      "sha256": "c225bb3c6e0a32cbef4b18a1e79d4fe2c6efec7cf28b2b38130ed5f6d9beb9d8",
+      "origin_sha256_aliases": [
+        "5f173c0aa49f6379663c6841bc8f3b88a85f5b8aa358af41f39bd59de4b1828c"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/controls/installed-control-abi-inventory.json",
+      "sha256": "0418175f0c8c19b607099c99720b926f74cb76c4af1d7d950d18941df85dd01f",
+      "origin_sha256_aliases": [
+        "29690b2352b2a6fd1381b827ad60bc059de017cb83c2ddfe69fca3b3ae4a8ee3"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/headless-run-0001/field60-raw-rpm-profile.json",
+      "sha256": "93803773a9520397b8c82c19425730ee3a6356c000ab507468b23f3c086e673f",
+      "origin_sha256_aliases": [
+        "f48f3433c3a8edc8d61ad6395601c5814b84574fff0f36464f3a7dba6b4f2c39"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/headless-run-0001/headless-reference-rename-abi-profile.json",
+      "sha256": "8c2de866700aa57378fc7b226ee943a59d6f611df3c6261aa9f184f459fb6347",
+      "origin_sha256_aliases": [
+        "e4272b26d594b705feb0692f7db995e295f5effb37a7f9de7c1dbab6d59d380f"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/native-trace-preparation/afx-current-app-static-vtables.json",
+      "sha256": "c38040bb52718fe265c38ec86340c80b5d6dbe805e1ba9569f9667f0632f79bd"
+    },
+    {
+      "task_relative_file": "coverage-20261101/native-trace-preparation/native-root-global-read-profile.json",
+      "sha256": "c926f761ee4a09bfc00e34f24daaaaf2099891a65756bef782fe7ad1102f7601",
+      "origin_sha256_aliases": [
+        "33a08f65da63a0315a7f74909c664428a71fdff76116fa665dec07297bc2b105"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-metadata-0001/cached-schema-output/label-metadata-cached-schema-profile.json",
+      "sha256": "4ee8958e79dc40e51f0d41671bcd9941d4f2a321cdeee948a2c4f2d9bdc7b6a0"
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-metadata-0001/cold-init/cold-key-exact-constructor-data.json",
+      "sha256": "b41fae26f8ba350feae872eb27d3479ddff828cea0872531fc586c3bd3c652b0"
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-metadata-0001/cold-init/cold-key-initialization-profile.json",
+      "sha256": "c54ec9a320167e93b74a0847a0b74735fca50195399895a601c7e9a59fafcb07",
+      "origin_sha256_aliases": [
+        "c047e66f6ed0661d01c2dad9cfa0ea4cdd9bc50631af1ec7480c0ba774540305"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-metadata-0001/cold-init/cold-key-map-layout-supplement.json",
+      "sha256": "aa7ee9a08cbe250ad89df075dca49db7a7a11ed2f58b57543d7d4533a3d165e5",
+      "origin_sha256_aliases": [
+        "349abf11f912a730f99d7f3f45cc3f97644eb9a2c330a86c1399b33131cf0992"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-metadata-0001/cold-init/engine0042-import-and-component-guards.json",
+      "sha256": "27ca37b8ce1b678da5404bd906ff2e1da923a55a3fcae56247861d568745e1b5",
+      "origin_sha256_aliases": [
+        "7574fd914a65966abe2d496cf5a6a8708e51579967318ab9228a30cc62ce5b58"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-metadata-0001/label-metadata-native-profile.json",
+      "sha256": "3ed3a5b1bb0d06fc7fa7f90bb810c4f8f085d0861a148c4e3c156a7dd8f737b2"
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/generic-map-destruction-normal-cfg-0002.json",
+      "sha256": "fb0982d014d8a874a96f3664a8b265596994d231442186a0110b8e4b550f1aeb",
+      "origin_sha256_aliases": [
+        "194055355fff1a0ca237b5f2587fcb00af8615bdf98de54d78bfd091a34ff0c5"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/global-json-cached-label-read-profile.json",
+      "sha256": "505d4531f2140594362808f16505a19f10274a29ec197b4675bf0c5426d323b6",
+      "origin_sha256_aliases": [
+        "97277375d7531ec4106856f654bf7185d8e56b740310a5241a688ba260bee802"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/json-service-raw-read-profile.json",
+      "sha256": "4ee7aa3bba378508e336c12161358c6869400d71d165e97ff6122fef8c6400af",
+      "origin_sha256_aliases": [
+        "b825e823e7e6a9d5b3c5cc8a7e898d017a08391470d66c0b87153c574af45ab7"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/review/pm-aux-map-static-closure-0001.json",
+      "sha256": "c41fa770d1fdc05987980399f9d2b2b54be721a95f131582af69f09e627b6e01",
+      "origin_sha256_aliases": [
+        "9c587970142a3ad229c495a6ed29b62082b96c2bd11dc22fc969b75e73986f7e"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/review/prepare_pm_aux_map_closure_0001.py",
+      "sha256": "5dfdf0a227f217b7df6b38df9a874f7e28f5c93b0cd0efcc118253a84a5f44a0"
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/scalar3-helper-glue-profile-0001.json",
+      "sha256": "ea157ddd0d6150c57a89ecf977545b80056c7dc4b7ea365f15d46eeaeded6588",
+      "origin_sha256_aliases": [
+        "dd20143a27742198a7c32d3588ec3b339679de4ad5551a2812db21103f9e883a"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/properties-values-0001/scalar3-native-owned-candidate-profile-0001.json",
+      "sha256": "8707265aa80476cb5a5238209456599608c2204caed4dc9c6a9604c0874ceffa",
+      "origin_sha256_aliases": [
+        "3e752d468d3444b7fd404bbe60f175c35e1c0626c6c259594bac583cf58dc842"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/audit_reference_rename_persistence.py",
+      "sha256": "2bf3f11222775ca4a0015ce14654d2064fb389fec9fc7566e300f1232b2b3339",
+      "byte_length": 8127
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/headless-referenced-rename-plan-independent-review.json",
+      "sha256": "51e8fba2109eb951976334b0cca3f37cd1c434dc4e89668dbf7458fe81cce2b6",
+      "origin_sha256_aliases": [
+        "721a110b438fd82c1be558012b05b5bdff76604658c54435ea2244de018f7bce"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/headless-referenced-rename-static-plan.json",
+      "sha256": "544f9f590f9e697adb842b04126c4a1db4cde0a2b71addcc94755e02493d24c4",
+      "origin_sha256_aliases": [
+        "891c2f7458baed240d32c0e0107995c09b97f73b6cf3bcd91dce59fbd7f5578d"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/headless-rename-bd83c0.json",
+      "sha256": "de8552aa547628ef345f16bf961349013718db4ea108d4e85a08feb3fa66b661",
+      "origin_sha256_aliases": [
+        "7b8176553ed969afecc733052a31c0ece9444661d84cf816457c2b5dafb88da0"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/headless-rename-mfc-ordinals.json",
+      "sha256": "9f15411bb0ea863241baf04dfc2c5d820399074564b1c14841ec9b49634dcd57"
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/live-label-abi-profile.json",
+      "sha256": "385f059a4d99a091413d97cff3ce7fdce196a8da221ce264cdf26a481da0eea8",
+      "origin_sha256_aliases": [
+        "9ab9fef153e982c0a53e7a758dcf9eedd2c8797747acf393a85ce47eeb858d3a"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/live-page31-flush-abi-profile.json",
+      "sha256": "0c146979f36cafe17c5d74e0b4f7876e75b7f114479c003a24a5c10428761df4",
+      "origin_sha256_aliases": [
+        "2faf2d98ec515fca1b1896c0de5b53b59904f2e46d8937399a41a4205b7200ba"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/mainctrl-doc-save83-full.json",
+      "sha256": "14279f1d710e90cf1ad83b990a0e6647fbbc76bb2da102b5351cbe05697f5e39",
+      "origin_sha256_aliases": [
+        "e497f5e2b86045f40d2d366b3d50af16fdbd64220ab4b8457a07069fe7929ddf"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/mainctrl-persistence-abi-profile.json",
+      "sha256": "79905517a2f4d2cafd2e2d3c767bc4ff98a71828a6c966c00f9a0514c47fc842"
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/mainctrl-recordset-specific-methods.json",
+      "sha256": "b01142a658c3a9a6512ec0a4ca5f56031194d59e1701b5f859844c20c3067d1e",
+      "origin_sha256_aliases": [
+        "570aa091817337ffef560195758149591ff7aaa88705912bfdca91f814214c58"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/mainctrl-restoration-guard.json",
+      "sha256": "c179fadd0de2b6e41483460e0d5debe69317d9cd9b4126c3cf540eea64f4b2d8",
+      "origin_sha256_aliases": [
+        "ff9109b8534e7345b2a1f8ed5ab70218379dd9b62cf44baafdcd7ba34527b66a"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/page-doc-save83-linear.json",
+      "sha256": "b998b548ff312e501d136ede79e32b9302a136253d0b9ebf0e6a5158e79039bd",
+      "origin_sha256_aliases": [
+        "594dfcd2bcc67c891a5d90633c7d69ab3c4bf2dd4cc97aab2ff56e8a5231a486"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/password-empty-string-and-gate-proof.json",
+      "sha256": "e13fb906571280ccc18946edeb7870264c3b6c1a6028086e985cdeb079cd424b",
+      "origin_sha256_aliases": [
+        "ebd86b50d476af8ebeaa6e1be99b717b7253f367ed7f664ec52de5c2902d34de"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/reference-rename-abi-profile.json",
+      "sha256": "6949c59ae9399ed4f2e13cec06019bc5a294fe635bb75af800cefd135afafddc"
+    },
+    {
+      "task_relative_file": "coverage-20261101/references-view/verify_referenced_rename_restoration.py",
+      "sha256": "2de803ae89d5378b21076ca64435ac836121aef6c15153eb44b7eedb97fdd25d"
+    },
+    {
+      "task_relative_file": "coverage-20261101/state-reproduction-run-0001/headless-reference-rename-abi-profile.json",
+      "sha256": "8c2de866700aa57378fc7b226ee943a59d6f611df3c6261aa9f184f459fb6347"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-batch-scope.json",
+      "sha256": "290ad70afbb80686313c0921e7b35f91ce1c681aa7ed2a4d120c26c4921aa6f9"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-group-array-abi-profile.json",
+      "sha256": "6f8faa5e6f5579ccd33b40deab6a67cbbf7f495fff72adfd3d612f6cc531b3c6",
+      "origin_sha256_aliases": [
+        "adffdc9553847960449e9574df5679e98520cbe746768ee4f1ccab0763a32004",
+        "67e8895b88f272e696b99447658c91c326177e09a9c449734bc52e1d6d28d4e9"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-group-delete-abi-profile.json",
+      "sha256": "25cc10ab49a48637e38c2dcfda43533e1361177e31e00f5d36edbb7593b737ba",
+      "origin_sha256_aliases": [
+        "a27414f31ef574b0fb1de51516642cf7a89a99583ee64393781dcb569d1bd454"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-group-delete-static-source.json",
+      "sha256": "7621f601d55f053de054860197246e5c3309a13f2bf998b82783e3f8179b6196",
+      "origin_sha256_aliases": [
+        "6dea1f8a393f34bcf4c15e73a38a076de9170c240387eb5deba660cd77af3e03"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-prototype-owned-editing-abi-profile.v4.json",
+      "sha256": "9b0dd4754aa9db47f2ffe0b015401c96b5b526c8ca5a1bc7386e59458a0ca0a4",
+      "origin_sha256_aliases": [
+        "b4534db22b2c1cb0417996d593001c048bf9369e848c3fbb4da2b02805ba1f4a",
+        "2f55a17589b6c6a6c63224806f781344df9592cffb80f6767e79b255fd964127"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-recipe-native-abi-profile.json",
+      "sha256": "6193799757fed8e1de80f1318c15a6c87e0c495bc795f99c0bf6c01b2eb0d939"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/data-recipe-referenced-rename-scope.json",
+      "sha256": "80ef9f52e36bad1a8b760736880d1d89c272ed2c2dea28108d5679f4dead50bb",
+      "origin_sha256_aliases": [
+        "d7e795173fc35dd57be42d2fa7a2c69bb7878eac90c8f1d3349500f1916a1f00",
+        "600e93a9d9df6218f79d7879efc7830e164f0d76d307ac03fe1f90bb77e089f4"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/add-driver-prep/device-installed-driver-add-abi-profile.json",
+      "sha256": "44a7bf21fe51561250329044b6301a6c4485dc0fd96eed1e044b66a0e3385441"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/add-driver-prep/device-installed-driver-add-abi-profile.v2.json",
+      "sha256": "d713229c98e3880c28868e211c116fae2479ff7d27b9232cbe80c90bd99a0507"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/alarm-native-owned-list-abi-profile.json",
+      "sha256": "44967a014635ae34e42201a5d2dae47f13c9e3edd9111dcc062533ec2ba93a43",
+      "origin_sha256_aliases": [
+        "b08d1b8188ab24f77bce26ed5b9a1218b4b6b52f8ae414e9366ce247d7daa817",
+        "cb1a85f179cb891d19a8f46bf6d3325828ffb3656010a4395f7fc697e827b4fc"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/alarm-original-selector-set-abi-profile.json",
+      "sha256": "bcbfb36f4f79531eb15ee1eecabb145d93b9e198ee860377b52072e38c256d27",
+      "origin_sha256_aliases": [
+        "92e59262a72f09138e4493b75dda6f0d870d42ff2bd3e5ccc90d5a9bed4d200d",
+        "205c0fb4ab576d8de61e04bdd694a4039f083d24560cdddc78e82cb445cb634c"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/alarm-typed-specification-abi-profile.json",
+      "sha256": "95b1644500bb89a60094e6ba42ee44f547d4868e624fcfbc5c9ff2a7352af742",
+      "origin_sha256_aliases": [
+        "d9805423783b249868b7de536ceb8a8db136f51adf8986f05b40b76b695bf98a",
+        "bf670982429c903769fae5a5c122ae26ef7f745c197fc1915e30eb59adaeec33"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-driver-properties-abi-profile.json",
+      "sha256": "6d2c19d30195b2796d47a2e14bf02a324e4187f4bf9cdf10723033675080c806"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-driver-properties-abi-profile.v4.json",
+      "sha256": "a1bf858bbd8ebb561b216f0915c5431a243d00eea062b05f58aee151934bccc6"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-native-original-profile.json",
+      "sha256": "f7630e22c96b86691e909973d30062ee8a2f52067c8c143bde053dc0d0e995fc"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-native-raw-preimage-profile.v8.json",
+      "sha256": "656cf9fc7c158ff8588dc106ffae2ec108e33e8d3e24b280b967e0f896705d76"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-node-loaded-parent-state-abi-profile.json",
+      "sha256": "914aaa00c19386a4a00346c868c514d0e51864e1b352df528395f0aec757553d"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-node-owned-abi-profile.json",
+      "sha256": "e827853f68f622be6a3ff9985621025ee0b3d392ed2e86306338f484250cacff"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-node-rename-original-persistence-profile.json",
+      "sha256": "b0183e1e9ff6be9828b462f7005d2a7893f69b32622234e4b0e7c12d84d6a73f"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-protocol-in-place-abi-profile.v2.json",
+      "sha256": "678013325859b681f7ef5eb0a9efa843a70dc89791f75f943231451716e4c795"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/device-reference-aware-rename-scope.json",
+      "sha256": "9b4b9ca9721094ac9f40926f17de0921105eb9cc6d9f214cbb54d30132c7e396",
+      "origin_sha256_aliases": [
+        "9713ad33d226b43c5ab84b7561cfa7cb125f67cc96fd6aaf37d87fcaa3e593e3"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/h5u-native-store-empty-string-profile.json",
+      "sha256": "3467ea7763bbe666b7685dca54e89baf6935df4df6390b085a50a60136a2ee44"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/iot-native-store-framing-profile.json",
+      "sha256": "4cd9bd6d564d7f43ac2676d79573c99a357afb5e75b459298c504f0418efbf1e"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/devices/memory-driver-prep/memory-driver-conditional-store-abi-profile.json",
+      "sha256": "32524d8aa6df3428dac4290d9af5303a9bc56811d8c58a47eafe2e4b7b959702"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/recipe-matrix-abi-profile.json",
+      "sha256": "07a69457237d94504e54b6f389a06a441371e204ee47bc9d1944018a033a244b"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/data-recipe-device-prep/recipe-persistence-fix-0001/recipe-native-named-persistence-profile.v2.json",
+      "sha256": "475dbd71c1288a74690ee80c767f3eeb1af2a9df7d43446270bc784390286171"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/native-project-check-prep-0001/native-full-project-check-static-entry-evidence-0001.json",
+      "sha256": "da1cf174286c38f8ae335b3b0d76988694d4070c28a112edf29a6f8fc35d201b",
+      "origin_sha256_aliases": [
+        "3814a073e3555e1b52b737630b8c06e6fa2f57b64003c44e731c7156b6a70226"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/button-actions-abi-profile.json",
+      "sha256": "0f0d951f442e9b6ff2db9ea60ba4b0bf34f1a3225d5e55fa19bb782614bdde4d",
+      "origin_sha256_aliases": [
+        "b4072dd8e224009ed4888093c99bd5a286f824bf160b7e4fd933a6a60f018ef4"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/button-actions-abi-profile.v2.json",
+      "sha256": "c9aa5724ea3631fe09326ba869c1c7efe47437504952023b3ddcafd79ea2b48a",
+      "origin_sha256_aliases": [
+        "eb4685c0ac2c611a8ca0acba7a4e3e197fdd5fff44e16aa5853ef02e8b48bdad",
+        "3c44f38469afcd99b37fd1c6a4bc0788bed788de065272beab5de539b8ecd53f"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/button-string-array-fix/button-string-array-static-proof-0001.json",
+      "sha256": "f6c6f3e24bf98d4dcca4f541a70925bfd39748ea302b76ae9cc384330682fde8",
+      "origin_sha256_aliases": [
+        "80c61c6c41d7440332424051f42676abe042e01dac0606e9a0109b2d42bbea84",
+        "bb45556e8f0f9e70e2724c00d54a34b9bbd8f5d3576d678ae684b46ab0d45bde"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/contained-control-image-members-abi-profile.json",
+      "sha256": "e484b72d2ef79314ec620422121bfff2eff54b03d6c867e40f9b9ea4848e8060"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/curve-table-collections-abi-profile.json",
+      "sha256": "375a6bc289163784671ce5d346a15fa7e81e15f3ffbbc024f7d887ae79ae8b37"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/native-animation-list-abi-profile.json",
+      "sha256": "8a5cfe13b43cb6a971a84cdcb3055708d75abd3b2bb9e8aac69e4cd093aa5548"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/native-animation-list-owned-abi-profile.json",
+      "sha256": "6b255d120981401e189d2cb87d32bb40e6ac23a950d0b1774b786a85e64a4f01"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/reference-redirection-abi-profile.json",
+      "sha256": "30a53c81bc92bc5db9db9ac07c9369963b772ea0bab9104970bfbd7f17552325"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/reference-sync-abi-profile.json",
+      "sha256": "1316a513e76039066ef72e7434dd7b883f711db6f27fe18062d8a4213cd82eea",
+      "origin_sha256_aliases": [
+        "84b9bbc5a227f8101537bd259aed944c42c7f068a46ffd0a7271c46cba2a9fe8"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/control-events-abi-profile.v5.json",
+      "sha256": "dc6b0a6022a9aa5fa658f65157959ed80a0b0ec8e2768218eaddd784fd915781",
+      "origin_sha256_aliases": [
+        "67767834f8920e6637a0be085b47d7b6e036f350da7063f8d70b94242c4b6ae8"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/control-events-abi-profile.v6.json",
+      "sha256": "302ce93cb066494bec00f1622957c75573ba31fec5b005e27d4a0b23d9dbf4bb",
+      "origin_sha256_aliases": [
+        "3655dad1ac62f0953554e87ccebff87e724da5440b8a322241bbcdff63ff1ade"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/control-events-abi-profile.v7.json",
+      "sha256": "5c371cc0370ffba540115ff0dff04cd9711ecb32a4e8112bfbfb56c5ad52aac4",
+      "origin_sha256_aliases": [
+        "94690b6c61e2a2b7510a7a128bd963f1ef1844ff1e1ad86f7d05b581e6c9f42d"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/current-template-control-abi-profile.v2.json",
+      "sha256": "3ad5b03872897a6a5313fc06d354a6cb41123cc576598e18a242c18a35e0f1ca",
+      "origin_sha256_aliases": [
+        "18a4f65f987d18fa2e43a998f50e36d1e269db1563b41bc3ecd63554fb52a82b"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/drawing-command-abi-profile.v2.json",
+      "sha256": "5676844d86c1dea0cb45a5309f9d259b82fdfbc7150642dadd451392b0c58246",
+      "origin_sha256_aliases": [
+        "bf27146170e0597942064eec574ffcec0d9ca5e95789ca8ea79d083fd4880a0f"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/event-parameter-semantics-0001/compiler-derived-cache-0001/event-compiler-cache-contract.v2.json",
+      "sha256": "46eb22b202751b98ef7b9570a9d37ea8b1828ca42f7d3b12a146159a8a3e612d",
+      "origin_sha256_aliases": [
+        "328ca66411fec5e43e573c2cac08dd10cccaaabbed57fbc5ca7ace071a2cfe5c"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/history-store-selection-projection-abi-profile.json",
+      "sha256": "b22e679312aaa5d506c474caf4bbb5209eb6be938305961e02eaa228b70ef5f9"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/language-management-prep/language-management-abi-profile.v2.json",
+      "sha256": "d9b5a48f0157d961d8aafcd96b8cc34382cdcca8d73d5d4919b258fd22084f4b",
+      "origin_sha256_aliases": [
+        "2b0748a40640416b3b69a3e489fef2e6353a4e8ef91f4ce4566ad17caada5596"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/language-management-prep/language-selector-abi-profile.json",
+      "sha256": "b497bb33fccab3c33643fce188ba8b9aff7a5a5d564e67b35ca0e47eba7bd2c7"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/linguist-editing-abi-profile.json",
+      "sha256": "81a210a950d9c2e53c49cf9f41566ed1d0a8f77867034cf3e05c12b0464f5d2e",
+      "origin_sha256_aliases": [
+        "e7f62d3c3f1891c0f5bcd95c86c4cef95273f64bf9b0ccdee805159b87dc8174"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/linguist-open-view-refresh-abi-profile.json",
+      "sha256": "7fe2c4d714ffd02e26bfd66faf462c8e6e8fd6f1414dbd38ec335589271d0116",
+      "origin_sha256_aliases": [
+        "4f5f403111548179b37b0c851d81c08ce33231e65193c620b45d1168811ac925",
+        "d7b65eafd28b43b0cc4690f587e889323d5ae501f11818331f2a95f975978b00"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/native-control-placement-factory-abi-profile.v3.json",
+      "sha256": "e1361a8d83ca1d48bc70417f462f3b072d43789278dadce383428cdc9c4e633e",
+      "origin_sha256_aliases": [
+        "85708fdbb8d537dfc8f3e4f1e16aff0d9000074012a644e072e96f5da8691dbf"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-document-properties-abi-profile.json",
+      "sha256": "94af8d697b9adebdafec071c000c74ec2b5a02df1c54fd084e4cc48c6f14e05a",
+      "origin_sha256_aliases": [
+        "66159c66b8cd05febcf5e7f03539123c2a9a86490c2f552a94253bf305f00ab8"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-document-properties-abi-profile.v2.json",
+      "sha256": "80e24990a0e7acc128a1f04f24f1cb2850d68e77b67cbda43fc022876b2d813d",
+      "origin_sha256_aliases": [
+        "d383ce0d2595b4d08efc6526d1f940caca5aadb7fc405020af247f3d38313965"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-event-definitions-abi-profile.json",
+      "sha256": "96fab413b53c6f0967842f67e12c165e530e0a578735ff023a270bda4f4fe0b0",
+      "origin_sha256_aliases": [
+        "ce0eea49c948eea9bf99d6ece908a4cce74630bdd1b38828412fde80a2dc5429",
+        "1d89f2b8429c4adef3b9fd9abc4847057d9b0007577f2668dc48d700e40006b8"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-event-definitions-installed-declarations.json",
+      "sha256": "64e50b4935369b1e21bbfba7d3f6c761d87576fbd3fd1f54da5c7cb13c143a68",
+      "origin_sha256_aliases": [
+        "d9fe3d4ecdfc02dd52540f7967314270c6c929ddec176f6e859c50c254267725"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-event-list-abi-profile.v4.json",
+      "sha256": "5a157bd8e5dcace3ac0a6c0d87f1eefc68870a4cd565f55290cd3c842433f55f",
+      "origin_sha256_aliases": [
+        "bcac04671380217cb84145f44b4ce9cb1522e451eea14137b0f5e573a9a90825",
+        "ead2d4f64616a15224ef41571abcabb8bc7cd204c9b103446749f90588a7fd69"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-event-source-abi-profile.json",
+      "sha256": "ed24caf4f723c9528c9422d427751c8eebf9e0916426ff3c811c1da88dfaebcf",
+      "origin_sha256_aliases": [
+        "f5a7e311ebd2db96a95ee3179f7df765e1f50f37cce14f37648c3bdab22d834c",
+        "57777c316cb8054146b8256504bba6e371b92e5441950fa095a5180f67cba3a0"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-name-cache-abi-profile.v3.json",
+      "sha256": "10063b9e97180f958558f7159c0f141893198e9b5d78082eac112800f17ea777"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/page-view-open-source-contract.json",
+      "sha256": "feb0f89e3d0eb9808550bb75610c5c6242d7d1d81833c266fd8fa856928f3f58"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/reference-graph-and-rename-abi-profile.json",
+      "sha256": "3a49f0579485d7fb1f08c8698e1392dce72b765f3d30e0367996519f7a64b542",
+      "origin_sha256_aliases": [
+        "99ca0c2c5cd43baac791b86cebdfdf85367ea6a21cc9c6534dbf1ebeafa9ab08"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/reference-prog-compiler-prep/reference-prog-compiler-contract.json",
+      "sha256": "dda528b892e4a196cca05a08c117c1673520784ba18c6386f4d4f0a83c5798b7",
+      "origin_sha256_aliases": [
+        "be8c3dba3d581edf0cdc7357a9428f4d5f9e2ca6cc9152b846585d2918316913"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/performance-prep/prog-original-generate-trim-static-proof-0001.json",
+      "sha256": "2aa2e1b288d36343369e20de11b0c6e11b66b3a8f6be9fab9ac70bbe541c889f",
+      "origin_sha256_aliases": [
+        "28b76a267147b745ed19bdcff8bfd49d027f460fefdb0cc49c3dbcd08bd81577"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/performance-prep/rootadd-prog-empty-compile-static-0001.json",
+      "sha256": "4d59d1bc47ff20b81b70b126b63a8093d4265de22216a5b355c3ea5c7abdd147",
+      "origin_sha256_aliases": [
+        "7513c8d78d3dd0c89b47926c840c85ec15baacb0aba67da7dc0918e0b7dc56f5"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/project-services-prep/domain-project-check-0001/project-check-domain-abi-profile.json",
+      "sha256": "2ced215f18b562d72d78d568d956ae436dee297b26a088eb5cfefe7d855240b9",
+      "origin_sha256_aliases": [
+        "c676217196abd99737c961f6f46b9803e0c4ee37852d965cf1a580d611e1a4a5",
+        "d3d0f5ef5122550684114fe58b3b9700e5afefd62f1a044d5e0d5f66a5b54a90"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/project-services-prep/page-view-open-abi-profile.v2.json",
+      "sha256": "bc4ae29dd4792c5bd9cbe7a7899e8dd44fee24315fedcdbb7521d843aeec4e41",
+      "origin_sha256_aliases": [
+        "50579ca3e72de9fe6511465eee806ead747f98e56ea5aaa05f819f8968a85d62"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/project-services-prep/project-compile-diagnostics-abi-profile.json",
+      "sha256": "2898a5f2af9e7a8f753f34a9af44a9cb125648ccc4f85f9bcfb99be082a52ac1",
+      "origin_sha256_aliases": [
+        "387b158d0cdb5cb525c02609c64058e0c5f2a933481ac3c8e1a73e7c30647b5c"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/project-services-prep/project-lifecycle-0001/project-lifecycle-abi-profile.json",
+      "sha256": "8510962665c0c33733749e997a3c2f5919a558bfdc5acde1d36f22fdc3f2e0b6"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/resources-prep/picture-contained-reference-abi-profile.v2.json",
+      "sha256": "109bcaa00d8383fac3102aecc06a4e332b3a89659a4ecdb10dad6d24ba74cc80"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/resources-prep/picture-contained-reference-abi-profile.v3.json",
+      "sha256": "fd8d62afc5196338a0e84d5148951122a8fb3d1d0bbababeac79ade0ea7f5662",
+      "origin_sha256_aliases": [
+        "b8d1bad78f93642fb11d4b809dde9be1c3ca6dee33d9b024ef9404841b5d8581"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/resources-prep/picture-edit-abi-profile.json",
+      "sha256": "753a7e367ee7ae8500e142098d0a598bf3284b14e571883ade5791cbd063fed2"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/resources-prep/picture-edit-abi-profile.v3.json",
+      "sha256": "634f303af66167b7500eb000a6bcbb3eb95ab94a89df129d9f026c49ecad91eb",
+      "origin_sha256_aliases": [
+        "15791093cd613363e9c49fab752c318e873d89587de113da15989dd1d9a425ad"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/resources-prep/picture-raw-catalog-abi-profile.json",
+      "sha256": "88b03c0ea5faa1a47abfa2e8f371529e96f39a932970db9726cb70d50e026c9c"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/resources-prep/picture-vector-create-abi-profile.v2.json",
+      "sha256": "d40ae1cfd07054df70c2233e03254201f98858544a970db2a8d4fafeb8496088",
+      "origin_sha256_aliases": [
+        "ae946ee4eda9fdcf985ce603f8bfd558407cc04c2a32a0a3ebb280459305b676"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/lifecycle-prep/strategy-document-close-abi-profile.json",
+      "sha256": "a855dfd62099b42aee7e6863feef1254f65078f3629b92ef3cddc49ed9c7d6d3",
+      "origin_sha256_aliases": [
+        "b23816c46a644cabf04c29cf4ad5846146841bcff4322567dec38160913412ec"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/lifecycle-prep/strategy-lifecycle-abi-profile.json",
+      "sha256": "aa53c872a02fddc2dfa10f5e4bbc091dfefe243cf0dc770c943781710b9912d2",
+      "origin_sha256_aliases": [
+        "196b87fe84290adb8ca1712ce6a5e059ee479c45c696ec9264c68346a7da1a26"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/lifecycle-prep/strategy-protected-copy-abi-profile.json",
+      "sha256": "8f92d4d50a1ad813ebb7a853baed59ca82078289162c731294f8462261973e8b"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/lifecycle-prep/strategy-rootadd-generation-abi-profile.json",
+      "sha256": "02817e7e5cae3583a266cff3cc5d3a58eb6adb5d843221897f7f6c197ab121cd",
+      "origin_sha256_aliases": [
+        "f40e60924c1a020e180f9eb5a467d144121867262ff5b4e8739087d2d4f0dba4"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/product-capability-prep/strategy-product-capability-abi-profile.json",
+      "sha256": "4446bafacd06ffc150cfc20c3993d79d82a4ea336b7bdac015dd0b2a40e13106",
+      "origin_sha256_aliases": [
+        "5c44d1dc605c0a0b4bc26886b9586bf5b13fdeb7ab02ff8d0d30f72dee5cdec8"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/product-capability-prep/strategy-product-capability-static-proof-0001.json",
+      "sha256": "d2aae10764194f5779d6e6bb995decb78bd42696521172b8d846e101068fa00f",
+      "origin_sha256_aliases": [
+        "80f79d7f37eb69c231dff7588b5ec23ca2ad9689aa7c643c827479135112b60b"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/strategy-native-primary7-derived-static-source.json",
+      "sha256": "9bca3774acd3dda34b327e0ecb527317320dfa0bbce364794b19c210ce72d7ee",
+      "origin_sha256_aliases": [
+        "eab1983f15a0a03581d87d6b3b9fc5c4febdc8bc7ac2c4f8dfabfd33f815eab6"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/strategy-node-abi-profile.v2.json",
+      "sha256": "7198f12224c7bd209dddf74c3597f93e96b9994c11877cce1b71d53f2c527fcd"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/strategy-owned-generation-abi-profile.json",
+      "sha256": "38f807cd36b7683350742d850c3d7b31255cee211cf7b1eb3ce4ba44861bd1ef",
+      "origin_sha256_aliases": [
+        "2c84a97fa0adc5d65f27f8d4ceef29442fd908d64911b711897d95b8b3826cec"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/strategy-prog-source-normalization-abi-profile.json",
+      "sha256": "3a60c7df157052ad792a436ae1a42d52fcf2fbf51ee8a5df92c2e762fd93807f",
+      "origin_sha256_aliases": [
+        "cfe1cd1b86539a6bfabbdbd616538a1a627f4861865f6a15cfdb25e38c54eb37"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/counter-ddx-static.json",
+      "sha256": "40a9fa08ebb738470072dbb2fa26faacbdf253afd26bc3a4e14275741f48efa2",
+      "origin_sha256_aliases": [
+        "a33f47c81f3375ce2c4eb9464624d422f7f8115b289c2ab210185dc4eaa3a528"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/data-condition-ddx-static.json",
+      "sha256": "9ee2152fa6aaa3e32e94337aab893732794b5ea161ef929f01eea5259029ce7d",
+      "origin_sha256_aliases": [
+        "b3dad64723fc7b61fee6c9c741ef07b25ceca28cabc82c2d30710dd2d93593d0"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/data-limits-dialog-contract-static.json",
+      "sha256": "397a800c3459f205206caa7d4dbf6bedc8e613f40ae7c1cfd3473b0db2cd7463",
+      "origin_sha256_aliases": [
+        "edc8d89279ee2e059c7fc0d81333847e050d5d200b6da8e05740eab9cd136dff"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/if-ddx-static.json",
+      "sha256": "a5aef310b85b4d623c62ad97fd217942d2871c3efc8d321d43efc456bc8e177e",
+      "origin_sha256_aliases": [
+        "ffd9677063ce927ec45f133de6f41fc3f23f5c504d5fdc5898d0302b7c681be9"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/original-combo-init-resources.json",
+      "sha256": "909d5c16d7441dd04aeb73ca0b802461a737b30f5b4c41f05482a7f5644eb9c5"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/proc-time-dialog-contract-static.json",
+      "sha256": "f1a7d9a06909dbedc60495b07cd326c7f09648c3ff6363be273122671b1e8fa9",
+      "origin_sha256_aliases": [
+        "e7b544988f03a61e117c8f9f485fa4cdf9548cd12e4699e7efd356d0b94ea646"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/strategy-original-property-page-resources.json",
+      "sha256": "7e3d16d6efb620f0e05c6f568a8bf0cf41d2d9752ae4c2da75683a83fb46d41f"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/strategy-standard-svr-abi-profile.json",
+      "sha256": "32f66fd4bc80f84d06400e478e4c7db446b8e862cdcbe68c8ea01e13c2affa76",
+      "origin_sha256_aliases": [
+        "46e05aaf70494feaa2844503a74b2e86a9328453b5f571421d1c55508e7c1cb1"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/strategy-typed-parameters-abi-profile.v2.json",
+      "sha256": "3614ad4267df1e680533687f3fbef832f0a377a7977ebd9e17385ead077ca0b2",
+      "origin_sha256_aliases": [
+        "e25ac3386b546225392cec382ad157fd1cb574c1ee8b3244d7d161cdbe0df8a9"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/timer-ddx-static.json",
+      "sha256": "c1cd5db6b6ed059efd09ae65bd65bfbb3c15253f8e8f7da3e52bf7af254799f7",
+      "origin_sha256_aliases": [
+        "d0a512a26b4dc8cdf656286c76659dfe3ebb5995f9012e92570a29bb470e00b4"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/typed-parameters-prep/wnd-dialog-contract-static.json",
+      "sha256": "651d0db764423ab903eddd16142db9e867331a524ea77a775e17c347b61c2d1d",
+      "origin_sha256_aliases": [
+        "f9f6f881c86e7ccf2336484bc44cdee35768b50666459f81de81534eb11e403c"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/working-sync-prefix-prep/strategy-working-sync-prefix-abi-profile.v2.json",
+      "sha256": "6d3b3d4819e7987d428f5a0ef9adb7b7507b4b9c0aff118e2087cc067c1bf892"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/strategy-prog-replace-profile.v3.json",
+      "sha256": "88d5b78255c602627185fe3fa3439b2bb21f41aec907d821359c11a722495c6f"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/trigger-context-prep/strategy-event-trigger-edge-abi-profile.json",
+      "sha256": "eef2480e0f9c1902078331cd0e90c844837a6eb056a4aa3fe68e4d1ff38e3121"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/trigger-context-prep/strategy-event-trigger-read-abi-profile.json",
+      "sha256": "04e788d67f77b1e23e5aea148cac6b7313214577e1c7ec4ddca4a83ddd9387f1"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/trigger-context-prep/strategy-trigger-context-abi-profile.json",
+      "sha256": "44f7ddb25aeccffa6ffecb7683ea97bbe35e77fa5dfa5d7423f56fca8b5b6b82"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/trigger-context-prep/strategy-trigger-context-abi-profile.v2.json",
+      "sha256": "e212e2eaa5d368e2ebd5efa266fdd1c48f434e39d1adbb338c864aef1fe46e9a"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/trigger-context-prep/strategy-trigger-context-abi-profile.v3.json",
+      "sha256": "c6cf61e9fe94c1c150a2eb30743a7bcf0e7becb7ce6d287c9e4929c63865f2f8"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/strategy-prep/trigger-context-prep/typed-ui-prep/strategy-trigger-properties-abi-profile.json",
+      "sha256": "c91012457e9ec76ad1cf38fcc76823d6590dd109490b16b44d9cd0a7dfb3a999",
+      "origin_sha256_aliases": [
+        "ffcca747a9bed6292f3a8880c9b039404443b93dec33b7cc5fe7e3142f8605f3"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/typed-properties/control-properties-abi-profile.json",
+      "sha256": "1944705fe9b567dd96e1e4e1ebee5542a58a3cf0f1f364f19c18f2c4830d558a"
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/typed-properties/control-rename-scope.json",
+      "sha256": "f2850987d2ed64ed64a3c4898782724fb982c29d103bed225a660f6fb8b4aa1f",
+      "origin_sha256_aliases": [
+        "dbc0f929f80f4ea9e2db8175958b79f9f4ba5416e39ac65899a349289891b3b4"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/typed-properties/font-value-abi-profile.json",
+      "sha256": "461045f97202c033a85191b1c1615883f5662ba53f67f4e1a76084f2c0b449e2"
+    },
+    {
+      "task_relative_file": "extensions/control/control-abi-guard-v2.json",
+      "sha256": "bc31ad4f4bd1b925996dfa6d4d1a1b659699759e114b8effade0d4074640de05",
+      "origin_sha256_aliases": [
+        "ddb36d9e4734ebbe2cdb7365f3aaaa6a0122571994233332b7e98fd3e870df01"
+      ]
+    },
+    {
+      "task_relative_file": "extensions/control/standard-controls-abi-guard-v3.json",
+      "sha256": "73090bee820bcec329947c2ba458fed5a327ac2263743ea70dc1cf892d0c3170",
+      "origin_sha256_aliases": [
+        "3b38a7bafd4d49cc93be51a2b14529c95c8f57924072e42db04f45582a5fc18a"
+      ]
+    },
+    {
+      "task_relative_file": "extensions/page/page-delete-abi-profile.json",
+      "sha256": "3b274cb3965bcd0ad4265787aacc2792d1de97fa6eafba74007bc17a53af1520"
+    },
+    {
+      "task_relative_file": "extensions/page/page-extension-abi-profile.json",
+      "sha256": "88d83926092d6ec0271bb2750643066d38d29d87964d01d99dffb85be3552a31"
+    },
+    {
+      "task_relative_file": "extensions/page/page-size-abi-profile.json",
+      "sha256": "a115caacc9131e3808325d5e51f67ac4ec7aac759f6fb611af2eda8fdbc07c9c",
+      "origin_sha256_aliases": [
+        "f796de7910b332cde37cfe5ed5bd325063f96600b59dff861a4fc91de612df7f"
+      ]
+    },
+    {
+      "task_relative_file": "extensions/strategy/delete/null-proof/official-pdb-isfieldnull-proof.json",
+      "sha256": "2cacf412a847f80f33a6a7717bb3bc1620555c82d0eab163e617dd22898f8c52"
+    },
+    {
+      "task_relative_file": "extensions/strategy/delete/strategy-delete-abi-profile.json",
+      "sha256": "b03866d74291d74f13427e529d6a49e70da41f2e672c2beb602b10a8fe99dbd4"
+    },
+    {
+      "task_relative_file": "extensions/strategy/delete/temp-create-abi-scope.json",
+      "sha256": "45ca3120e3e03f1910f8f04bbb1fa5e455563d26501f83145f1f8ae1c8443aec"
+    },
+    {
+      "task_relative_file": "extensions/strategy/NativeStrategyLifecycleProfile.cs",
+      "sha256": "c230afe72f7ca4f9c8db440a0fb499876895af0ecfd791cab5b8747a49bddeea"
+    },
+    {
+      "task_relative_file": "extensions/strategy/registration/registration-abi-guard.json",
+      "sha256": "31479a50b9ee412815f30791be6610b05ecc50d868e23ad292f41be6eb99f403"
+    },
+    {
+      "task_relative_file": "extensions/strategy/strategy-extension-read-guard.json",
+      "sha256": "f2f48e10cbed6217ac968af7e2c94ef668ebe9650cf8300a7d4c350af83c51f7"
+    },
+    {
+      "task_relative_file": "extensions/strategy/strategy-extension-write-guard.json",
+      "sha256": "8dc56512ffa3340e2c210ba7eab0db1d36995a3390a535844a9a6319324e8ea6"
+    },
+    {
+      "task_relative_file": "static/docmanage-current-vtable.json",
+      "sha256": "c2ff1512211eca7fe6a3e86492d5b201996ea6118e1cc12f4289e841160db980"
+    },
+    {
+      "task_relative_file": "static/document-dirty-save-abi-profile.json",
+      "sha256": "42f97c2a89b4e3ed6526c205b9f1306f6837640b7862c69245e09f66f762efe4"
+    },
+    {
+      "task_relative_file": "static/native-page-duplicate-abi-profile.json",
+      "sha256": "9070009a8273a2d443d34e0f086ddda824b6d2cfb98d239343747447f83a029f",
+      "origin_sha256_aliases": [
+        "3c55566a34cea3b5754a6060a9d84f9ac825f17189f76ab7569e2bee8967c065"
+      ]
+    },
+    {
+      "task_relative_file": "static/read-tree-guard-profile.json",
+      "sha256": "7a578787c02961311e156cbbc0fa7efe779c1edd5948f353723317cd08f81e4e",
+      "origin_sha256_aliases": [
+        "088abacc4c94aa1ca7b456ce03bef7229cd945a8d93b459fc0c38a59f6ed9a3e",
+        "4b6f931919835cce377247f1edbb07d7df2cb64a1a11336de526f289aa26a505"
+      ]
+    },
+    {
+      "task_relative_file": "strategy-properties/property-key-resource-map.json",
+      "sha256": "da401fbc053c2e592cffb513fcbf1037df7ded18bfd57641b85f982a749179df"
+    },
+    {
+      "task_relative_file": "strategy-properties/strategy-write-guard-profile.json",
+      "sha256": "cbf353eac5361873ff47179bf2ddd8e6a0b383864d91c109a98135880d804eea",
+      "origin_sha256_aliases": [
+        "b55d593e93721b73f61226f00b7211b3efa7516542164e21b5aefe0bba6603a7"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/slider-fill-visual-abi-profile.v4.json",
+      "sha256": "147ceb6e584c0da8654e2689f513a6f580d392e7bd52e95bc2c6bed4ab709b9b",
+      "origin_sha256_aliases": [
+        "70fb8a90007e333b12adbe6a6877ea43f14b60d8f40dad75a4f9b6a2e42d3a9c"
+      ]
+    },
+    {
+      "task_relative_file": "coverage-20261101/usable-edit-0001/page-control-prep/complex-control-prep/mulbutton-visual-abi-profile.json",
+      "sha256": "d5592d3bbf6eb0a544d6c1a46eda84d48d25a3ee772a765a7a29958e08e43792"
+    }
+  ]
+}

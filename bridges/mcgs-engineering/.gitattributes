@@ -1,0 +1,2 @@
+# The source catalog uses byte hashes and exact character spans, including CRLF.
+* -text

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="Example" productName="CODESYS" productVersion="3.5" creationDateTime="2026-01-01T12:00:00"/>
+  <contentHeader name="Example">
+    <coordinateInfo><fbd><scaling x="1" y="1"/></fbd><ld><scaling x="1" y="1"/></ld><sfc><scaling x="1" y="1"/></sfc></coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes>
+      <dataType name="ST_State">
+        <baseType><struct>
+          <variable name="Running" access="Read"><type><BOOL/></type>
+            <documentation><xhtml:p>电机运行</xhtml:p></documentation>
+          </variable>
+          <variable name="Speed"><type><REAL/></type></variable>
+        </struct></baseType>
+      </dataType>
+      <dataType name="ST_Motor">
+        <baseType><struct>
+          <variable name="State"><type><derived name="ST_State"/></type></variable>
+          <variable name="Label"><type><wstring length="24"/></type></variable>
+        </struct></baseType>
+      </dataType>
+    </dataTypes>
+    <pous>
+      <pou name="PLC_PRG" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="SetPoint" address="%MW10"><type><INT/></type></variable>
+            <variable name="Lamp" address="%QX1.2" access="Write"><type><BOOL/></type></variable>
+          </localVars>
+          <localVars constant="true">
+            <variable name="Version"><type><string length="12"/></type></variable>
+          </localVars>
+        </interface>
+        <body><ST><xhtml:p>Lamp := TRUE;</xhtml:p></ST></body>
+      </pou>
+    </pous>
+  </types>
+  <instances><configurations><configuration name="Config">
+    <resource name="PLC">
+      <globalVars name="GVL">
+        <variable name="Ready" address="%IX0.3"><type><BOOL/></type></variable>
+        <variable name="Motors">
+          <type><array><dimension lower="1" upper="2"/><baseType><derived name="ST_Motor"/></baseType></array></type>
+          <documentation><xhtml:p>输送电机</xhtml:p></documentation>
+        </variable>
+        <variable name="Grid">
+          <type><array><dimension lower="-1" upper="0"/><dimension lower="2" upper="3"/><baseType><DINT/></baseType></array></type>
+        </variable>
+        <variable name="Hidden" ExternalVisible="false"><type><BOOL/></type></variable>
+      </globalVars>
+    </resource>
+  </configuration></configurations></instances>
+  <addData><data name="http://www.3s-software.com/plcopenxml/gvl" handleUnknown="implementation">
+    <globalVars name="Internal"><variable name="Secret" ExternalAccessible="false"><type><UINT/></type></variable></globalVars>
+  </data></addData>
+</project>
