@@ -204,23 +204,27 @@ Invoke-Diagnostic turnkey 'Stu + Pro 整合包' $bridgeSeverity '请完整解压
     if ($usePortableBridge) {
         if (-not $embedded.python) { throw '内置 Python 校验未通过，无法核对随包桥接。' }
         if ($bundle -cne 'bundle') { throw '绿色版要求 bundle_root 使用本目录内的相对路径 bundle。' }
-        # 与引擎共用校验器，核实相对路径、三份清单、五个二进制、Stu 源码和 Pro 输入摘要。
-        # 不触发安装、下载、运行编辑器或连接现有会话。
-        # Pro 资产含多层长路径，使用内置解释器逐项核对，兼容 Windows PowerShell 5.1。
+        # 绿色版要求所有 Pro 校验资料都来自内包，禁止缺件时回退到同名散文件。
+        # portable_bundle() 使用定版清单逐项核对 ZIP 成员路径、长度和 SHA-256，全程不解压到磁盘。
+        Assert-File "$skill\assets\pro-native-bridge\delivery\source\pro-source-pack.zip"
         $code = @(
-            'import hashlib,json'
+            'import os,zipfile'
             'from engine.bridge_paths import portable_bundle'
             'from pathlib import Path'
+            "skill = Path.cwd() / 'bridges/mcgs-engineering'"
+            "source = skill / 'assets/pro-native-bridge/delivery/source'"
+            "assert not any(os.path.lexists(source / name) for name in ('sources', 'artifacts')), 'Unexpected loose Pro files'"
             'bundle = portable_bundle()'
-            "assert bundle == (Path.cwd() / 'bridges/mcgs-engineering/bundle').resolve()"
-            "source = bundle.parent / 'assets/pro-native-bridge/delivery/source'"
-            "rows = json.loads((source / 'source-and-dependency-manifest.json').read_bytes())['owned_artifacts']"
-            "print(len(rows) == 161 and all(hashlib.sha256((source / 'artifacts' / r['task_relative_file']).read_bytes()).hexdigest() == r['sha256'] for r in rows))"
+            "assert bundle == (skill / 'bundle').resolve()"
+            "pack = zipfile.ZipFile(source / 'pro-source-pack.zip')"
+            'members = pack.namelist()'
+            'pack.close()'
+            "print(len(members), sum(n.startswith('sources/') for n in members), sum(n.startswith('artifacts/') for n in members))"
         ) -join '; '
-        if ((Invoke-PythonProbe $pythonPath $code) -cne 'True') { throw '内置 Pro 模板或校验文件缺失或摘要不匹配。' }
+        if ((Invoke-PythonProbe $pythonPath $code) -cne '339 178 161') { throw '内置 pro-source-pack.zip 应含 178 份源码和 161 份校验资料。' }
         Assert-FileDigest "$skill\assets\pro-native-bridge\abi-adapter\catalogs\reference.json.gz" '6272DDC5F3634DEF952F7EF6436803103F123A0DE97F66091DD81B0985DB527F'
         $embedded.bridge = $true
-        return "内置 $expectedRelease，Stu v2 与 Pro 512B 桥接文件已通过本地校验，未连接编辑器。$skill\bundle"
+        return "内置 $expectedRelease，Stu v2 与 Pro 512B 桥接文件、pro-source-pack.zip 内 339/339 项均已校验，未连接编辑器。$skill\bundle"
     }
     if ($bundle -notmatch '^[A-Za-z]:[\\/]') { throw "$locator 未指定本机整合包的绝对路径。" }
     if ($config.schema -ne 1 -or $config.release -cne $expectedRelease -or $config.stu_engine_sha256 -ne $stuHash -or

@@ -17,13 +17,17 @@
 
 ## 收到 ZIP 后
 
-在下载目录用 Windows PowerShell 5.1 或 PowerShell 7 核对下载文件的摘要与文件名。确认来源可信、校验成功后，如 Windows 标记了来自网络的文件，可在 ZIP 属性中选择「解除锁定」。再将绿色版完整解压到可写的新目录。可用带中文和空格的本地路径，避免多层嵌套、网络共享或目录链接。
+在下载目录用 Windows PowerShell 5.1 或 PowerShell 7 核对下载文件的摘要与文件名。确认来源可信、校验成功后，如 Windows 标记了来自网络的文件，可在 ZIP 属性中选择「解除锁定」。
 
 ```powershell
 Get-Content -LiteralPath .\SHA256SUMS.txt
 Get-FileHash -Path .\mcgs-var-sync-assistant-v0.1.0-*.zip -Algorithm SHA256 |
     Select-Object Hash, Path | Format-List
 ```
+
+在 Windows 文件资源管理器中右键单击绿色版 ZIP，选择「全部解压缩」，将内容解压到可写的新目录。目录名可以包含中文和空格。**只解压一次。请勿解压、移动或删除 `pro-source-pack.zip`**，程序会直接读取这个内包。
+
+**遇到 `0x80010135`（路径太长）时**，请从发行页重新下载同一版本最新的 ZIP 和 `SHA256SUMS.txt`，核对摘要后换用较浅的新目录，例如 `D:\工具\变量同步`。本版绿色包外层最长相对路径为 109 个字符，Windows 解压时还会计入目标目录和分隔符。请勿跳过报错的文件或覆盖解压不完整的旧目录。
 
 在**解压根目录**先校验，再从下表选择操作。首次校验应早于启动，以免把运行后生成的台账误作额外文件。
 
@@ -75,7 +79,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 
 首次博图查找或导出会按需启动常驻采集器 `daemon`，同一工程可复用连接。请保留定版采集器和配置文件，首次连接仍须核对 Openness 授权。Stu 客户端和 S7Plus G2 符号转换复用各自的常驻 Worker，减少重复启动开销。Stu 请求串行执行，工作进程超时或通信失败后不自动重放写入。Jet 直读在校验后的副本中读取设备与实时库，按需扩展到引用检查。写入前仍核对完整前像。XML、解析结果与 S7Plus 符号缓存按来源和指纹复用，缓存与台账不随包分发。
 
-源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 796 项 Python 测试，常规隔离环境下 755 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
+源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 803 项 Python 测试，常规隔离环境下 762 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
 
 ### 如何读体检结果
 
@@ -155,9 +159,11 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 | `bundle/engine/` | 自研共享桥和 Stu / Pro 业务组件，共 5 个二进制文件与 3 份原始清单。请保持文件内容不变 |
 | `pro-assets/` | `abi-adapter/catalogs/` 中的 `reference.json.gz`、`source-addresses.json`，以及 `delivery/source/` 中的 `source-and-dependency-manifest.json` 和 `artifacts/` 下 161 份配套文件 |
 
-绿色版在独立目录中离线发布 `win-x64` 自包含桌面端，不覆盖工作区的 `bin/Release/`。包内桌面目录共 465 个文件，含 4 个应用文件、459 个运行时文件和 2 份许可说明。桥接目录合并仓内 485 个文件和上述配套资产，生成 `bundle/bundle.json`、`turnkey-location.json`，共 657 个文件。仓内已有的两份 Pro 清单与资产目录中的配套版本须一致。以上外部发布资产不进入源码包。
+绿色版在独立目录中离线发布 `win-x64` 自包含桌面端，不覆盖工作区的 `bin/Release/`。包内桌面目录共 465 个文件，含 4 个应用文件、459 个运行时文件和 2 份许可说明。构建器合并仓内 485 个桥接文件与配套资产，生成 `bundle/bundle.json` 和 `turnkey-location.json`。仓内已有的两份 Pro 清单与资产目录中的配套版本须一致。外部发布资产和生成的 ZIP 不进入源码仓库。
 
-`Test-StandaloneBundle.ps1` 从 ZIP 开始验收。在带中文及空格的新目录解压，隔离用户目录，从 `PATH` 移除系统 Python、PowerShell 7 和 .NET。用 Windows PowerShell 5.1 体检，核对内置桥接和运行时，再用内置 Python 在临时端口启动引擎，核对健康、驱动与只读扫描结果。结束时停止该实例并清理目录。该测试不启动桌面应用，不验证真实编辑器的在线写入。
+**Pro 校验内包。** 构建器按 `source-and-dependency-manifest.json` 将仓内 178 份 `sources/` 源码与外部 161 份 `artifacts/` 资料原样写入 `bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-pack.zip`。共 339 个条目，路径使用正斜杠，以 `sources/` 或 `artifacts/` 开头。内包采用 STORE，固定顺序和时间，不含目录条目。外层保留同级清单和两份 ABI 目录文件，省去这两棵深层文件树。
+
+**路径与隔离验收。** 构建器和 `Verify-Bundle.ps1` 均拒绝外层相对路径超过 120 个字符的文件。`Test-StandaloneBundle.ps1` 用 Windows 自带工具将绿色包解压至含中文和空格的深目录，逐项检查完整路径不超过 230 个字符。测试隔离用户目录，从 `PATH` 移除系统 Python、PowerShell 7 和 .NET，用 Windows PowerShell 5.1 体检、核对内置组件，并用内置 Python 验证 Pro 内包和 ABI 资料。随后在临时端口启动引擎，核对健康、驱动与只读扫描结果，再停止该实例并清理目录。该测试不启动桌面应用，不验证真实编辑器的在线写入。
 
 ### 轻量包
 
@@ -184,7 +190,7 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 | 清洁关闭与文件等价核验 | `stu_lifecycle.py`、`stu_equivalence.py`、`jet_inventory.py` |
 | 常驻进程与同步提速 | `tia_daemon.py`、`g2_daemon.py`、`stu_daemon.py`、`stu_python.py`、`stu_fast_sync.py`、`tool_runner.py`、`parallel_scan.py`、`sync_trace.py` |
 
-`bundle-manifest.json` 的 `generatedUtc` 记录 UTC 打包时间，`fileCount` 与 `totalBytes` 统计被校验的文件，`files` 逐项记录相对路径、字节数与 SHA-256。清单计入校验脚本，排除清单自身。轻量包登记 92 个文件，绿色版登记 1,431 个文件，两个 ZIP 各另含一份清单。绿色版还按相对路径和逐文件摘要核对 `DesktopTree`、`PythonTree`、`BridgeTree` 三份目录摘要，分别覆盖 465、221、657 个文件。
+`bundle-manifest.json` 的 `generatedUtc` 记录 UTC 打包时间，`fileCount` 与 `totalBytes` 统计被校验的文件，`files` 逐项记录相对路径、字节数与 SHA-256。清单计入校验脚本，排除清单自身。轻量包登记 92 个文件，绿色版登记 1,093 个文件，两个 ZIP 各另含一份清单。绿色版还按相对路径和逐文件摘要核对 `DesktopTree`、`PythonTree`、`BridgeTree` 三份目录摘要，分别覆盖 465、221、319 个文件。`pro-source-pack.zip` 在外层清单中计作一个文件。
 
 ### 双版本无头回归
 

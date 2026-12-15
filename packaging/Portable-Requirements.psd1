@@ -9,7 +9,8 @@
     # 包含许可、语言资源、桥接源码、原始清单与生成的相对路径指针。
     DesktopTree = @{ Count = 465; Sha256 = '0158D850FE8CFC37175DFDF56BE888D5A41790220059B149941E7482BAF05A39' }
     PythonTree = @{ Count = 221; Sha256 = 'A2DB6B12D8CCE7D59FA24C49E3D7B9DD44A482CFA4F87EA0E104942B9A60E32D' }
-    BridgeTree = @{ Count = 657; Sha256 = 'CFC369C4C0392A950AB9F9FBCB7A0A98B6A1E4DE3FDDD49FB1BC0CA7FD189A45' }
+    ProManifestSha256 = 'A105299430A3D350425BF3D8362931EEDF55C655C93E40E2BDF140A5DD7D7940'
+    BridgeTree = @{ Count = 319; Sha256 = '20769D926108F24F95E3212EA0217F363D528123AB5548E04EB84C78A6BE6F6C' }
     Launchers = @('启动-昆仑通态变量同步助手.cmd','停止-昆仑通态变量同步助手.cmd','环境体检-Doctor.cmd','安装桌面快捷方式.cmd')
     AppInterfaceMarkers = @('InspectPlcCpusAsync', 'GetDriversAsync', 'InspectHmiDevicesAsync', 'get_HmiDriver', 'ExecutionBadge',
         'get_SystemNotificationsEnabled', 'set_SystemNotificationsEnabled', 'ToggleSystemNotifications',

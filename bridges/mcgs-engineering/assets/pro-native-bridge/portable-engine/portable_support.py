@@ -7,9 +7,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import sys
+import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = "mcgs-portable-engine/v1"
@@ -78,11 +82,127 @@ def source_key(row, kind="a"):
     return kind + ":" + PureWindowsPath(row["source"]).name + ":" + str(row["start"]) + ":" + str(row["end"])
 
 
+SOURCE_PACK = "pro-source-pack.zip"
+# The published inventory is ~7 MiB, with no individual file over 1 MiB.
+_MAX_FILE = 8 << 20
+_MAX_TOTAL = 32 << 20
+
+
+def _plain_entry(path, directory=False):
+    """Only a genuinely absent file may fall back to the archive."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    need(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+         and (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode),
+         "Unexpected link or file type in Pro delivery: " + path.name)
+    return True
+
+
+def _source_name(name):
+    # Paths are manifest keys, never destinations. Reject aliases on all OSes,
+    # including backslashes that ZipInfo can silently translate on Windows.
+    need(isinstance(name, str) and name.startswith(("sources/", "artifacts/"))
+         and not re.search(r'[\\:\x00-\x1f<>|"?*]', name), "Invalid Pro source path")
+    for part in name.split("/"):
+        need(part and not part.endswith((".", " "))
+             and not re.fullmatch(r"(CON|PRN|AUX|NUL|CLOCK\$|COM[1-9]|LPT[1-9])(?:\..*)?", part, re.I),
+             "Invalid Pro source path component")
+    return name
+
+
+def _source_inventory(manifest, sources_only):
+    expected, folded = {}, set()
+    sections = [("sources", "sources", "name")]
+    if not sources_only:
+        sections.append(("owned_artifacts", "artifacts", "task_relative_file"))
+    for key, directory, field in sections:
+        for row in manifest[key]:
+            name = _source_name(directory + "/" + row[field])
+            need(name.casefold() not in folded and SHA.fullmatch(row["sha256"]),
+                 "Duplicate source path or invalid SHA: " + name)
+            folded.add(name.casefold())
+            expected[name] = row["sha256"]
+    need(manifest.get("source_count", len(manifest["sources"])) == len(manifest["sources"]),
+         "Pro source manifest count differs")
+    return expected
+
+
+def _packed_inputs(path, expected):
+    """Check the whole directory before inflating any data. Never extract paths."""
+    need(path.stat().st_size <= 2 * _MAX_TOTAL, "Pro source archive is too large")
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            members = {}
+            total = 0
+            for item in archive.infolist():
+                name = _source_name(item.orig_filename)
+                need(name == item.filename and name in expected and name not in members,
+                     "Unexpected or duplicate Pro source entry: " + name)
+                need(stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                     and not item.external_attr & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY)
+                     and not item.flag_bits & 1
+                     and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                     "Unsupported Pro source entry: " + name)
+                total += item.file_size
+                need(item.file_size <= _MAX_FILE and total <= _MAX_TOTAL, "Pro source inputs exceed limits")
+                members[name] = item
+            result = {}
+            for name, item in members.items():
+                raw = archive.read(item)
+                need(len(raw) == item.file_size and digest(raw) == expected[name],
+                     "Pro source archive checksum differs: " + name)
+                result[name] = raw
+            return result
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError) as exc:
+        raise ValueError("Invalid Pro source archive: " + str(exc)) from exc
+
+
+def verified_source_files(stage, manifest, *, sources_only=False):
+    """Read a single immutable byte snapshot, keyed relative to delivery/source.
+
+    The publisher may have just the C# sources. Target preparation always
+    requires the complete manifest, including every profile and review file.
+    """
+    stage = Path(stage).absolute()
+    need(_plain_entry(stage, directory=True), "Missing Pro source directory")
+    expected = _source_inventory(manifest, sources_only)
+    archive = stage / SOURCE_PACK
+    packed = _packed_inputs(archive, expected) if _plain_entry(archive) else {}
+    # Check directories once, stopping at the first missing component. In
+    # particular, never ask Windows to open a long missing ZIP member path.
+    dirs = {stage: True}
+    result = {}
+    total = 0
+    for name, sha in expected.items():
+        parts = name.split("/")
+        parent = stage
+        for part in parts[:-1]:
+            parent /= part
+            if parent not in dirs:
+                dirs[parent] = _plain_entry(parent, directory=True)
+            if not dirs[parent]:
+                break
+        file = parent / parts[-1]
+        if dirs[parent] and _plain_entry(file):
+            with file.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                need(size <= _MAX_FILE, "Pro source input exceeds limit: " + name)
+                raw = stream.read(size + 1)
+            need(len(raw) == size and digest(raw) == sha, "Pro source checksum differs: " + name)
+        else:
+            need(name in packed, "Missing Pro source input: " + name)
+            raw = packed[name]
+        total += len(raw)
+        need(total <= _MAX_TOTAL, "Pro source inputs exceed limits")
+        result[name] = raw
+    return result
+
+
 def reference_aliases(stage, manifest, common_pins):
     """Target preparation requires the complete matching set of local profiles."""
-    for row in manifest["owned_artifacts"]:
-        relative = row["task_relative_file"]
-        need(digest((Path(stage) / "artifacts" / relative).read_bytes()) == row["sha256"], "Owned dependency changed: " + relative)
+    verified_source_files(stage, manifest)
     return declared_aliases(manifest, common_pins)
 
 

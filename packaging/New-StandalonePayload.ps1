@@ -40,6 +40,7 @@ function Copy-Tree([string]$From, [string]$To) {
         $target = Join-Path $To $item.Name
         if ($item.PSIsContainer) {
             if ($item.Name -in '.git','__pycache__','.venv','obj','bin','state','.tmp','.smoke') { continue }
+            if ($From -eq $proSource -and $item.Name -in 'sources','artifacts') { continue }
             Copy-Tree $item.FullName $target
         } else {
             if ($item.Name -match '\.(pyc|pyo|pdb|bak|log|sqlite3.*|mcs|mcp|ap21|chm)$') {
@@ -50,6 +51,58 @@ function Copy-Tree([string]$From, [string]$To) {
     }
 }
 
+# 以随源码发布的固定清单为唯一索引。不遍历外部资料中的额外文件，也不把深路径写入发行目录。
+function New-ProSourcePack([string]$Delivery) {
+    $manifestPath = Join-Path $Delivery 'source-and-dependency-manifest.json'
+    $spec = Import-PowerShellDataFile -LiteralPath "$PSScriptRoot/Portable-Requirements.psd1"
+    if ((Get-FileHash -LiteralPath $manifestPath).Hash -ne $spec.ProManifestSha256) {
+        throw 'Pro 依赖清单摘要与定版不符。'
+    }
+    $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+    if ($manifest.sources.Count -ne 178 -or $manifest.owned_artifacts.Count -ne 161) {
+        throw 'Pro 校验资料数量异常。'
+    }
+    $denied = 'NativeAbiTargetProfiles.cs','NativeEngineeringDeliveryLayout.cs','NativePortableRuntime.cs'
+    $entries = @{}
+    foreach ($row in $manifest.sources) {
+        $entries.Add("sources/$($row.name)", $row.sha256)
+    }
+    foreach ($row in $manifest.owned_artifacts) {
+        $entries.Add("artifacts/$($row.task_relative_file)", $row.sha256)
+    }
+    [string[]]$keys = $entries.Keys
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    $archive = [IO.Compression.ZipFile]::Open((Join-Path $Delivery 'pro-source-pack.zip'), [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($key in $keys) {
+            if ($key -match '(^|/)\.{0,2}(/|$)|[\\:\x00-\x1f]' -or [IO.Path]::GetFileName($key) -in $denied) {
+                throw "Pro 依赖清单包含非法名称 $key"
+            }
+            $source = if ($key.StartsWith('sources/')) {
+                "$root/$assets/delivery/source"
+            } else {
+                "$inputRoot/pro-assets/delivery/source"
+            }
+            foreach ($part in $key.Split('/')) {
+                $source = Join-Path $source $part
+                Assert-PlainEntry $source
+            }
+            $bytes = [IO.File]::ReadAllBytes($source)
+            $hash = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '') }
+            finally { $hash.Dispose() }
+            if ($actual -ne $entries[$key]) { throw "Pro 校验资料摘要不符 $key" }
+
+            # 外层 ZIP 负责压缩。内层固定顺序、时间及属性，保证不同检出时间的包摘要一致。
+            $entry = $archive.CreateEntry($key, [IO.Compression.CompressionLevel]::NoCompression)
+            $entry.LastWriteTime = [DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
+            $entry.ExternalAttributes = 0
+            $stream = $entry.Open()
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+}
+
 # 目标目录必须还不存在，防止意外覆盖。只取确切要求的 staging 子树。
 Assert-PlainEntry $inputRoot
 if (Test-Path -LiteralPath $output) { throw '构建临时目录已存在。' }
@@ -57,14 +110,16 @@ foreach ($part in 'runtime','bundle','pro-assets','pro-assets/abi-adapter','pro-
                   'pro-assets/delivery','pro-assets/delivery/source') {
     Assert-PlainEntry (Join-Path $inputRoot $part)
 }
+$proSource = [IO.Path]::GetFullPath("$root/$assets/delivery/source")
 Copy-Tree (Join-Path $root $bridge) (Join-Path $output $bridge)
 Copy-Tree "$inputRoot/bundle/engine" "$output/$bridge/bundle/engine"
 Copy-Tree "$inputRoot/runtime/python" "$output/runtime/python"
-Copy-Tree "$inputRoot/pro-assets/delivery/source/artifacts" "$output/$assets/delivery/source/artifacts"
 foreach ($name in 'abi-adapter/catalogs/reference.json.gz','abi-adapter/catalogs/source-addresses.json',
                    'delivery/source/source-and-dependency-manifest.json') {
     Copy-Asset "$inputRoot/pro-assets/$name" "$output/$assets/$name" -AllowIdentical
 }
+
+New-ProSourcePack "$output/$assets/delivery/source"
 
 # Python 嵌入版逐行解析相对路径。根路径须保留末尾的斜杠，不启用用户 site。
 $paths = @('python314.zip','.','Lib/site-packages','../../','../../bridges/mcgs-engineering/scripts')

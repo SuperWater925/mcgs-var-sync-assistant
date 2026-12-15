@@ -16,7 +16,9 @@ import sys
 import time
 import uuid
 
-from portable_support import ROOT, BINDING_SCHEMA, CONTRACT, PORTABLE_FIELDS, binder_module, digest, encoded, need, preparation_input_sha256, reference_aliases, source_key, validate_portable_scope, write_new
+from portable_support import (ROOT, BINDING_SCHEMA, CONTRACT, PORTABLE_FIELDS, binder_module,
+                              declared_aliases, digest, encoded, need, preparation_input_sha256,
+                              source_key, validate_portable_scope, verified_source_files, write_new)
 
 
 class PreparationProgress:
@@ -131,21 +133,40 @@ def resolve_source_tables(target):
     return addresses, guards, ordinals
 
 
+def verified_engine_inputs(stage, raw_engine, engine_sha256):
+    """Check the precompiled engine and the exact bytes used for ABI resolution."""
+    from managed_pe import ManagedImage, verify_scope_binding
+    need(re.fullmatch(r"[a-f0-9]{64}", engine_sha256) and digest(raw_engine) == engine_sha256,
+         "Published OWN engine SHA differs")
+    identity = verify_scope_binding(raw_engine, "0" * 64)
+    need(identity.get("runtime_scope_binding") == CONTRACT, "Selected DLL is not the generic precompiled engine")
+    manifest_raw = (stage / "source-and-dependency-manifest.json").read_bytes()
+    own_image = ManagedImage(raw_engine)
+    own_type = "McgsInternalBridge.NativePortableRuntime"
+    need(own_image.string_constant(own_type, "SourceManifestSha256") == digest(manifest_raw),
+         "Published OWN engine and source data release differ")
+    need(own_image.string_constant(own_type, "SourceCatalogSha256") ==
+         digest((ROOT / "abi-adapter/catalogs/source-addresses.json").read_bytes()),
+         "Published OWN engine and source map release differ")
+    compact = own_image.string_constant(own_type, "EvidenceLayout", optional=True) == "flat-v1"
+    manifest = json.loads(manifest_raw.decode("utf-8-sig"))
+    return manifest_raw, manifest, verified_source_files(stage, manifest), compact
+
+
 def _materialize(scope_base_json, engine_file, engine_sha256, output_directory, source_stage=None,
                  engine_file_name=None, abi_catalog=None, actual_modules=None, progress=None, abi_cache_root=None):
     started = time.perf_counter()
     legacy = binder_module()
     from abi_binding import TargetBinding
     from native_delivery_config import validate_mapping
-    from managed_pe import ManagedImage, verify_scope_binding
+    from managed_pe import verify_scope_binding
     stage = Path(source_stage or ROOT / "delivery/source").resolve()
     output, engine = Path(output_directory).resolve(), Path(engine_file).resolve()
     name = engine_file_name or engine.name
     need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.dll", name), "Engine name must be one DLL basename")
     raw_engine = engine.read_bytes()
-    need(re.fullmatch(r"[a-f0-9]{64}", engine_sha256) and digest(raw_engine) == engine_sha256, "Published OWN engine SHA differs")
-    identity = verify_scope_binding(raw_engine, "0" * 64)
-    need(identity.get("runtime_scope_binding") == CONTRACT, "Selected DLL is not the generic precompiled engine")
+    preparation_inputs = preparation_input_sha256(stage, abi_catalog, actual_modules)
+    manifest_raw, manifest, source_files, compact = verified_engine_inputs(stage, raw_engine, engine_sha256)
     need(not output.exists() or output.is_dir() and not any(output.iterdir()), "Materialization output must be new/empty; do not replay partial work")
     config = json.loads(Path(scope_base_json).read_text(encoding="utf-8-sig"))
     need(not PORTABLE_FIELDS.intersection(config), "Provide fresh base scope, not a previous portable binding")
@@ -154,14 +175,6 @@ def _materialize(scope_base_json, engine_file, engine_sha256, output_directory, 
     need(layout.transport_client_file.parent == layout.runtime_root, "The at-most-once queue client must be in runtime_root because its own directory is the queue root")
     need(output.is_relative_to(layout.runtime_root), "Preparation output must be inside this connection's runtime")
     need(not any(layout.engineering_root.iterdir()), "Portable engineering payload must be new and empty")
-    preparation_inputs = preparation_input_sha256(stage, abi_catalog, actual_modules)
-    manifest_raw = (stage / "source-and-dependency-manifest.json").read_bytes()
-    manifest = json.loads(manifest_raw.decode("utf-8-sig"))
-    own_image = ManagedImage(raw_engine)
-    own_type = "McgsInternalBridge.NativePortableRuntime"
-    need(own_image.string_constant(own_type, "SourceManifestSha256") == digest(manifest_raw), "Published OWN engine and source data release differ")
-    need(own_image.string_constant(own_type, "SourceCatalogSha256") == digest((ROOT / "abi-adapter/catalogs/source-addresses.json").read_bytes()), "Published OWN engine and source map release differ")
-    compact = own_image.string_constant(own_type, "EvidenceLayout", optional=True) == "flat-v1"
 
     # Keep logical names for the ABI catalog. A flat-capable DLL routes both
     # historical spellings to one immutable file under its evidence root.
@@ -199,14 +212,14 @@ def _materialize(scope_base_json, engine_file, engine_sha256, output_directory, 
     _report(progress, "native_data_resolution")
     callbacks = {"progress_callback": progress} if progress is not None else {}
     target = TargetBinding(stage, manifest, layout, output / "abi", abi_catalog, actual_modules,
-                           cache_root=abi_cache_root, compact_profiles=compact, **callbacks)
+                           cache_root=abi_cache_root, compact_profiles=compact, source_files=source_files, **callbacks)
     _report(progress, "source_address_tables")
     addresses, guards, ordinals = resolve_source_tables(target)
     resolution_seconds = time.perf_counter() - resolution_started
     _report(progress, "profile_materialization", source_addresses=len(addresses),
             source_guards=len(guards), source_ordinals=len(ordinals),
             total=len(manifest["owned_artifacts"]))
-    aliases = reference_aliases(stage, manifest, legacy.COMMON_PROFILE_PIN_CONTRACTS)
+    aliases = declared_aliases(manifest, legacy.COMMON_PROFILE_PIN_CONTRACTS)
     path, source_paths = legacy.path_rewriter(manifest["original_task_root"], manifest["original_install_root"],
                                               str(layout.evidence_root), str(layout.install_root), str(layout.program_root), str(layout.editor_executable))
     # One immutable C# review artifact is DATA, not an engine source input. Keep
@@ -218,7 +231,7 @@ def _materialize(scope_base_json, engine_file, engine_sha256, output_directory, 
         file = stage / "artifacts" / relative
         raw = target.overrides.get(relative)
         if raw is None:
-            raw = file.read_bytes()
+            raw = source_files["artifacts/" + relative]
         text = raw.decode("utf-8-sig")
         if file.suffix == ".json":
             def visit(value, key=None):

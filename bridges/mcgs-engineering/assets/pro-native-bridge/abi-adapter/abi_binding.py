@@ -76,7 +76,7 @@ def resolve_selected(catalog, selection, cache_root=None, progress_callback=None
 
 class TargetBinding:
     def __init__(self, stage, manifest, layout, output, catalog_file=None, module_overrides=None, progress_callback=None,
-                 cache_root=None, compact_profiles=False):
+                 cache_root=None, compact_profiles=False, source_files=None):
         self.stage = Path(stage)
         self.output = Path(output)
         self.catalog_file = Path(catalog_file or DEFAULT_CATALOG).resolve()
@@ -133,7 +133,8 @@ class TargetBinding:
             if layout_cache is not None:
                 layout_cache.store(layout_key, self.object_layout)
         self.attestation = write_resolved_profiles(self.catalog, self.result, self.output / 'profiles',
-                                                  profile_root=self.stage / 'artifacts', compact_names=compact_profiles)
+                                                  profile_root=self.stage / 'artifacts', compact_names=compact_profiles,
+                                                  source_files=source_files)
         self.profile_rows = {row['relative_path']: row for row in self.attestation['reference_profiles']}
         self.overrides = {}
         known = {row['task_relative_file']: row for row in manifest['owned_artifacts']}

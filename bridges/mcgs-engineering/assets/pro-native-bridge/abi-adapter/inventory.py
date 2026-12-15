@@ -11,9 +11,11 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import subprocess
+import sys
 
 
 SCHEMA = 'mcgs-native-abi-inventory/v1'
@@ -553,6 +555,7 @@ def source_address_catalog(sources, artifacts, source_texts):
 
 def build(repo, git_ref=None):
     repo = Path(repo).resolve(); objects = {}
+    source_files = None
     if git_ref:
         tree = subprocess.run(['git', '-C', str(repo), 'ls-tree', '-r', '-z', '--full-tree', git_ref], capture_output=True, check=True).stdout
         for entry in tree.split(b'\0'):
@@ -563,9 +566,15 @@ def build(repo, git_ref=None):
             if relative not in objects: raise ValueError('Missing git reference file: ' + relative)
             result = subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', objects[relative]], capture_output=True, check=True)
             return result.stdout
+        if source_files is not None and relative.startswith((SOURCE + '/sources/', SOURCE + '/artifacts/')):
+            return source_files[relative[len(SOURCE) + 1:]]
         return (repo / relative).read_bytes()
     manifest_raw = load(SOURCE + '/source-and-dependency-manifest.json')
     manifest = json.loads(manifest_raw.decode('utf-8-sig')); sources = []; artifacts = []; pin_differences = []; source_texts = {}
+    if not git_ref and os.path.lexists(repo / SOURCE / 'pro-source-pack.zip'):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'portable-engine'))
+        from portable_support import verified_source_files
+        source_files = verified_source_files(repo / SOURCE, manifest)
     for entry in manifest['sources']:
         relative = SOURCE + '/sources/' + entry['name']; raw = load(relative)
         item = csharp_inventory(relative, raw); item['manifest_sha256'] = entry['sha256']; sources.append(item); source_texts[relative] = raw.decode('utf-8-sig')

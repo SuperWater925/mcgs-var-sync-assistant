@@ -8,10 +8,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
+import zipfile
 from unittest.mock import patch
 
 
@@ -65,7 +68,9 @@ class PortableTurnkey(unittest.TestCase):
             "contract": contract, "identity": identity,
             "artifacts": [{"file": name, "sha256": sha} for name, sha in h._BRIDGE_FILES.items()]})
         self.pro_assets = self.skill / "assets/pro-native-bridge"
-        manifest = {"owned_artifacts": [{"task_relative_file": "sample.json",
+        manifest = {"source_count": 1,
+                    "sources": [{"name": "Point.cs", "sha256": hashlib.sha256(b"class Point {}").hexdigest()}],
+                    "owned_artifacts": [{"task_relative_file": "sample.json",
                                         "sha256": hashlib.sha256(b"{}").hexdigest()}]}
         h._PRO_INPUTS = {k: (rel, self.write(self.pro_assets / rel, manifest if k == "source_manifest_sha256" else k))
                          for k, (rel, _) in h._PRO_INPUTS.items()}
@@ -187,3 +192,117 @@ class PortableTurnkey(unittest.TestCase):
             (self.root / self.info["business_engine"]).write_bytes(b"tampered")
             with self.assertRaises(self.helper.BundleUnavailable):
                 doctor._distribution(None)
+
+    def test_complete_zip_and_doctor_validate_the_same_in_memory_files(self):
+        self.fixture()
+        stage = self.pro_assets / "delivery/source"
+        archive = stage / "pro-source-pack.zip"
+        catalog = self.pro_assets / "abi-adapter/catalogs/reference.json.gz"
+        catalog.write_bytes(gzip.compress(b'{"schema":"mcgs-native-reference-catalog/v1"}'))
+        doctor = load("pro_native_doctor")
+        for broken in (None, "sources/Point.cs", "artifacts/sample.json"):
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
+                for name, raw in [("artifacts/sample.json", b"{}"), ("sources/Point.cs", b"class Point {}")]:
+                    packed.writestr(name, raw + (b"!" if name == broken else b""))
+            with self.subTest(tampered=broken):
+                if broken:
+                    with self.assertRaises(self.helper.BundleUnavailable):
+                        self.helper.resolve(self.skill, allow_download=True)
+                    with self.assertRaises(ValueError):
+                        doctor._portable_pro_inputs(self.helper, self.skill)
+                else:
+                    self.assertEqual(self.cli_result("verify", "--full")["files_verified"], 8)
+                    self.assertEqual(doctor._portable_pro_inputs(self.helper, self.skill)["profiles_verified"], 1)
+            self.assertFalse((stage / "artifacts").exists())
+            self.assertFalse((stage / "sources").exists())
+
+
+class ProSourcePack(unittest.TestCase):
+    def setUp(self):
+        self.stage = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="便携 源码 "))).resolve()
+        spec = importlib.util.spec_from_file_location(
+            "tested_pro_support", SCRIPTS.parent / "assets/pro-native-bridge/portable-engine/portable_support.py")
+        self.support = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.support)
+        self.archive = self.stage / "pro-source-pack.zip"
+        self.code = "sources/Point.cs"
+        self.profile = "artifacts/" + "config/" * 40 + "profile.json"
+        self.data = {self.code: b"\xef\xbb\xbfclass Point {}\r\n", self.profile: b'{"v": 1}'}
+        self.manifest = {
+            "source_count": 1,
+            "sources": [{"name": "Point.cs", "sha256": self.support.digest(self.data[self.code])}],
+            "owned_artifacts": [{"task_relative_file": self.profile.split("/", 1)[1],
+                                 "sha256": self.support.digest(self.data[self.profile])}],
+        }
+
+    def pack(self, members):
+        with warnings.catch_warnings(), zipfile.ZipFile(self.archive, "w", zipfile.ZIP_DEFLATED) as archive:
+            warnings.filterwarnings("ignore", "Duplicate name:", UserWarning)
+            for name, raw in members:
+                archive.writestr(name, raw)
+
+    def read(self):
+        return self.support.verified_source_files(self.stage, self.manifest)
+
+    def test_zip_only_reads_long_names_without_creating_directories(self):
+        self.pack(self.data.items())
+        self.assertEqual(self.read(), self.data)
+        self.assertTrue(self.support.reference_aliases(self.stage, self.manifest, {}))
+        self.assertEqual(list(self.stage.iterdir()), [self.archive])
+
+    def test_partial_zip_and_loose_file_keep_strict_byte_identity(self):
+        loose = self.stage / self.code
+        loose.parent.mkdir()
+        loose.write_bytes(self.data[self.code])
+        self.pack([(self.profile, self.data[self.profile])])
+        self.assertEqual(self.read(), self.data)
+        self.pack(self.data.items())
+        loose.write_bytes(self.data[self.code].replace(b"\r\n", b"\n"))
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.read()
+
+    def test_loose_publisher_without_profiles_never_claims_complete_package(self):
+        loose = self.stage / self.code
+        loose.parent.mkdir()
+        loose.write_bytes(self.data[self.code])
+        self.assertEqual(self.support.verified_source_files(self.stage, self.manifest, sources_only=True),
+                         {self.code: self.data[self.code]})
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.read()
+
+    def test_missing_corrupt_duplicate_or_oversized_members_are_rejected(self):
+        entries = list(self.data.items())
+        for bad in (entries[:1], entries[1:], entries + entries[:1],
+                    [(self.profile, b"bad"), entries[0]], [(self.code, b"bad"), entries[1]]):
+            with self.subTest(members=len(bad)):
+                self.pack(bad)
+                with self.assertRaises(ValueError):
+                    self.read()
+        self.pack(entries)
+        with patch.object(self.support, "_MAX_FILE", 4), self.assertRaises(ValueError):
+            self.read()
+        self.archive.write_bytes(self.archive.read_bytes()[:-22])
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_unsafe_extra_members_never_get_ignored(self):
+        for extra in ("../escape", "/absolute", "C:/absolute", "//host/share", "sources/..\\escape",
+                      "sources/../Point.cs", "sources/./Point.cs", "sources//Point.cs",
+                      "sources/Point.cs:stream", "sources/POINT.CS", "sources\\Point.cs",
+                      "sources/CON", "sources/other.cs", "artifacts/"):
+            with self.subTest(name=extra):
+                self.pack([*self.data.items(), (extra, b"bad")])
+                with self.assertRaises(ValueError):
+                    self.read()
+        self.assertEqual(list(self.stage.iterdir()), [self.archive])
+
+    def test_link_reparse_and_non_regular_members_are_never_used(self):
+        for flags in ((stat.S_IFLNK | 0o777) << 16, stat.S_IFIFO << 16,
+                      stat.FILE_ATTRIBUTE_REPARSE_POINT, stat.FILE_ATTRIBUTE_DIRECTORY):
+            with self.subTest(flags=flags):
+                link = zipfile.ZipInfo(self.code)
+                link.create_system = 3
+                link.external_attr = flags
+                self.pack([(link, self.data[self.code]), (self.profile, self.data[self.profile])])
+                with self.assertRaises(ValueError):
+                    self.read()

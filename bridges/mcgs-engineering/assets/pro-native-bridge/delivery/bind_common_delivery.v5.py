@@ -232,18 +232,22 @@ def bind(stage, config_file, layout_source, output, engine_name, abi_catalog=Non
     adapter = Path(__file__).resolve().parent.parent / "abi-adapter"
     sys.path.insert(0, str(adapter))
     from abi_binding import TargetBinding, patch_runtime_source
+    sys.path.insert(0, str(adapter.parent / "portable-engine"))
+    from portable_support import verified_source_files
+    source_files = verified_source_files(stage, manifest)
     # Resolve files from this scope's selected installation before path changes
     # and the existing content-addressed dependency graph are materialized.
     output.mkdir(parents=True, exist_ok=True)
     need(not any(output.iterdir()), "Bound source output gained existing files before native API resolution")
-    abi_target = TargetBinding(stage, manifest, layout, output / "abi-resolution", abi_catalog, abi_module_overrides)
+    abi_target = TargetBinding(stage, manifest, layout, output / "abi-resolution", abi_catalog, abi_module_overrides,
+                               source_files=source_files)
     path, source_paths = path_rewriter(manifest["original_task_root"], manifest["original_install_root"],
                                      str(layout.engineering_root / "task-evidence"), config["install_root"], str(layout.program_root), str(layout.editor_executable))
     artifacts, original_by_hash = {}, {}
     for row in manifest["owned_artifacts"]:
         relative = row["task_relative_file"]
-        file = regular(stage / "artifacts" / relative)
-        data = file.read_bytes()
+        file = stage / "artifacts" / relative
+        data = source_files["artifacts/" + relative]
         need(digest(data) == row["sha256"], "Staged ABI/static dependency changed")
         data = abi_target.overrides.get(relative, data)
         text = data.decode("utf-8-sig")
@@ -306,8 +310,7 @@ def bind(stage, config_file, layout_source, output, engine_name, abi_catalog=Non
 
     prepared_sources = []
     for row in manifest["sources"]:
-        file = regular(stage / "sources" / row["name"])
-        data = file.read_bytes()
+        data = source_files["sources/" + row["name"]]
         need(digest(data) == row["sha256"], "Selected staged C# changed")
         text = abi_target.patch_addresses(row["name"], data.decode("utf-8-sig"))
         before_common_pins=set(SHA.findall(text))

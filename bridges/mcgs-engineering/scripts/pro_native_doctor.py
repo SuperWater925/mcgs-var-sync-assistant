@@ -88,20 +88,26 @@ def editor_check(editor, install):
                 'reason': type(error).__name__ + ': ' + str(error)}
 
 
-def _portable_pro_inputs(module, skill):
+def _portable_pro_inputs(module, skill, *, verified_pack=False):
     """A verified DLL still needs local data for its first Pro connection."""
     asset = skill / 'assets/pro-native-bridge'
     stage = asset / 'delivery/source'
     rows = module._read(module._plain(stage / 'source-and-dependency-manifest.json'))['owned_artifacts']
     missing = []
-    for row in rows:
-        relative = row['task_relative_file']
-        try:
-            path = module._plain((stage / 'artifacts').joinpath(*module._relative(relative)))
-            if module._sha(path) != row['sha256']:
+    if os.path.lexists(stage / 'pro-source-pack.zip'):
+        # Discovery authenticates every member. A standalone diagnostic must
+        # perform the same check before reporting the profile count.
+        if not verified_pack:
+            module._verified_pro_pack(stage)
+    else:
+        for row in rows:
+            relative = row['task_relative_file']
+            try:
+                path = module._plain((stage / 'artifacts').joinpath(*module._relative(relative)))
+                if module._sha(path) != row['sha256']:
+                    missing.append(relative)
+            except (OSError, ValueError):
                 missing.append(relative)
-        except (OSError, ValueError):
-            missing.append(relative)
     try:
         catalog = module._plain(asset / 'abi-adapter/catalogs/reference.json.gz')
         with gzip.open(catalog, mode='rt', encoding='utf-8-sig') as stream:
@@ -123,6 +129,8 @@ def _distribution(bundle):
     spec = importlib.util.spec_from_file_location('mcgs_doctor_bundle', Path(__file__).with_name('turnkey_bundle.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    pack = skill / 'assets/pro-native-bridge/delivery/source/pro-source-pack.zip'
+    packed = os.path.lexists(pack)
     try:
         root, metadata = module.available_bundle(skill, explicit_root=bundle)
     except module.BundleUnavailable:
@@ -131,7 +139,9 @@ def _distribution(bundle):
         return None
     portable = module.is_portable(metadata)
     if portable:
-        module.verify_complete(root)
+        # available_bundle already authenticated the payload and source
+        # pack. Only the independent on-disk file listing remains to check.
+        module.verify_portable_inventory(root, metadata)
     files = [metadata['business_engine']]
     bridge = module._inside(root, metadata['bridge_artifacts']) / 'portable-bridge-manifest.json'
     bridge_data = json.loads(bridge.read_text(encoding='utf-8-sig'))
@@ -145,7 +155,9 @@ def _distribution(bundle):
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
             if digest != indexed[relative]['sha256']:
                 raise ValueError('Packaged own artifact differs: ' + relative)
-    inputs = _portable_pro_inputs(module, skill) if portable else None
+    inputs = (_portable_pro_inputs(module, skill,
+                                  verified_pack=packed and module.skill_directory(root, metadata) == skill)
+              if portable else None)
     return files, inputs, module.powershell_executable(root, metadata)
 
 

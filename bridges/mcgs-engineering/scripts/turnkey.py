@@ -74,11 +74,16 @@ def contained(root, relative):
 
 def verify(root, full=False):
     root, info = bundle(root)
+    return _verify_inventory(root, info, full)
+
+
+def _verify_inventory(root, info, full):
+    """Discovery already authenticated component bytes and the optional Pro pack."""
     helper = bundle_helper()
     if helper.is_portable(info):
         # The portable payload is pinned by its three component manifests.
         # It deliberately has no installer media or full-distribution index.
-        helper.verify_complete(root)
+        helper.verify_portable_inventory(root, info)
         return {'status': 'bundle_files_verified', 'portable': True,
                 'files_verified': sum(p.is_file() for p in root.rglob('*') if p.name != 'bundle.json'),
                 'vendor_media_verified': False, 'receiver_compilation_required': False}
@@ -886,7 +891,7 @@ def main():
     if delegated is not None:
         return delegated
     if args.command == 'verify':
-        result = verify(root, args.full)
+        result = _verify_inventory(root, info, args.full)
     elif args.command == 'install-skill':
         result = install_skill(root, args.destination, family=family)
     elif args.command == 'prepare-online':
@@ -905,7 +910,7 @@ def main():
         if editor_ready and result['mode'] == 'offline':
             probe = load_module('mcgs_ace_probe', SKILL / 'scripts/ace_probe.py')
             result.update(probe.offline_status(powershell=Path(result['runtime']['powershell']),
-                                               portable=bundle_helper().is_portable(info)))
+                                               portable=info.get('portable') is True))
             result['environment_ready'] = bool(result.get('offline_ready'))
         elif editor_ready and result['mode'] == 'online':
             result['environment_ready'] = True

@@ -467,6 +467,13 @@ Invoke-Check 'B 引擎单测' {
         'test_relocated_and_independent_of_cwd_and_cache'
         'test_prepare_and_pro_sync_use_isolated_current_interpreter_without_path'
         'test_verify_and_prepare_both_families_without_runtime_media_or_global_cache'
+        'test_complete_zip_and_doctor_validate_the_same_in_memory_files'
+        'test_zip_only_reads_long_names_without_creating_directories'
+        'test_partial_zip_and_loose_file_keep_strict_byte_identity'
+        'test_loose_publisher_without_profiles_never_claims_complete_package'
+        'test_missing_corrupt_duplicate_or_oversized_members_are_rejected'
+        'test_unsafe_extra_members_never_get_ignored'
+        'test_link_reparse_and_non_regular_members_are_never_used'
     )
     # 实物开关关闭时也必须执行 v2 混合批次、版本及编译 ID 防错检查。
     $v2Cases = @(
@@ -489,7 +496,7 @@ Invoke-Check 'B 引擎单测' {
     $evidence.tests = [int]$run.Groups[1].Value
     $evidence.skipped = [int]$ok.Groups[1].Value
     $evidence.passed = $evidence.tests - $evidence.skipped
-    if ($evidence.tests -lt 796 -or $evidence.passed -lt 755) {
+    if ($evidence.tests -lt 803 -or $evidence.passed -lt 762) {
         throw "测试发现不完整，共 $($evidence.tests) 项，实际通过 $($evidence.passed) 项。"
     }
     if ($evidence.skipped) {
@@ -589,6 +596,7 @@ if ($IncludePackaging) {
             $bundle.MissingModulesRejected -ne $bundle.RequiredEngineModules -or
             $bundle.ManifestOmissionsRejected -ne $bundle.RequiredEngineModules -or
             -not $bundle.AppReleaseMarkersVerified -or
+            -not $bundle.PathLimitVerified -or $bundle.MaxRelativeLength -gt 120 -or
             -not $bundle.LaunchersVerified -or -not $bundle.StandardReleaseVerified -or -not $bundle.EngineOnlyDryRun -or
             -not $bundle.StartDryRun -or -not $bundle.TrayMinimized -or
             $bundle.ShortcutsReadBackAndRemoved -ne 2 -or -not $bundle.Cleaned) {

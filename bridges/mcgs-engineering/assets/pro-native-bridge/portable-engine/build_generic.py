@@ -8,11 +8,13 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import sys
 
-from portable_support import ROOT, CONTRACT, binder_module, declared_aliases, digest, encoded, need, reference_aliases, source_key, write_new
+from portable_support import (ROOT, CONTRACT, SOURCE_PACK, binder_module, declared_aliases,
+                              digest, encoded, need, source_key, verified_source_files, write_new)
 
 
 def _runtime_expression(name, row, kind):
@@ -218,16 +220,16 @@ def build(source_stage, output_directory, engine_file_name="McgsEngineering.Port
     need(catalog["schema"] == "mcgs-portable-build/v1" and
          catalog["source_manifest_sha256"] == digest(manifest_raw),
          "Build module map does not match the source manifest")
-    has_profiles = (stage / "artifacts").exists()
-    aliases = (reference_aliases(stage, manifest, legacy.COMMON_PROFILE_PIN_CONTRACTS)
-               if has_profiles else declared_aliases(manifest, legacy.COMMON_PROFILE_PIN_CONTRACTS))
+    has_profiles = os.path.lexists(stage / "artifacts") or os.path.lexists(stage / SOURCE_PACK)
+    inputs = verified_source_files(stage, manifest, sources_only=not has_profiles)
+    aliases = declared_aliases(manifest, legacy.COMMON_PROFILE_PIN_CONTRACTS)
     rows = {row["name"]: row for row in manifest["sources"]}
     for row in [*source_catalog["entries"], *source_catalog.get("source_guards", []), *source_catalog.get("source_ordinals", [])]:
         name = PureWindowsPath(row["source"]).name
         need(name in rows and rows[name]["sha256"] == row["source_sha256"], "Runtime source map is from another source set")
     prepared, stats = [], Counter()
     for row in manifest["sources"]:
-        raw = (stage / "sources" / row["name"]).read_bytes()
+        raw = inputs["sources/" + row["name"]]
         need(digest(raw) == row["sha256"], "Release raw source changed: " + row["name"])
         text, counts = patch_catalogued_source(row["name"], raw.decode("utf-8-sig"), source_catalog)
         stats.update(counts)

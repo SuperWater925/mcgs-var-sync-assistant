@@ -51,6 +51,11 @@ $baseEngineFiles = @(
     'engine/ir/models.py'
 )
 
+# Windows 解压时会拼接用户目录。该上限按 UTF-16 单元计，仅约束落盘的外层成员。
+function Assert-RelativePathLength([string]$Relative) {
+    if ($Relative.Length -gt 120) { throw "发行包相对路径超过 120 字符 $Relative" }
+}
+
 function Assert-AppMarkers([string]$Dll, [string]$ExpectedHash = $requirements.AppSha256) {
     # 只读字节。标识符位于元数据中，字符串常量可能是未对齐的 UTF-16LE。
     $bytes = [IO.File]::ReadAllBytes($Dll)
@@ -201,6 +206,7 @@ if ($Zip) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 }
 $engineSources = @(Get-EngineSource (Join-Path $root 'engine'))
+foreach ($relative in $engineSources) { Assert-RelativePathLength $relative }
 if (-not $requiredEngineModules.Count -or
     @($requiredEngineModules | Sort-Object -Unique).Count -ne $requiredEngineModules.Count -or
     @($baseEngineFiles | Where-Object { $_ -cnotin $requiredEngineModules }).Count) {
@@ -263,6 +269,11 @@ try {
     } else {
         $paths += $appFiles
     }
+    $longest = 'bundle-manifest.json'
+    foreach ($path in $paths) {
+        Assert-RelativePathLength $path
+        if ($path.Length -gt $longest.Length) { $longest = $path }
+    }
     foreach ($path in ($paths | Sort-Object)) {
         $source = if ($path -eq 'Verify-Bundle.ps1') { $verifier }
             elseif ($path -cin $requirements.Launchers) { Join-Path $PSScriptRoot "launchers/$path" }
@@ -319,6 +330,8 @@ try {
     }
     $summary = [ordered]@{
         outDir = $destination
+        longestRelativePath = $longest
+        maxRelativeLength = $longest.Length
         fileCount = $records.Count
         totalBytes = $byteCount
         collectorSha256 = $fixedHash

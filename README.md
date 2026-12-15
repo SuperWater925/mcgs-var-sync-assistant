@@ -10,7 +10,7 @@
 **解压即用，双击 `启动-昆仑通态变量同步助手.cmd`。免装 Python，免装 .NET 8，内置 McgsStu 和 McgsPro 自研桥接。**
 
 1. 从 [v0.1.0 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) 下载 `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
-2. [核对 SHA-256](packaging/README.md#收到-zip-后)，完整解压到可写的新目录，保留原有子目录。首次启动前可在解压目录运行 `.\Verify-Bundle.ps1` 检查文件完整性。
+2. [核对 SHA-256](packaging/README.md#收到-zip-后)，在 Windows 文件资源管理器中右键单击绿色版 ZIP，选择「全部解压缩」，解压到可写的新目录。**只解压外层 ZIP，保留内置的 `pro-source-pack.zip` 原样。** 首次启动前可在解压目录运行 `.\Verify-Bundle.ps1` 检查文件完整性。
 3. 双击启动器。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查[原厂软件、驱动和访问权限](#运行环境与桥接组件)。需要桌面入口时双击 `安装桌面快捷方式.cmd`。
 
 绿色版可使用 Windows PowerShell 5.1。包内附带 Python 3.14.7、.NET 8.0.21 Windows Desktop Runtime 和自研桥接组件，无需另装 PowerShell 7 或下载源码包。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
@@ -180,7 +180,9 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 **已有环境。** 显式配置或 `MCGS_ENGINEERING_ROOT` 优先于内置桥接。未指定时，引擎先查包内整合包，再查本机安装（`$HOME\.codex\skills\mcgs-engineering`）和源码树。显式配置错误或检测到损坏的内置包时，请修复配置或完整重新解压。非标准驱动目录可用 `MCGS_STU_DRIVERS` 和 `MCGS_PRO_DRIVERS` 指定。
 
-**McgsPro 运行资料。** 绿色版内含配套 ABI 参考目录和 161 份校验资料。源码包单独构建时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)另备这些资料。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
+**McgsPro 运行资料。** 绿色版附带 ABI 参考资料。桥接程序从 `pro-source-pack.zip` 直接在内存中校验 178 份源码和 161 份配套文件，避免在磁盘创建过深的目录。绿色版外层文件的相对路径最长 109 个字符。若 Windows 提示 `0x80010135`，请按[解压说明](packaging/README.md#收到-zip-后)检查下载版本和目标路径。
+
+从源码单独构建绿色版时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)另备 ABI 参考资料和 161 份配套文件。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
 
 ## 连续扫描与缓存
 
@@ -235,7 +237,7 @@ python -B -X utf8 -m unittest discover -s tests -v
 总验收也可单独运行 `.\scripts\Verify-All.ps1`。默认不编译。`-IncludePackaging` 加入只读体检、隔离打包和快捷方式回读。`-ReportOut` 可保存各检查项、跳过原因和清理证据。任一检查失败返回非零退出码。
 
 - **采集器**核对定版 SHA-256 `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
-- **引擎与桌面契约。** 本版包含 796 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 755 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
+- **引擎与桌面契约。** 本版包含 803 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 762 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
 - **真实 HTTP 链路**用独立临时端口和台账启动引擎，检查健康状态、驱动、CPU 和设备探测。使用仓库 `siemens.csv` 和临时生成的最小只读 MCS 数据建绑定，核对默认 `auto`、差异计划与历史回读，再停机清理。该流程不打开桌面端，不提交工程写入。
 
 **现场验证。** 无头验收不连接真实编辑器，也不执行现场 PLC 通信。投用前请在授权副本上验证设备寻址、原厂 F4、保存和重开后的读数，以及独立备份恢复。引用扫描不完整时，不能仅凭“未找到引用”判断某变量可删除。

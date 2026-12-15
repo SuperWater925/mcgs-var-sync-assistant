@@ -11,7 +11,13 @@ $parent = Get-Item -LiteralPath $PSScriptRoot
 if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '测试目录不能是重解析点。' }
 $leaf = 'PlcMcgsSync-test-' + [guid]::NewGuid().ToString('N')
 $work = Join-Path $parent.FullName $leaf
-$root = Join-Path $work '全新 电脑'
+# 固定解压根目录的长度，保留中文、空格和普通盘符，严禁用长路径前缀规避本次验证。
+$label = '全新 电脑模拟下载目录 中文路径解压回归测试'
+$length = [Math]::Max(5, 109 - $work.Length - 1)
+$root = Join-Path $work ($label.PadRight($length, [char]'长').Substring(0, $length).TrimEnd())
+if ($root -notmatch '^[A-Za-z]:\\' -or $root.Length -lt 100 -or $root.Length -gt 115) {
+    throw '请从更短的本地盘符目录运行，以便模拟 100 至 115 字符的解压路径。'
+}
 $profileDir = Join-Path $work '空白 用户'
 $python = Join-Path $root 'runtime\python\python.exe'
 $system = Join-Path $env:SystemRoot 'System32'
@@ -83,6 +89,48 @@ if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -n
     Invoke-Isolated -SpawnsEngine:$SpawnsEngine $shell @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',($preamble + [Environment]::NewLine + $Command))
 }
 
+function Test-WindowsExtraction {
+    # 仅枚举外包。Pro 内包的路径只在内存中使用，不应计入实际落盘路径。
+    $expected = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::OrdinalIgnoreCase)
+    $longest = ''
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $relative = $entry.FullName
+            $absolute = Join-Path $root $relative
+            if ($relative -match '(^|/)(\.{0,2})(/|$)|[:\\\x00-\x1f]' -or $relative.Length -gt 120 -or
+                $absolute.Length -gt 230 -or $absolute.Length -ge 260 -or $expected.ContainsKey($relative)) {
+                throw "外包条目路径异常、重名或过长 $relative"
+            }
+            $expected.Add($relative, $entry.Length)
+            if ($relative.Length -gt $longest.Length) { $longest = $relative }
+        }
+    } finally { $zip.Dispose() }
+
+    # 在空目录内调用 Windows 自带解压命令。任何一项写入失败都应使验收失败。
+    $quoted = $archive.FullName.Replace("'", "''")
+    $null = Invoke-WindowsPS ("Expand-Archive -LiteralPath '$quoted' -DestinationPath . -ErrorAction Stop")
+    $count = 0
+    $maximum = 0
+    foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -Force -File) {
+        $name = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\','/')
+        if (-not $expected.ContainsKey($name) -or $expected[$name] -ne $file.Length -or
+            $file.FullName -notmatch '^[A-Za-z]:\\' -or $file.FullName.Length -ge 260 -or
+            $file.FullName.Length -gt 230 -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "实际落盘路径或文件大小不符 $name"
+        }
+        $maximum = [Math]::Max($maximum, $file.FullName.Length)
+        [void]$expected.Remove($name)
+        $count++
+    }
+    if ($expected.Count -or $maximum -ne $root.Length + 1 + $longest.Length) { throw '系统解压存在缺件或路径长度不符。' }
+    $report.extraction = [ordered]@{
+        tool = 'Windows PowerShell 5.1 Expand-Archive'; rootLength = $root.Length
+        files = $count; longestPath = $longest; maxRelative = $longest.Length
+        maxAbsolute = $maximum; belowMaxPath = ($maximum -lt 260)
+    }
+}
+
 function Invoke-TestApi([string]$Route, [hashtable]$Body) {
     if ($port -eq 18765 -or -not $started.Started -or $started.Port -ne $port -or $engine.HasExited) {
         throw '禁止向非本次创建的实例发送请求。'
@@ -106,7 +154,7 @@ function Invoke-TestApi([string]$Route, [hashtable]$Body) {
 
 # 驱动目录只声明兼容性，此处另行验证便携 DLL 与源码指纹，绝不连接编辑器。
 $checkBridge = @'
-import json, os, platform, shutil, sqlite3, sys
+import gzip, hashlib, json, os, platform, shutil, sqlite3, sys
 from pathlib import Path
 from importlib.metadata import version
 import capstone, PIL
@@ -122,7 +170,39 @@ assert not any(shutil.which(p) for p in ('python.exe', 'pwsh.exe', 'dotnet.exe')
 assert Path.home() == Path(os.environ['HOME']) and root.parent == Path.home().parent
 assert all(Path(m.__file__).resolve().is_relative_to(root) for m in (stu, pro, capstone, PIL, Image))
 assert bridge_paths.bridge_root() == skill
+
+asset = skill / 'assets/pro-native-bridge'
+stage = asset / 'delivery/source'
+sys.path.insert(0, str(asset / 'portable-engine'))
+from portable_support import verified_source_files
+
+# 禁止进程在校验时写出临时文件，即便随后会删除也要拦截。
+def forbid_write(event, args):
+    if event == 'open' and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+        raise RuntimeError('Unexpected write during portable verification')
+    if event in ('os.mkdir', 'os.rename', 'os.remove', 'os.rmdir'):
+        raise RuntimeError('Unexpected filesystem change during portable verification')
+
+sys.addaudithook(forbid_write)
+assert (stage / 'pro-source-pack.zip').is_file()
+assert not any(os.path.lexists(stage / name) for name in ('artifacts', 'sources'))
 assert bridge_paths.portable_bundle() == skill / 'bundle'
+manifest = json.loads((stage / 'source-and-dependency-manifest.json').read_bytes())
+payload = verified_source_files(stage, manifest)
+sources = {k for k in payload if k.startswith('sources/')}
+artifacts = {k for k in payload if k.startswith('artifacts/')}
+assert (len(sources), len(artifacts), len(payload)) == (178, 161, 339)
+assert not sources.intersection({'sources/NativeAbiTargetProfiles.cs', 'sources/NativeEngineeringDeliveryLayout.cs',
+                                 'sources/NativePortableRuntime.cs'})
+with gzip.open(asset / 'abi-adapter/catalogs/reference.json.gz', 'rb') as stream:
+    catalog = json.load(stream)
+profiles = catalog['profiles']
+assert catalog['schema'] == 'mcgs-native-reference-catalog/v1'
+assert len(profiles) == len({p['relative_path'] for p in profiles}) == 126
+for profile in profiles:
+    raw = payload['artifacts/' + profile['relative_path']]
+    assert hashlib.sha256(raw).hexdigest() == profile['reference_sha256']
+    json.loads(raw)
 assert Path(bridge_paths.powershell_executable()).name.lower() == 'powershell.exe'
 assert stu._release() == (skill / 'scripts/turnkey.py', skill / 'bundle')
 assert pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*256}], engine_sha256=pro.PRO_LONG_ENGINE)
@@ -134,16 +214,18 @@ else:
     raise AssertionError('Pro accepted 514 bytes')
 print(json.dumps(dict(python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                       capstone=version("capstone"), capstoneModule=capstone.__version__, pillow=PIL.__version__, stuV2=stu.ENGINE_SHA256,
+                      sources=len(sources), artifacts=len(artifacts), packVerified=len(payload),
+                      abiVerified=len(profiles), memoryOnly=True,
                       pro512=pro.PRO_LONG_ENGINE, rejected514=True, isolated=True)))
 '@
 
 $null = New-Item -Path $work -ItemType Directory
 $engine = $prefix = $started = $null
 try {
-    [IO.Compression.ZipFile]::ExtractToDirectory($archive.FullName, $root)
-    foreach ($dir in "$profileDir\AppData\Local", "$profileDir\AppData\Roaming", "$work\temp") {
+    foreach ($dir in $root, "$profileDir\AppData\Local", "$profileDir\AppData\Roaming", "$work\temp") {
         $null = [IO.Directory]::CreateDirectory($dir)
     }
+    Test-WindowsExtraction
     $verified = (& "$PSScriptRoot\Verify-Bundle.ps1" -BundleRoot $root -Json) | ConvertFrom-Json
     if ($LASTEXITCODE -or -not $verified.ok -or -not $verified.standalone) { throw "解压校验失败 $($verified.errors)" }
     $manifest = [IO.File]::ReadAllText("$root\bundle-manifest.json") | ConvertFrom-Json
@@ -221,6 +303,9 @@ try {
         ((Get-FileHash -LiteralPath $csv,$hmi).Hash -join ',') -ne $inputHashes) { throw '只读扫描、台账回读或输入摘要不符。' }
     $report.scan = @{mode = $scan.execution_mode; tags = $scan.collection.tag_count; matched = $scan.adoptable_count
         add = $scan.plan.summary.by_action.ADD; historyVerified = $true; inputsUnchanged = $true}
+    $stage = Join-Path $root 'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source'
+    if ($report.http.Count -ne 9 -or (Test-Path -LiteralPath "$stage\sources") -or
+        (Test-Path -LiteralPath "$stage\artifacts")) { throw '接口验收不完整或 Pro 资料意外落盘。' }
 } finally {
     try {
         if ($prefix -and (Test-Path -LiteralPath "$prefix.pid")) {

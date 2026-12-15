@@ -1358,7 +1358,7 @@ def _rows_by_profile_entry(entries, rows, *, include_exact=False):
     return grouped
 
 
-def write_resolved_profiles(catalog, result, output_dir, *, profile_root, compact_names=False):
+def write_resolved_profiles(catalog, result, output_dir, *, profile_root, compact_names=False, source_files=None):
     """All profiles get a real SHA, with per-field/entry partial-state evidence."""
     if catalog.get('schema') != CATALOG_SCHEMA or result.get('schema') != RESULT_SCHEMA:
         raise ValueError('Catalog/adaptation schema differs')
@@ -1386,10 +1386,19 @@ def write_resolved_profiles(catalog, result, output_dir, *, profile_root, compac
                  'reason': item.get('reason')} for item in rows if item['status'] != 'resolved']
     actual_pes = {}
     for ordinal, profile in enumerate(catalog['profiles']):
-        source = (root / profile['relative_path']).resolve()
-        if not source.is_relative_to(root):
-            raise ValueError('Reference profile source changed: ' + profile['relative_path'])
-        source_raw = source.read_bytes()
+        relative = profile['relative_path']
+        if source_files is None:
+            source = (root / relative).resolve()
+            if not source.is_relative_to(root):
+                raise ValueError('Reference profile source changed: ' + relative)
+            source_raw = source.read_bytes()
+        else:
+            # Reuse the verified snapshot. Do not resolve long virtual paths
+            # against the host filesystem, including during cached adaptation.
+            source_raw = source_files.get('artifacts/' + relative)
+            if (source_raw is None or PureWindowsPath(relative).anchor or '\\' in relative
+                    or any(part in ('', '.', '..') for part in relative.split('/'))):
+                raise ValueError('Reference profile is not in the selected manifest: ' + relative)
         if digest(source_raw) != profile['reference_sha256']:
             raise ValueError('Reference profile source changed: ' + profile['relative_path'])
         document = json.loads(source_raw.decode('utf-8-sig'))

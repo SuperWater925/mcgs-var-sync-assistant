@@ -14,6 +14,7 @@ $errorsFound = [Collections.Generic.List[string]]::new()
 $expected = @{}
 $verified = 0
 $verifiedPython = 0
+$longest = 'bundle-manifest.json'
 $standalone = $false
 $settingsVerified = $false
 $bytes = [long]0
@@ -46,6 +47,8 @@ function Get-ContentDigest([IO.FileInfo]$Entry) {
 function Get-PackageFile([string]$Directory) {
     # Windows PowerShell 5.1 的文件系统提供程序可能会截短深目录，用 .NET 逐层检查。
     foreach ($item in [IO.DirectoryInfo]::new($Directory).EnumerateFileSystemInfos()) {
+        $name = $item.FullName.Substring($root.Length + 1).Replace('\', '/')
+        if ($name.Length -gt 120) { throw "发行包相对路径超过 120 字符 $name" }
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "包内不允许链接或重解析点 $($item.FullName)"
         }
@@ -94,6 +97,8 @@ try {
             $record.sha256 -notmatch '^[a-f0-9]{64}$' -or $record.bytes -notmatch '^\d+$') {
             throw "清单中存在异常或重复记录 $relative"
         }
+        if ($relative.Length -gt 120) { throw "发行包相对路径超过 120 字符 $relative" }
+        if ($relative.Length -gt $longest.Length) { $longest = $relative }
         if ($relative -like 'engine/*' -and $relative -cnotin $spec.RequiredEngineModules) {
             throw "清单含未声明的引擎文件 $relative"
         }
@@ -134,6 +139,13 @@ try {
     # 执行文件、说明文件及引擎源码均为明确的白名单，不能通过重写清单混入用户数据或厂商库。
     $desktopHash = $spec.AppSha256
     if ($standalone) {
+        $sourceDir = 'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source'
+        if (-not $expected.ContainsKey("$sourceDir/pro-source-pack.zip") -or
+            -not $expected.ContainsKey("$sourceDir/source-and-dependency-manifest.json") -or
+            $expected["$sourceDir/source-and-dependency-manifest.json"].sha256 -ne $spec.ProManifestSha256 -or
+            @($expected.Keys -like "$sourceDir/sources/*").Count -or @($expected.Keys -like "$sourceDir/artifacts/*").Count) {
+            throw 'Pro 内包缺失、清单不符或混入深路径散文件。'
+        }
         $desktopHash = $spec.StandaloneAppSha256
         Assert-Tree 'app/PlcMcgsSync.App/bin/Release/net8.0-windows/' $spec.DesktopTree
         Assert-Tree 'runtime/python/' $spec.PythonTree
@@ -196,6 +208,8 @@ $result = [ordered]@{
     ok = $errorsFound.Count -eq 0
     verified = $verified
     verifiedPython = $verifiedPython
+    maxRelativeLength = $longest.Length
+    longestRelativePath = $longest
     standalone = $standalone
     appNotificationMarkersVerified = $settingsVerified
     appAlwaysOnTopMarkersVerified = $settingsVerified

@@ -128,6 +128,37 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     }
     Remove-Item -LiteralPath $extraFile
     $summary.UnlistedSourceRejected = $true
+
+    # 在隔离副本验证两侧边界。120 字符可进入普通清单审核，121 字符必须优先报路径过长。
+    foreach ($limit in 120,121) {
+        $relative = 'engine/' + ('x' * ($limit - 10)) + '.py'
+        $sample = Join-Path $probe $relative
+        $extraRecord.path = $relative
+        [IO.File]::WriteAllText($probeManifest, ($expanded | ConvertTo-Json -Depth 5 -Compress), $encoding)
+        $result = (& $verifier -Json) | ConvertFrom-Json
+        $reason = if ($limit -eq 121) { '相对路径超过 120 字符' } else { '清单含未声明的引擎文件' }
+        if ($LASTEXITCODE -eq 0 -or $result.ok -or -not ($result.errors -match $reason)) {
+            throw "未正确处理清单中的 $limit 字符路径。"
+        }
+        [IO.File]::Copy((Join-Path $unpacked 'bundle-manifest.json'), $probeManifest, $true)
+        [IO.File]::WriteAllText($sample, '# packaging check', $encoding)
+        if ($limit -eq 121) {
+            $result = (& $verifier -Json) | ConvertFrom-Json
+            if ($LASTEXITCODE -eq 0 -or $result.ok -or -not ($result.errors -match $reason)) {
+                throw '未拦截解压目录中的超长路径。'
+            }
+        }
+        $blocked = $false
+        try { $null = & $builder -OutDir $rejected -Zip }
+        catch {
+            $reason = if ($limit -eq 121) { '相对路径超过 120 字符' } else { '未列入必需清单' }
+            if (-not $_.Exception.Message.Contains($reason)) { throw }
+            $blocked = $true
+        }
+        if (-not $blocked) { throw "构建器路径边界检查失败 $limit" }
+        Remove-Item -LiteralPath $sample
+    }
+    $summary.PathLimitVerified = $true
     foreach ($module in ($requiredEngineModules + $legalFiles)) {
         $file = Join-Path $probe $module
         Remove-Item -LiteralPath $file
@@ -347,6 +378,10 @@ try {
     $summary.EngineSources = $engineSources.Count
     $summary.PythonSources = $checked.verifiedPython
     $summary.Verified = $checked.verified
+    $summary.MaxRelativeLength = $checked.maxRelativeLength
+    if ($built.maxRelativeLength -ne $checked.maxRelativeLength -or $checked.maxRelativeLength -gt 120) {
+        throw '构建与解压校验报告的路径长度不一致。'
+    }
     $summary.ZipBytes = $built.zipBytes
     $summary.ZipSha256 = $built.zipSha256
 

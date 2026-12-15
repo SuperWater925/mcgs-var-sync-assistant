@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -205,6 +206,26 @@ def powershell_executable(root, info):
     raise ValueError('Windows PowerShell or PowerShell 7 is required for the ACE tools')
 
 
+def _verified_pro_pack(stage):
+    """Return authenticated member names only. Never load code from the selected bundle."""
+    archive = stage / 'pro-source-pack.zip'
+    if not os.path.lexists(archive):
+        return None
+    _plain(archive)
+    raw = _plain(stage / 'source-and-dependency-manifest.json').read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _PRO_INPUTS['source_manifest_sha256'][1]:
+        raise ValueError('Pro source manifest checksum mismatch')
+    # The verifier belongs to this script tree. The pointer supplies data only.
+    script = _plain(Path(__file__).absolute().parents[1] /
+                    'assets/pro-native-bridge/portable-engine/portable_support.py')
+    spec = importlib.util.spec_from_file_location('_mcgs_verified_pro_support', script)
+    if not spec or not spec.loader:
+        raise ValueError('Missing portable Pro source verifier')
+    support = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(support)
+    return frozenset(support.verified_source_files(stage, json.loads(raw)))
+
+
 def _verify_portable(root, info, skill=None):
     if (info['release'] != _PORTABLE_RELEASE or info['bridge_artifacts'] != 'engine/bridge'
             or info['business_engine'] != 'engine/business/McgsEngineering.Portable.dll'
@@ -257,6 +278,7 @@ def _verify_portable(root, info, skill=None):
     verify_stu_engine(root, info, skill_root=skill)
     if stu_engine_source_sha256(skill) != _STU_SOURCE:
         raise ValueError('The portable Stu source tree does not match its release')
+    _verified_pro_pack(skill / 'assets/pro-native-bridge/delivery/source')
 
 
 def _bundle_metadata(root, *, skill_root=None):
@@ -321,21 +343,26 @@ def stu_engine_source_sha256(skill_root):
     return hashlib.sha256(content).hexdigest()
 
 
+def verify_portable_inventory(root, metadata):
+    """Check the on-disk file set after the component and source digest checks."""
+    expected = {'bundle.json', *_MANIFESTS,
+                metadata['business_engine'], metadata['business_engines']['stu'],
+                *('engine/bridge/' + name for name in _BRIDGE_FILES)}
+    actual = set()
+    for path in root.rglob('*'):
+        directory = path.is_dir()
+        _plain(path, directory=directory)
+        if not directory:
+            actual.add(path.relative_to(root).as_posix())
+    if actual != expected:
+        raise ValueError('Portable bundle contains unexpected files')
+
+
 def verify_complete(root):
     """Full file verification after extraction; never executes a packaged EXE."""
     root, metadata = _bundle_metadata(root)
     if is_portable(metadata):
-        expected = {'bundle.json', *_MANIFESTS,
-                    metadata['business_engine'], metadata['business_engines']['stu'],
-                    *('engine/bridge/' + name for name in _BRIDGE_FILES)}
-        actual = set()
-        for path in root.rglob('*'):
-            directory = path.is_dir()
-            _plain(path, directory=directory)
-            if not directory:
-                actual.add(path.relative_to(root).as_posix())
-        if actual != expected:
-            raise ValueError('Portable bundle contains unexpected files')
+        verify_portable_inventory(root, metadata)
         return root, metadata
     listing = _read(root / 'bundle-files.json')
     seen = set()
