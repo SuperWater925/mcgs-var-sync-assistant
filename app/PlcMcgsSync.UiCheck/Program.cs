@@ -146,6 +146,19 @@ internal static class Program
         return Regex.Replace(reader.ReadToEnd(), trivia, m => m.Value == keepLiteral ? m.Value : " ");
     }
 
+    private static void CheckLocalService()
+    {
+        string window = Source("MainWindow.xaml.cs");
+        string events = Source("MainWindow.Events.cs");
+        Require(Regex.IsMatch(window, @"\bLoadSource\(\)\s*\{[^{}]*await EnsureLocalServiceConnectedAsync\(Token\)") &&
+            Regex.IsMatch(events, @"\bStartOrReconnect\([^)]*\)\s*=>[^;]*EnsureLocalServiceConnectedAsync\(Token\)") &&
+            events.Contains("await _launcher.EnsureLocalServiceConnectedAsync(token)"),
+            "首次启动和重新连接应共用服务检查和启动流程");
+        Require(events.Contains("RecordDiagnostic(start.Detail)") && window.Contains("_busy && !_connecting") &&
+            window.Contains("_session.Cancel()"), "记录服务启动错误并允许退出等待");
+        Console.WriteLine("PASS  startup + reconnect share service launch and diagnostics (static only)");
+    }
+
     private static void CheckSystemNotifications(XDocument main)
     {
         var toggle = Named(main, "SystemNotifications");
@@ -285,6 +298,7 @@ internal static class Program
         var editor = Markup("BindingWindow");
         var panel = Markup("DiffPanel");
         CheckWording(main, editor, panel);
+        CheckLocalService();
         CheckButton(main, "ReviewNotice", "查看待处理项", "OpenPending");
         CheckSystemNotifications(main);
         CheckAlwaysOnTop(main);

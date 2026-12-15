@@ -40,7 +40,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 | `环境体检-Doctor.cmd` | 查看内置运行时、桥接、厂商软件及端口状态。窗口停留供查看 |
 | `启动-昆仑通态变量同步助手.cmd` | 启动引擎并打开桌面端。已有健康服务时复用 |
 | `安装桌面快捷方式.cmd` | 为当前用户创建桌面快捷方式。登录时自动启动需单独设置 |
-| `停止-昆仑通态变量同步助手.cmd` | 停止本目录启动的默认端口引擎。请先等任务完成，再从托盘退出桌面端 |
+| `停止-昆仑通态变量同步助手.cmd` | 停止本目录启动脚本登记的默认端口引擎。请先等任务完成，再从托盘退出桌面端 |
+
+也可直接双击 `app\PlcMcgsSync.App\bin\Release\net8.0-windows\PlcMcgsSync.App.exe`。请保留整包目录结构。桌面端自行启动的服务不生成启动脚本的 PID 记录，退出桌面端后仍可复用。若要用停止 CMD 管理服务，请从启动 CMD 或本工具安装的快捷方式启动。
 
 `Verify-Bundle.ps1` 按 `bundle-manifest.json` 检查文件长度和 SHA-256，并核对必需模块、`LICENSE` 和 `THIRD_PARTY_NOTICES.md`。缺失、内容变化、清单外文件、重复记录或链接均会失败。加 `-Json` 可获得结构化结果。清单可检出内容变化，发布来源需另行核实。
 
@@ -49,6 +51,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 ```powershell
 .\scripts\Start-PlcMcgsSync.ps1 -DryRun -Port 18766 -Minimized
 ```
+
+### 首次启动或托盘还原后显示「未连接」
+
+1. **检查文件。** 绿色版优先使用 `runtime\python\python.exe`。缺少该文件时才查找系统 PATH 中的 Python，跳过 WindowsApps 商店别名。若解压不完整，请重新解压整个绿色包。
+2. **点「重新连接」。** 桌面端首次打开、以托盘模式启动和点击「重新连接」共用同一套检查。仅当本地端口拒绝连接时，桌面端才尝试后台启动服务，并等待约 15 秒。响应慢或返回 HTTP 错误时不会另起一份引擎。
+3. **查看「诊断信息」。** 若桌面端启动的服务提前退出，可查看退出码和标准错误输出末尾的内容。若从 CMD 启动时出错，请查看控制台提示及 `engine\state\engine.18765.err.log`。使用其他端口时请替换文件名中的端口号。
+
+桌面端和启动脚本都使用 `-B -X utf8 -m engine.cli serve` 启动 Python，启用 UTF-8 以兼容中文路径和日志。启动脚本核对监听进程时，若无法使用 `Get-NetTCPConnection`，会改查 `netstat -ano`。两种查询都不可用时，脚本会核对新进程是否仍在运行和本地服务是否健康。
 
 ### 窗口置顶与系统消息提醒
 
@@ -79,7 +89,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 
 首次博图查找或导出会按需启动常驻采集器 `daemon`，同一工程可复用连接。请保留定版采集器和配置文件，首次连接仍须核对 Openness 授权。Stu 客户端和 S7Plus G2 符号转换复用各自的常驻 Worker，减少重复启动开销。Stu 请求串行执行，工作进程超时或通信失败后不自动重放写入。Jet 直读在校验后的副本中读取设备与实时库，按需扩展到引用检查。写入前仍核对完整前像。XML、解析结果与 S7Plus 符号缓存按来源和指纹复用，缓存与台账不随包分发。
 
-源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 803 项 Python 测试，常规隔离环境下 762 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
+源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 803 项 Python 测试，常规隔离环境下 762 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,352 项断言，含内置 Python 选择、启动参数、重连与诊断。UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
 
 ### 如何读体检结果
 
@@ -99,9 +109,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 | 本版配套文件 | SHA-256 |
 | --- | --- |
 | 两种包 `TiaOpennessCollector.exe` | `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A` |
-| 两种包 `PlcMcgsSync.App.exe` | `F18F4971C05FB8A7E934F6458BCE461750E8CFF495E518E851303BFA52AC67B3` |
-| 标准 Release 与轻量包 `PlcMcgsSync.App.dll` | `45D95274166163D41F9D37734A7AC046213899171328086031A71845ECBA443E` |
-| 自包含绿色版 `PlcMcgsSync.App.dll` | `ADD49A3A7B4AFF241C2D2847196A1E8CB3339CB6A2D70DD085EC242477DB9098` |
+| 两种包 `PlcMcgsSync.App.exe` | `FDEB2A6BBD24B2E63A3C66AF5589195513810EC68F40EC1B9B25F3FA79CD6BF6` |
+| 标准 Release 与轻量包 `PlcMcgsSync.App.dll` | `65DAA9CB73BEB0935A684D2612834C3FB58669570B605DA8D7ADF9AD9C159E3F` |
+| 自包含绿色版 `PlcMcgsSync.App.dll` | `51E2CBB43D793B07CE8C8FEFDB6EEAA37BD40FF81DDE5C3E28E0A56D3350C277` |
 | 绿色版 `McgsStuBusinessEngine.dll` | `29a367732df11cf2ec843023c289e7d8ee16247f019e5cc69b79b2bf71584f8c` |
 | 绿色版 `McgsEngineering.Portable.dll` | `e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83` |
 
@@ -176,7 +186,7 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 
 默认输出到 `%TEMP%\PlcMcgsSync-Portable`，`-Zip` 在同级生成同名 ZIP 并报告摘要。使用 `-Force` 可替换通过完整性检查的旧包。含运行数据的目录请保留，改用新的输出位置。更新已有压缩包时请再次指定 `-Zip`。
 
-标准 Release 与包内的桌面端 EXE、DLL 都要核对定版哈希。DLL 还要检查「窗口置顶」、`Topmost`、`always_on_top`、「系统消息提醒」「弹出系统消息」、`system_notifications_enabled` 和 `ui-settings.json`。其他检查覆盖 CPU 和设备查找、驱动查询、执行状态标记，以及「识别已有变量」「仅对比查看」「立即同步」「同步记录与恢复」等中文文案。静态检查通过后，实际窗口层叠、托盘交互和弹窗显示仍需另行验收。
+标准 Release 与包内的桌面端 EXE、DLL 都要核对定版哈希。DLL 还要检查 `EngineLauncher` 和内置 `runtime` 路径标记，以及「窗口置顶」、`Topmost`、`always_on_top`、「系统消息提醒」「弹出系统消息」、`system_notifications_enabled` 和 `ui-settings.json`。其他检查覆盖 CPU 和设备查找、驱动查询、执行状态标记，以及「识别已有变量」「仅对比查看」「立即同步」「同步记录与恢复」等中文文案。直接双击 EXE 的界面行为、实际窗口层叠、托盘交互和弹窗显示仍需另行验收。
 
 ### 引擎必需清单
 

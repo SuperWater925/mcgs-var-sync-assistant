@@ -6,6 +6,34 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $prefix = Join-Path $root "engine\state\engine.$Port"
+
+function Get-EngineProcessIdentity([int]$ProcessId) {
+    $filter = "ProcessId = $ProcessId"
+    try {
+        return Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop
+    } catch {
+        # 缺少 CIM cmdlet 时仍只读查询指定进程。拿不到实际命令行就不能停止。
+        try {
+            $query = [System.Management.ManagementObjectSearcher]::new(
+                "SELECT Name, ExecutablePath, CommandLine FROM Win32_Process WHERE $filter")
+            try {
+                $result = $query.Get()
+                try {
+                    foreach ($item in $result) {
+                        return [pscustomobject]@{
+                            Name = $item.Name
+                            ExecutablePath = $item.ExecutablePath
+                            CommandLine = $item.CommandLine
+                        }
+                    }
+                } finally { $result.Dispose() }
+            } finally { $query.Dispose() }
+        } catch {
+            throw "无法核实 PID $ProcessId 的启动命令，已保留进程和记录。$($_.Exception.Message)"
+        }
+    }
+}
+
 $mutex = [Threading.Mutex]::new($false, "Local\PlcMcgsSync.Engine.$Port")
 $locked = $false
 try {
@@ -27,7 +55,7 @@ try {
             # 持有该进程的句柄直至退出，避免核对与终止之间 PID 被复用。
             $null = $process.Handle
             $owner = [IO.File]::ReadAllText("$prefix.owner.json") | ConvertFrom-Json
-            $actual = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $engineId"
+            $actual = Get-EngineProcessIdentity -ProcessId $engineId
             # 只核对解释器的身份，不执行 Python。系统版允许 PATH 顺序在启动后改变。
             $embedded = Join-Path $root 'runtime\python\python.exe'
             $interpreters = if ([IO.File]::Exists($embedded)) { $embedded } else {
@@ -35,9 +63,13 @@ try {
                     Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\python\.exe$' } |
                     Select-Object -ExpandProperty Source
             }
-            $arguments = '-B -m engine.cli serve --port {0} --db "{1}"' -f $Port, $owner.db
-            $commands = @(('"{0}" {1}' -f $owner.python, $arguments), ('{0} {1}' -f $owner.python, $arguments))
-            if ($owner.pid -ne $engineId -or $owner.port -ne $Port -or $owner.project -ne $root -or
+            # 兼容升级前未显式指定 UTF-8 的实例，两种格式均逐字核对完整命令行。
+            $commands = @(foreach ($options in '-B -X utf8','-B') {
+                $arguments = '{0} -m engine.cli serve --port {1} --db "{2}"' -f $options, $Port, $owner.db
+                ('"{0}" {1}' -f $owner.python, $arguments)
+                ('{0} {1}' -f $owner.python, $arguments)
+            })
+            if ($null -eq $actual -or $owner.pid -ne $engineId -or $owner.port -ne $Port -or $owner.project -ne $root -or
                 $owner.startTicks -ne $process.StartTime.ToUniversalTime().Ticks.ToString() -or
                 -not [IO.Path]::IsPathRooted($owner.db) -or $owner.db -match '["\r\n]' -or
                 $owner.python -notin @($interpreters) -or

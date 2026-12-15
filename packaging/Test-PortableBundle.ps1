@@ -210,17 +210,19 @@ function Test-ReleaseFiles($Manifest) {
                 throw "新版界面文字缺失 $caption，文件 $dll"
             }
         }
-        foreach ($symbol in 'InspectPlcCpusAsync','GetDriversAsync','ExecutionBadge','InspectHmiDevicesAsync','get_HmiDriver',
+        foreach ($symbol in 'EngineLauncher','ResolvePython','CreateStartInfo','EnsureLocalServiceConnectedAsync','WaitForHealthAsync','ReadErrorTailAsync','IsConnectionRefused',
+                              'InspectPlcCpusAsync','GetDriversAsync','ExecutionBadge','InspectHmiDevicesAsync','get_HmiDriver',
                               'get_SystemNotificationsEnabled','set_SystemNotificationsEnabled','ToggleSystemNotifications',
                               'get_AlwaysOnTop', 'set_AlwaysOnTop', 'ToggleAlwaysOnTop', 'add_AlwaysOnTopClicked', 'set_Topmost') {
             if ($symbol -cnotin $requirements.AppInterfaceMarkers -or -not $metadata.Contains($symbol)) { throw "桌面端接口缺失 $symbol，文件 $dll" }
         }
         $aligned = [Text.Encoding]::Unicode.GetString($bytes)
         $shifted = [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-        foreach ($marker in '弹出系统消息','system_notifications_enabled','ui-settings.json','窗口置顶','always_on_top') {
+        foreach ($marker in 'runtime','python','python.exe','\Microsoft\WindowsApps\python.exe','-B','-X','utf8','-m','engine.cli','serve','--port',
+                             '弹出系统消息','system_notifications_enabled','ui-settings.json','窗口置顶','always_on_top') {
             if ($marker -cnotin $requirements.AppStringMarkers -or
                 (-not $aligned.Contains($marker) -and -not $shifted.Contains($marker))) {
-                throw "托盘或偏好设置标记缺失 $marker，文件 $dll"
+                throw "服务启动、托盘或偏好设置标记缺失 $marker，文件 $dll"
             }
         }
         foreach ($symbol in 'DemoEngine','--demo') {
@@ -370,6 +372,10 @@ try {
     $summary.AppNotificationMarkersVerified = $true
     $summary.AppAlwaysOnTopMarkersVerified = $true
     $summary.AppWordingMarkersVerified = $true
+    if (-not $direct.engineLauncherVerified -or -not $checked.engineLauncherVerified) {
+        throw '桌面端内置 Python 启动逻辑未通过打包及解压双重检查。'
+    }
+    $summary.EngineLauncherVerified = $true
     $summary.StandardReleaseVerified = $true
     $summary.AppReleaseMarkersVerified = $true
     $summary.AppDriverApiMarkers = $built.appDriverApiMarkers
@@ -408,17 +414,18 @@ try {
         $custom = (& '.\scripts\Start-PlcMcgsSync.ps1' -DryRun -Port $port -Minimized 6>&1) -join [Environment]::NewLine
         Write-Host $custom
         if (-not $custom.Contains("http://127.0.0.1:$port/api/health") -or
-            -not $custom.Contains("engine.cli serve --port $port --db ") -or
+            -not $custom.Contains("-B -X utf8 -m engine.cli serve --port $port --db ") -or
             -not $custom.Contains(('PlcMcgsSync.App.exe" --port {0} --minimized' -f $port))) {
             throw "自定义端口 $port 在健康检查、引擎与桌面端之间不一致。"
         }
         $summary.PreviewPort = $port
         $engineOnly = (& '.\scripts\Start-PlcMcgsSync.ps1' -DryRun -Port $port -EngineOnly 6>&1) -join [Environment]::NewLine
         if (-not $engineOnly.Contains("http://127.0.0.1:$port/api/health") -or
-            -not $engineOnly.Contains("engine.cli serve --port $port --db ") -or
+            -not $engineOnly.Contains("-B -X utf8 -m engine.cli serve --port $port --db ") -or
             $engineOnly -match 'PlcMcgsSync\.App\.exe|--minimized') {
             throw '仅引擎预览缺少后台命令或意外包含桌面端。'
         }
+        $summary.Utf8Preview = $true
         $summary.EngineOnlyDryRun = $true
         if (Test-Path -LiteralPath '.\engine\state') { throw '预览产生运行数据。' }
         $summary.StartDryRun = $true

@@ -71,6 +71,13 @@ try {
         'always_on_top' -cnotin $spec.AppStringMarkers -or 'set_Topmost' -cnotin $spec.AppInterfaceMarkers) {
         throw '便携包必要项定义缺少窗口置顶检查。'
     }
+    # 旧版桌面程序只使用 PATH，必须同时具备内置 Python 解析、启动和失败诊断逻辑。
+    foreach ($name in 'EngineLauncher','ResolvePython','CreateStartInfo','EnsureLocalServiceConnectedAsync','WaitForHealthAsync','ReadErrorTailAsync','IsConnectionRefused') {
+        if ($name -cnotin $spec.AppInterfaceMarkers) { throw "便携包定义缺少服务启动接口 $name" }
+    }
+    foreach ($name in 'runtime','python','python.exe','\Microsoft\WindowsApps\python.exe','-B','-X','utf8','-m','engine.cli','serve','--port') {
+        if ($name -cnotin $spec.AppStringMarkers) { throw "便携包定义缺少 Python 路径或启动参数 $name" }
+    }
     if ('engine/bridge_paths.py' -cnotin $spec.RequiredEngineModules) {
         throw '必要项定义缺少引擎桥接路径模块。'
     }
@@ -190,7 +197,7 @@ try {
                 $odd = [Text.Encoding]::Unicode.GetString($image, 1, $image.Length - 1)
                 foreach ($marker in $spec.AppStringMarkers) {
                     if (-not $even.Contains($marker) -and -not $odd.Contains($marker)) {
-                        throw "桌面端缺少托盘或偏好设置标记 $marker"
+                        throw "桌面端缺少服务启动、托盘或偏好设置标记 $marker"
                     }
                 }
                 $settingsVerified = $true
@@ -211,6 +218,7 @@ $result = [ordered]@{
     maxRelativeLength = $longest.Length
     longestRelativePath = $longest
     standalone = $standalone
+    engineLauncherVerified = $settingsVerified
     appNotificationMarkersVerified = $settingsVerified
     appAlwaysOnTopMarkersVerified = $settingsVerified
     errors = $errorsFound.ToArray()

@@ -264,13 +264,40 @@ try {
     $report.port = $port
     if (Test-Path -LiteralPath "$root\engine\state") { throw '包中已含运行态文件。' }
     $prefix = Join-Path $root "engine\state\engine.$port"
-    $started = Invoke-WindowsPS -SpawnsEngine ('& .\scripts\Start-PlcMcgsSync.ps1 -EngineOnly -Port {0} 6>$null | ConvertTo-Json -Compress' -f $port) | ConvertFrom-Json
+    # 只在本次启动的 5.1 子进程模拟 CIM 提供程序异常。netstat、Python、HTTP 均为实测。
+    $startupProbe = @'
+& {
+    $global:listenerQueryFailures = 0
+    function Get-NetTCPConnection {
+        $global:listenerQueryFailures++
+        throw 'Simulated NetTCPIP CIM failure'
+    }
+    $result = & .\scripts\Start-PlcMcgsSync.ps1 -EngineOnly -Port __PORT__ 6>$null
+    $result | Add-Member -NotePropertyName CimFailureCount -NotePropertyValue $global:listenerQueryFailures -PassThru |
+        ConvertTo-Json -Compress
+}
+'@
+    $started = Invoke-WindowsPS -SpawnsEngine ($startupProbe.Replace('__PORT__', [string]$port)) | ConvertFrom-Json
     if (-not $started.Started -or $started.Port -ne $port) { throw '禁止复用其他服务。' }
     $engine = Get-Process -Id $started.ProcessId
     $owner = [IO.File]::ReadAllText("$prefix.owner.json") | ConvertFrom-Json
     if ($owner.pid -ne $engine.Id -or $engine.Path -ne $python -or $owner.python -ne $python -or
         $owner.project -ne $root -or $owner.db -ne "$root\engine\state\registry.sqlite3" -or
         $owner.startTicks -ne $engine.StartTime.ToUniversalTime().Ticks.ToString()) { throw '内置解释器或隔离台账身份不符。' }
+    if ($started.CimFailureCount -lt 1 -or $started.ListenerCheck -cne 'netstat') {
+        throw '未验证 CIM 查询失败后通过 netstat 核实监听进程。'
+    }
+    # 由独立验收进程回读实际命令行，不能仅凭脚本预览或启动记录认定启用了 UTF-8。
+    $actual = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($engine.Id)"
+    $arguments = '-B -X utf8 -m engine.cli serve --port {0} --db "{1}"' -f $port, $owner.db
+    $commands = @(('"{0}" {1}' -f $python, $arguments), ('{0} {1}' -f $python, $arguments))
+    if ($engine.HasExited -or $actual.ExecutablePath -ne $python -or
+        ([string]$actual.CommandLine).TrimEnd() -cnotin $commands) {
+        throw '内置引擎实际启动命令行与 UTF-8 参数约定不符。'
+    }
+    $report.cimFailureCount = $started.CimFailureCount
+    $report.listenerCheck = $started.ListenerCheck
+    $report.utf8CommandVerified = $true
     $report.pid = $engine.Id
     $report.interpreter = [IO.Path]::GetRelativePath($root, $engine.Path)
     $health = Invoke-TestApi 'health'

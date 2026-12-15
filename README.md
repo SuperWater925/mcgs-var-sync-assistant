@@ -11,7 +11,7 @@
 
 1. 从 [v0.1.0 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) 下载 `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
 2. [核对 SHA-256](packaging/README.md#收到-zip-后)，在 Windows 文件资源管理器中右键单击绿色版 ZIP，选择「全部解压缩」，解压到可写的新目录。**只解压外层 ZIP，保留内置的 `pro-source-pack.zip` 原样。** 首次启动前可在解压目录运行 `.\Verify-Bundle.ps1` 检查文件完整性。
-3. 双击启动器。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查[原厂软件、驱动和访问权限](#运行环境与桥接组件)。需要桌面入口时双击 `安装桌面快捷方式.cmd`。
+3. 双击启动器，也可以直接双击包内的 `PlcMcgsSync.App.exe`。请保留完整目录结构。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查[原厂软件、驱动和访问权限](#运行环境与桥接组件)。需要桌面入口时双击 `安装桌面快捷方式.cmd`。
 
 绿色版可使用 Windows PowerShell 5.1。包内附带 Python 3.14.7、.NET 8.0.21 Windows Desktop Runtime 和自研桥接组件，无需另装 PowerShell 7 或下载源码包。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
 
@@ -25,7 +25,9 @@
 
 ## 从启动到第一次扫描
 
-启动无需手填参数。脚本检查本机 `127.0.0.1:18765`，复用已健康的引擎，或在后台启动引擎并等待就绪，再打开桌面端。默认台账为 `engine\state\registry.sqlite3`。桌面端底栏「诊断信息」可用于排查连接和同步问题。
+默认服务地址为 `127.0.0.1:18765`，台账为 `engine\state\registry.sqlite3`。直接打开桌面端、启动到托盘或点击「重新连接」时，助手先检查本地服务。已有健康服务就复用，连接被拒绝时优先用绿色包的 `runtime\python\python.exe` 启动引擎，中文路径也使用 UTF-8。
+
+**若显示「未连接」**，请等待约 15 秒，再点「重新连接」。若服务启动后提前退出，在底栏「诊断信息」查看退出码和最近的错误输出。请确认已完整解压，并运行 `环境体检-Doctor.cmd` 检查内置组件。
 
 1. 在「同步工程」点 **「＋ 添加工程」**，选择 PLC 工程、目录或变量表。点「查找 CPU」可查看清单，只有一台时可留空，多台时请明确选择。博图优先匹配已打开的工程，也可勾选「未打开工程时，允许在后台只读打开」。
 2. 选择本机 McgsStu `.MCS` 或 McgsPro `.MCP`，点 **「查找设备」**。选中设备后核对设备名称和通信驱动。系统回填设备、驱动和设备行号。更换工程后请重新查找。
@@ -46,7 +48,9 @@
 
 ### 日常启停
 
-关闭主窗口只会收回托盘。需要完全退出时，先等待任务结束，从托盘菜单退出桌面端，再双击 `停止-昆仑通态变量同步助手.cmd` 停止默认端口的引擎。也可在包根目录或已完成构建的源码根目录按需运行以下 PowerShell 命令。
+关闭主窗口只会收回托盘。请等任务结束后再从托盘菜单退出桌面端。**需要一键启停引擎时，使用包根目录的启动和停止 CMD。** 停止脚本只处理本目录启动脚本登记的进程。直接从 EXE 启动的引擎没有脚本 PID 记录，退出桌面端后仍可供下次启动复用。
+
+也可在包根目录或已完成构建的源码根目录按需运行以下 PowerShell 命令。
 
 ```powershell
 # 环境体检、常规启动
@@ -220,7 +224,7 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 若 PublicAPI 安装位置不同，给采集器构建命令追加 `"-p:OpennessDir=$env:TIA_OPENNESS_DIR"`，变量须指向包含 `Siemens.Engineering.Base.dll` 和 `Siemens.Engineering.Step7.dll` 的本机目录。两个程序集均不应复制到 Release 输出。
 
-标准桌面端和采集器的产品版本含构建时的 Git 修订号。复现 v0.1.0 定版元数据时，在上面两条 `dotnet build` 命令末尾各加 `-p:SourceRevisionId=0d2dd48aaf1ae59362dfe298d82679be8364d593`。还需匹配源码、编译工具链和依赖，最终以 SHA-256 校验结果为准。
+产品版本含构建时的 Git 修订号。复现 v0.1.0 定版元数据时，在桌面端构建命令末尾追加 `-p:SourceRevisionId=f994e59eba53d5672319af026131fcde8143d690`，在采集器构建命令末尾追加 `-p:SourceRevisionId=0d2dd48aaf1ae59362dfe298d82679be8364d593`。还需匹配源码、编译工具链和依赖，最终以 SHA-256 校验结果为准。
 
 自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0/bridges/mcgs-engineering)。
 
@@ -237,7 +241,7 @@ python -B -X utf8 -m unittest discover -s tests -v
 总验收也可单独运行 `.\scripts\Verify-All.ps1`。默认不编译。`-IncludePackaging` 加入只读体检、隔离打包和快捷方式回读。`-ReportOut` 可保存各检查项、跳过原因和清理证据。任一检查失败返回非零退出码。
 
 - **采集器**核对定版 SHA-256 `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
-- **引擎与桌面契约。** 本版包含 803 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 762 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
+- **引擎与桌面契约。** 本版包含 803 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 762 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,352 项断言，含内置解释器选择、启动与重连、超时及提前退出诊断。UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
 - **真实 HTTP 链路**用独立临时端口和台账启动引擎，检查健康状态、驱动、CPU 和设备探测。使用仓库 `siemens.csv` 和临时生成的最小只读 MCS 数据建绑定，核对默认 `auto`、差异计划与历史回读，再停机清理。该流程不打开桌面端，不提交工程写入。
 
 **现场验证。** 无头验收不连接真实编辑器，也不执行现场 PLC 通信。投用前请在授权副本上验证设备寻址、原厂 F4、保存和重开后的读数，以及独立备份恢复。引用扫描不完整时，不能仅凭“未找到引用”判断某变量可删除。

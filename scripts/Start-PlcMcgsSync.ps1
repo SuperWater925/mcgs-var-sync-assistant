@@ -55,6 +55,34 @@ function Assert-EnginePortFree {
     }
 }
 
+# 仅在 /api/health 已确认本项目服务后调用。区分查不到 PID 和已查明 PID 不符。
+function Get-EngineListenerStatus([int]$ProcessId) {
+    try {
+        $listeners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction Stop)
+        if ($listeners.Count -gt 0) {
+            if ($ProcessId -in $listeners.OwningProcess) { return 'CIM' }
+            if (@($listeners.OwningProcess | Where-Object { $_ -gt 0 }).Count) { return 'Different' }
+        }
+    } catch {
+        # 精简版 Windows 可能缺少 NetTCPIP 模块或 CIM 提供程序。
+    }
+    try {
+        # 监听行的对端是 0.0.0.0:0，不依赖系统语言下的状态名称。
+        $rows = & "$env:SystemRoot\System32\netstat.exe" -ano -p tcp 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $pattern = '^\s*TCP\s+127\.0\.0\.1:{0}\s+0\.0\.0\.0:0\s+\S+\s+([1-9]\d*)\s*$' -f $Port
+            $owners = @(foreach ($row in $rows) {
+                if ($row -match $pattern) { [int]$Matches[1] }
+            })
+            if ($ProcessId -in $owners) { return 'netstat' }
+            if ($owners.Count) { return 'Different' }
+        }
+    } catch {
+        # 两种系统查询都不可用时保留已就绪的子进程，停止时仍须独立校验命令行。
+    }
+    return 'health'
+}
+
 function Start-LocalEngine {
     [void][IO.Directory]::CreateDirectory($state)
     $launch = @{
@@ -85,12 +113,13 @@ function Start-LocalEngine {
             # Windows 在端口尚未监听时可能延迟重试 TCP 连接。先等 bind，再发 HTTP。
             $listening = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
             if ($listening.Port -contains $Port -and (Test-EngineHealth)) {
-                $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen
-                if ($listener.OwningProcess -ne $process.Id -or $process.HasExited) {
+                $listenerCheck = Get-EngineListenerStatus -ProcessId $process.Id
+                if ($listenerCheck -eq 'Different' -or $process.HasExited) {
                     throw '监听进程与刚启动的引擎不符。'
                 }
+                if ($listenerCheck -eq 'health') { Write-Host '系统未提供监听 PID，已核对服务身份与启动进程存活状态。' }
                 Write-Host "引擎已就绪，PID $($process.Id)，台账 $DbPath"
-                return [pscustomobject]@{ Started = $true; ProcessId = $process.Id; Port = $Port }
+                return [pscustomobject]@{ Started = $true; ProcessId = $process.Id; Port = $Port; ListenerCheck = $listenerCheck }
             }
             Start-Sleep -Milliseconds 200
         } while ($timer.Elapsed.TotalSeconds -lt 30)
@@ -159,7 +188,7 @@ try {
         foreach ($file in @("$root\engine\cli.py", "$root\engine\bridge_paths.py", "$skill\scripts\tia_manifest_model.py", "$skill\scripts\plc_export_tia_tags.py")) {
             if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少引擎或解析依赖 $file。请重新完整解压绿色版，或检查 MCGS_ENGINEERING_ROOT 是否指向同版源码包的 bridges\mcgs-engineering。" }
         }
-        $engineArgs = '-B -m engine.cli serve --port {0} --db "{1}"' -f $Port, $DbPath
+        $engineArgs = '-B -X utf8 -m engine.cli serve --port {0} --db "{1}"' -f $Port, $DbPath
         Write-Host "工作目录 $root"
         Write-Host ('"{0}" {1}' -f $python, $engineArgs)
         if (-not $DryRun) { $result = Start-LocalEngine }

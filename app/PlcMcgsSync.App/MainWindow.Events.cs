@@ -1,10 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Globalization;
 using System.Linq;
-using System.Net.Http;
-using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -13,43 +9,28 @@ namespace PlcMcgsSync.App;
 
 public partial class MainWindow
 {
-    private async void StartOrReconnect(object sender, RoutedEventArgs e) => await Run(async () =>
-    {
-        try { await CheckHealth(Token); }
-        catch (HttpRequestException ex) when (ex.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
-        {
-            // Never spawn a second service in response to a slow or incompatible listener.
-            if (_engineRoot == null)
-            {
-                RecordDiagnostic("未找到 engine/server.py。");
-                throw new InvalidOperationException("找不到本地服务程序，请检查安装文件后重新连接。");
-            }
-            var start = new ProcessStartInfo("python")
-            {
-                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = _engineRoot,
-                // Let the engine choose the same registry as its command line.
-                ArgumentList = { "-B", "-m", "engine.cli", "serve", "--port", _options.Port.ToString(CultureInfo.InvariantCulture) }
-            };
-            using var process = StartLocalService(start);
-            for (int i = 0; i < 12; i++)
-            {
-                await Task.Delay(350, Token);
-                try { await CheckHealth(Token); break; }
-                catch (HttpRequestException) when (!process.HasExited && i < 11) { }
-            }
-        }
-        await RefreshBindings();
-        Note("已连接本地服务。");
-    }, "正在连接本地服务…");
+    private async void StartOrReconnect(object sender, RoutedEventArgs e) =>
+        await Run(() => EnsureLocalServiceConnectedAsync(Token), "正在连接本地服务…");
 
-    private Process StartLocalService(ProcessStartInfo start)
+    private async Task EnsureLocalServiceConnectedAsync(CancellationToken token)
     {
-        try { return Process.Start(start) ?? throw new InvalidOperationException("无法启动本地服务，请检查安装文件。"); }
-        catch (System.ComponentModel.Win32Exception ex)
+        _connecting = true;
+        try
         {
-            RecordDiagnostic(ex.Message);
-            throw new InvalidOperationException("无法启动本地服务，请检查安装文件。", ex);
+            var health = await _launcher.EnsureLocalServiceConnectedAsync(token);
+            token.ThrowIfCancellationRequested();
+            await RefreshBindings(health: health);
+            Note("已连接本地服务。");
         }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            SetConnection(null);
+            if (ex is ServiceStartException start) RecordDiagnostic(start.Detail);
+            if (ex is OperationCanceledException)
+                throw new TimeoutException("本地服务响应较慢，请稍后重新连接。", ex);
+            throw;
+        }
+        finally { _connecting = false; }
     }
 
     private async Task Poll()

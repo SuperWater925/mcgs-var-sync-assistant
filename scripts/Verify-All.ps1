@@ -18,8 +18,8 @@ $python = (Get-Command python.exe -CommandType Application | Select-Object -Firs
 if ($python -match '\\Microsoft\\WindowsApps\\python\.exe$') { throw '请使用已安装的 Python，不能使用商店别名。' }
 $app = Join-Path $root 'app\PlcMcgsSync.App\bin\Release\net8.0-windows\PlcMcgsSync.App.exe'
 $appDll = [IO.Path]::ChangeExtension($app, '.dll')
-$appExeHash = 'F18F4971C05FB8A7E934F6458BCE461750E8CFF495E518E851303BFA52AC67B3'
-$appHash = '45D95274166163D41F9D37734A7AC046213899171328086031A71845ECBA443E'
+$appExeHash = 'FDEB2A6BBD24B2E63A3C66AF5589195513810EC68F40EC1B9B25F3FA79CD6BF6'
+$appHash = '65DAA9CB73BEB0935A684D2612834C3FB58669570B605DA8D7ADF9AD9C159E3F'
 $rows = [Collections.Generic.List[object]]::new()
 $report = [ordered]@{
     startedUtc = [DateTime]::UtcNow.ToString('o')
@@ -295,6 +295,8 @@ function Test-EngineRoundTrip {
         }
         if (-not $started.Started) { throw '临时端口已被占用，禁止向复用的服务写入。' }
         $run.pid = $started.ProcessId
+        $run.listenerCheck = $started.ListenerCheck
+        if ($run.listenerCheck -cnotin 'CIM','netstat','health') { throw '未核实临时引擎的监听状态。' }
         $reuse = & "$launchers\Start-PlcMcgsSync.ps1" -EngineOnly -Port $port -DbPath $db
         if ($reuse.Started -or [IO.File]::ReadAllText("$prefix.pid") -ne [string]$run.pid -or
             -not [IO.File]::Exists($db) -or -not [IO.File]::Exists("$prefix.log")) {
@@ -515,15 +517,18 @@ Invoke-Check 'C 离线契约' {
     if ($evidence.appSha256 -cne $appHash) { throw '桌面端 DLL 不符合定版 Release SHA-256。' }
     $image = [IO.File]::ReadAllBytes($appDll)
     $metadata = [Text.Encoding]::UTF8.GetString($image)
-    foreach ($marker in '系统消息提醒','get_SystemNotificationsEnabled','set_SystemNotificationsEnabled','ToggleSystemNotifications',
+    foreach ($marker in 'EngineLauncher','ResolvePython','CreateStartInfo','EnsureLocalServiceConnectedAsync','WaitForHealthAsync','ReadErrorTailAsync','IsConnectionRefused',
+                         '系统消息提醒','get_SystemNotificationsEnabled','set_SystemNotificationsEnabled','ToggleSystemNotifications',
                          '窗口置顶', 'get_AlwaysOnTop', 'set_AlwaysOnTop', 'ToggleAlwaysOnTop', 'add_AlwaysOnTopClicked', 'set_Topmost') {
-        if (-not $metadata.Contains($marker)) { throw "桌面端缺少底栏或托盘开关标记 $marker" }
+        if (-not $metadata.Contains($marker)) { throw "桌面端缺少服务启动或界面标记 $marker" }
     }
     $even = [Text.Encoding]::Unicode.GetString($image)
     $odd = [Text.Encoding]::Unicode.GetString($image, 1, $image.Length - 1)
-    foreach ($marker in '弹出系统消息','system_notifications_enabled','ui-settings.json','窗口置顶','always_on_top') {
-        if (-not $even.Contains($marker) -and -not $odd.Contains($marker)) { throw "桌面端缺少托盘或偏好设置标记 $marker" }
+    foreach ($marker in 'runtime','python','python.exe','\Microsoft\WindowsApps\python.exe','-B','-X','utf8','-m','engine.cli','serve','--port',
+                         '弹出系统消息','system_notifications_enabled','ui-settings.json','窗口置顶','always_on_top') {
+        if (-not $even.Contains($marker) -and -not $odd.Contains($marker)) { throw "桌面端缺少服务启动、托盘或偏好设置标记 $marker" }
     }
+    $evidence.engineLauncherVerified = $true
     $evidence.appNotificationMarkersVerified = $true
     $evidence.appAlwaysOnTopMarkersVerified = $true
     $output = Invoke-IsolatedTest $selfTest ''
@@ -541,13 +546,18 @@ Invoke-Check 'C 离线契约' {
         throw '缺少窗口置顶、偏好保存及托盘联动的自检回执。'
     }
     $evidence.alwaysOnTopChecks = [int]$Matches[1]
+    if ($output -notmatch '(?m)^PASS\s+portable Python \+ service startup\s*\|\s*([1-9]\d*) checks\s*\|\s*no network or service process\s*$' -or
+        [int]$Matches[1] -lt 33) {
+        throw '缺少桌面端内置 Python 选择与服务启动的 33 项检查。'
+    }
+    $evidence.launcherChecks = [int]$Matches[1]
     if ($output -notmatch 'PASS\s+offline (\d+) checks\s*\|\s*(\d+) mock HTTP exchanges' -or
-        [int]$Matches[1] -lt 1319 -or [int]$Matches[2] -lt 1) {
+        [int]$Matches[1] -lt 1352 -or [int]$Matches[2] -lt 1) {
         throw "离线自检断言或请求计数不足 $output"
     }
     $evidence.offlineChecks = [int]$Matches[1]
     $evidence.mockExchanges = [int]$Matches[2]
-    "共 $($evidence.offlineChecks) 项断言，含 $($evidence.notificationChecks) 项系统消息检查和 $($evidence.alwaysOnTopChecks) 项置顶检查，$($evidence.mockExchanges) 次进程内 HTTP 契约交换，已清理"
+    "共 $($evidence.offlineChecks) 项断言，含 $($evidence.launcherChecks) 项服务启动检查、$($evidence.notificationChecks) 项系统消息检查和 $($evidence.alwaysOnTopChecks) 项置顶检查，$($evidence.mockExchanges) 次进程内 HTTP 契约交换，已清理"
 }
 
 Invoke-Check 'C 静态 XAML' {
@@ -596,6 +606,7 @@ if ($IncludePackaging) {
             $bundle.MissingModulesRejected -ne $bundle.RequiredEngineModules -or
             $bundle.ManifestOmissionsRejected -ne $bundle.RequiredEngineModules -or
             -not $bundle.AppReleaseMarkersVerified -or
+            -not $bundle.EngineLauncherVerified -or -not $bundle.Utf8Preview -or
             -not $bundle.PathLimitVerified -or $bundle.MaxRelativeLength -gt 120 -or
             -not $bundle.LaunchersVerified -or -not $bundle.StandardReleaseVerified -or -not $bundle.EngineOnlyDryRun -or
             -not $bundle.StartDryRun -or -not $bundle.TrayMinimized -or

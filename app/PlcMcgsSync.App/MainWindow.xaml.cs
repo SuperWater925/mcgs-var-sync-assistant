@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly CancellationTokenSource _session = new();
     private readonly EngineApiClient _api;
+    private readonly EngineLauncher _launcher;
     private readonly StartupOptions _options;
     private readonly UiSettings _settings = new();
     private readonly string? _engineRoot = StartupOptions.FindEngineRoot();
@@ -29,7 +30,7 @@ public partial class MainWindow : Window
     private TrayService? _tray;
     private (string Binding, string Run)? _notice;
     private DateTimeOffset _connectedAt;
-    private bool _busy, _polling, _connected, _exit, _initializing = true;
+    private bool _busy, _polling, _connecting, _connected, _exit, _initializing = true;
     private CancellationToken Token => _session.Token;
     private BindingRow? Current => Projects.SelectedItem as BindingRow;
 
@@ -39,6 +40,7 @@ public partial class MainWindow : Window
         _http.BaseAddress = _options.Endpoint;
         _prompts = prompts;
         _api = new EngineApiClient(_http);
+        _launcher = new EngineLauncher(_engineRoot, options.Port, CheckHealth);
         InitializeComponent();
         ShowNotificationSetting(_settings.SystemNotificationsEnabled);
         ShowAlwaysOnTop(_settings.AlwaysOnTop);
@@ -108,7 +110,7 @@ public partial class MainWindow : Window
 
     private void Exit()
     {
-        if (_busy)
+        if (_busy && !_connecting)
         {
             const string message = "请在当前操作完成后退出。";
             Note(message);
@@ -116,6 +118,7 @@ public partial class MainWindow : Window
             return;
         }
         _exit = true;
+        _session.Cancel();
         System.Windows.Application.Current.Shutdown();
     }
 
@@ -270,10 +273,10 @@ public partial class MainWindow : Window
         return await _api.HealthAsync(timeout.Token);
     }
 
-    private async Task RefreshBindings(string? selectedId = null)
+    private async Task RefreshBindings(string? selectedId = null, HealthInfo? health = null)
     {
         selectedId ??= Current?.Id;
-        var health = await CheckHealth(Token);
+        health ??= await CheckHealth(Token);
         var rows = (await _api.GetBindingsAsync(Token)).Select(b =>
             new BindingRow(b, health.ActiveWatchers.Contains(b.BindingId))).ToArray();
         Projects.ItemsSource = rows;
@@ -289,8 +292,7 @@ public partial class MainWindow : Window
         ClearData();
         SetConnection(null);
         ShowMessage(Activity, "暂无监控记录");
-        await RefreshBindings();
-        Note("已连接本地服务。");
+        await EnsureLocalServiceConnectedAsync(Token);
     }
 
     private async void Reload(object sender, RoutedEventArgs e) => await Run(async () =>
