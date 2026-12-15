@@ -1,0 +1,49 @@
+<Project>
+  <!-- The SDK copies a native apphost with its own CodeView filename. DebugType
+       only applies to managed code. Work on the project's unsigned obj copy,
+       after CreateAppHost and before it is copied to bin or publish. -->
+  <UsingTask TaskName="RemoveAppHostPdbPath" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Host ParameterType="System.String" Required="true" />
+      <ObjDir ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Reference Include="$(MSBuildSDKsPath)/Microsoft.NET.Sdk/tools/net472/System.Reflection.Metadata.dll" />
+      <Reference Include="$(MSBuildSDKsPath)/Microsoft.NET.Sdk/tools/net472/System.Collections.Immutable.dll" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Reflection.PortableExecutable" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        string expected = Path.GetFullPath(Path.Combine(ObjDir, "apphost.exe"));
+        if (!String.Equals(Path.GetFullPath(Host), expected, StringComparison.OrdinalIgnoreCase) ||
+            (File.GetAttributes(Host) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("Expected the project's intermediate Windows apphost.");
+        using (var file = File.Open(Host, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (var pe = new PEReader(file, PEStreamOptions.LeaveOpen))
+        {
+            if (pe.PEHeaders.PEHeader.CertificateTableDirectory.Size != 0)
+                throw new InvalidDataException("A signed host cannot be modified.");
+            foreach (var entry in pe.ReadDebugDirectory())
+            {
+                if (entry.Type != DebugDirectoryEntryType.CodeView) continue;
+                var record = pe.ReadCodeViewDebugDirectoryData(entry);
+                if (String.IsNullOrEmpty(record.Path)) continue;
+                // RSDS, GUID and age occupy the first 24 bytes. Keep them intact.
+                const int prefix = 24;
+                if (entry.DataSize <= prefix || entry.DataPointer < 0 ||
+                    (long)entry.DataPointer + entry.DataSize > file.Length)
+                    throw new InvalidDataException("Invalid apphost CodeView record.");
+                file.Position = entry.DataPointer + prefix;
+                var empty = new byte[entry.DataSize - prefix];
+                file.Write(empty, 0, empty.Length);
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="RemoveReleaseAppHostPdbPath" AfterTargets="_CreateAppHost"
+          Condition="'$(Configuration)' == 'Release' and '$(UseAppHost)' == 'true' and
+                     '$(_NativeExecutableExtension)' == '.exe' and Exists('$(AppHostIntermediatePath)')">
+    <RemoveAppHostPdbPath Host="$(AppHostIntermediatePath)" ObjDir="$(IntermediateOutputPath)" />
+  </Target>
+</Project>

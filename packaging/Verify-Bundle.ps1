@@ -14,16 +14,42 @@ $errorsFound = [Collections.Generic.List[string]]::new()
 $expected = @{}
 $verified = 0
 $verifiedPython = 0
+$standalone = $false
 $settingsVerified = $false
 $bytes = [long]0
 
+# 引擎外的三个目录各有一份定版摘要。修改路径、增删文件或同时修改文件与清单都会触发拦截。
+function Assert-Tree([string]$Prefix, $Contract) {
+    [string[]]$names = @($expected.Keys | Where-Object { $_.StartsWith($Prefix, [StringComparison]::Ordinal) })
+    if ($names.Length -ne $Contract['Count']) { throw "$Prefix 文件数异常，实际 $($names.Length) 项。" }
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $text = [Text.StringBuilder]::new()
+    foreach ($name in $names) {
+        [void]$text.Append($name.Substring($Prefix.Length)).Append([char]9).Append($expected[$name].sha256.ToUpperInvariant()).Append([char]10)
+    }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($text.ToString()))).Replace('-', '')
+    } finally { $hash.Dispose() }
+    if ($digest -cne $Contract.Sha256) { throw "$Prefix 的路径或文件与定版不符 $digest" }
+}
+
+function Get-ContentDigest([IO.FileInfo]$Entry) {
+    $stream = $Entry.OpenRead()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally { $sha.Dispose(); $stream.Dispose() }
+}
+
 # 只对实际枚举出的本地文件求哈希。不使用清单提供的路径打开文件。
 function Get-PackageFile([string]$Directory) {
-    foreach ($item in Get-ChildItem -LiteralPath $Directory -Force) {
+    # Windows PowerShell 5.1 的文件系统提供程序可能会截短深目录，用 .NET 逐层检查。
+    foreach ($item in [IO.DirectoryInfo]::new($Directory).EnumerateFileSystemInfos()) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "包内不允许链接或重解析点 $($item.FullName)"
         }
-        if ($item.PSIsContainer) { Get-PackageFile $item.FullName }
+        if ($item -is [IO.DirectoryInfo]) { Get-PackageFile $item.FullName }
         else { $item }
     }
 }
@@ -56,6 +82,10 @@ try {
     if ($manifest.schema -cne 'PlcMcgsSync.portable/v1' -or $manifest.files -isnot [array] -or
         $manifest.fileCount -ne $manifest.files.Count -or $manifest.files.Count -lt 1) {
         throw '清单格式或文件计数错误。'
+    }
+    if ($manifest.PSObject.Properties['standalone']) {
+        if ($manifest.standalone -isnot [bool]) { throw '发行类型字段格式错误。' }
+        $standalone = $manifest.standalone
     }
     foreach ($record in $manifest.files) {
         $relative = $record.path
@@ -90,6 +120,7 @@ try {
         'packaging/README.md'
         'docs/ARCHITECTURE_AND_SPEC.md'
         $spec.RequiredEngineModules
+        $spec.Launchers
     )
     foreach ($name in $required) {
         if (-not $expected.ContainsKey($name) -or $expected[$name].path -cne $name) {
@@ -101,12 +132,20 @@ try {
     }
     if ($expected['LICENSE'].sha256 -ne $spec.LicenseSha256) { throw 'LICENSE 与 GNU AGPL-3.0 不符。' }
     # 执行文件、说明文件及引擎源码均为明确的白名单，不能通过重写清单混入用户数据或厂商库。
+    $desktopHash = $spec.AppSha256
+    if ($standalone) {
+        $desktopHash = $spec.StandaloneAppSha256
+        Assert-Tree 'app/PlcMcgsSync.App/bin/Release/net8.0-windows/' $spec.DesktopTree
+        Assert-Tree 'runtime/python/' $spec.PythonTree
+        Assert-Tree 'bridges/mcgs-engineering/' $spec.BridgeTree
+    }
     foreach ($relative in $expected.Keys) {
+        if ($standalone -and $relative -cmatch '^(?:app/PlcMcgsSync\.App/bin/Release/net8\.0-windows|runtime/python|bridges/mcgs-engineering)/') { continue }
         if ($relative -cnotin $required) { throw "清单含未列入发行范围的文件 $relative" }
     }
     if ($expected[$collectorPath].sha256 -ne $spec.CollectorSha256) { throw '采集器不符合定版 SHA-256。' }
     if ($expected["$appBase.exe"].sha256 -ne $spec.AppExeSha256) { throw '桌面端 EXE 不符合定版 SHA-256。' }
-    if ($expected["$appBase.dll"].sha256 -ne $spec.AppSha256) { throw '桌面端 DLL 不符合定版 SHA-256。' }
+    if ($expected["$appBase.dll"].sha256 -ne $desktopHash) { throw '桌面端 DLL 不符合定版 SHA-256。' }
     if ($expected[$requirementsPath].sha256 -ne (Get-FileHash -LiteralPath $specFile -Algorithm SHA256).Hash) {
         throw '包内必要项定义与校验器不一致。'
     }
@@ -125,7 +164,7 @@ try {
             $errorsFound.Add("实际文件路径与清单大小写不符 $relative")
         } elseif ($file.Length -ne $record.bytes) {
             $errorsFound.Add("字节数不符 $relative")
-        } elseif ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $record.sha256) {
+        } elseif ((Get-ContentDigest $file) -ne $record.sha256) {
             $errorsFound.Add("SHA-256 不符 $relative")
         } else {
             if ($relative -ceq "$appBase.dll") {
@@ -157,6 +196,7 @@ $result = [ordered]@{
     ok = $errorsFound.Count -eq 0
     verified = $verified
     verifiedPython = $verifiedPython
+    standalone = $standalone
     appNotificationMarkersVerified = $settingsVerified
     appAlwaysOnTopMarkersVerified = $settingsVerified
     errors = $errorsFound.ToArray()

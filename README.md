@@ -5,6 +5,16 @@
 
 在 Windows 上将 PLC 标签与触摸屏工程的设备通道和实时库逐项对照。先查看差异、画面引用和写入条件，再按目标工程提交可写项。WPF 桌面端、Python 引擎和 SQLite 台账都在本机运行，代码中的 `PlcMcgsSync` 是内部标识。
 
+## 开箱即用绿色版 · Windows x64
+
+**解压即用，双击 `启动-昆仑通态变量同步助手.cmd`。免装 Python，免装 .NET 8，内置 McgsStu 和 McgsPro 自研桥接。**
+
+1. 从 [v0.1.0 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) 下载 `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
+2. [核对 SHA-256](packaging/README.md#收到-zip-后)，完整解压到可写的新目录，保留原有子目录。首次启动前可在解压目录运行 `.\Verify-Bundle.ps1` 检查文件完整性。
+3. 双击启动器。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查[原厂软件、驱动和访问权限](#运行环境与桥接组件)。需要桌面入口时双击 `安装桌面快捷方式.cmd`。
+
+绿色版可使用 Windows PowerShell 5.1。包内附带 Python 3.14.7、.NET 8.0.21 Windows Desktop Runtime 和自研桥接组件，无需另装 PowerShell 7 或下载源码包。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
+
 ## 核心能力
 
 - **查找设备并核对驱动。** 支持博图、汇川 iFA、通用表格和 PLCopen XML。使用前先看[驱动与读写范围](#驱动选择与三层兼容检查)。
@@ -14,20 +24,6 @@
 **首次使用请先选工作副本，点「仅对比查看」。** 「立即同步」和自动监控可能直接修改工程。选用「自动同步」时，符合条件的零引用删除也可能自动执行。如需逐项把关，请选择「手动确认」。
 
 ## 从启动到第一次扫描
-
-使用 Windows x64、Python 3.11+（含 SQLite）、.NET 8 Windows Desktop Runtime，以及 PowerShell 7 或 Windows PowerShell 5.1。安装相应的[厂商软件及桥接组件](#运行环境与桥接组件)后，选择一种方式准备文件。
-
-| 入口 | 准备工作 |
-| --- | --- |
-| [便携包](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) | 下载 `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` 和 `SHA256SUMS.txt`。**没有本机桥接安装时，还需下载同版源码包提供解析脚本。** 按[便携包说明](packaging/README.md)核对摘要，完整解压到可写的新目录，首次启动前运行 `.\Verify-Bundle.ps1`。 |
-| [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0) | 检出同版本源码或下载 `mcgs-var-sync-assistant-v0.1.0-source.zip`，按[构建步骤](#从源码构建)准备 Release 输出。源码包包含自研桥接源码。 |
-
-在解压根目录或完成构建的源码根目录运行以下命令。先查看体检结果，修复所需组件后再启动。
-
-```powershell
-.\packaging\Doctor.ps1
-.\scripts\Start-PlcMcgsSync.ps1
-```
 
 启动无需手填参数。脚本检查本机 `127.0.0.1:18765`，复用已健康的引擎，或在后台启动引擎并等待就绪，再打开桌面端。默认台账为 `engine\state\registry.sqlite3`。桌面端底栏「诊断信息」可用于排查连接和同步问题。
 
@@ -50,9 +46,13 @@
 
 ### 日常启停
 
-下面是独立用法，按需选用。关主窗只会收回托盘。停止服务前请等待任务结束，并从托盘菜单退出桌面端。
+关闭主窗口只会收回托盘。需要完全退出时，先等待任务结束，从托盘菜单退出桌面端，再双击 `停止-昆仑通态变量同步助手.cmd` 停止默认端口的引擎。也可在包根目录或已完成构建的源码根目录按需运行以下 PowerShell 命令。
 
 ```powershell
+# 环境体检、常规启动
+.\packaging\Doctor.ps1
+.\scripts\Start-PlcMcgsSync.ps1
+
 # 预览参数和健康检查地址，不启动进程、不连接端口
 .\scripts\Start-PlcMcgsSync.ps1 -DryRun -Port 18766 -Minimized
 
@@ -85,7 +85,7 @@
 2. **保存绑定。** 引擎复核 PLC 来源、HMI 平台、驱动和执行模式，拦截不兼容配置。
 3. **实际执行。** 扫描和提交时再次核对工程、设备行、名称与驱动。工程已变化、身份不明或设备不匹配时，先重新探测和扫描。
 
-本机接口包括 `POST /api/plc/inspect-cpus`、`POST /api/hmi/inspect-devices` 和 `GET /api/drivers?plc_platform=tia_portal&hmi_platform=mcgs_stu&hmi_mode=auto`。驱动目录中的 `compatible` 表示组合兼容，`real_write_supported` 表示支持写入。命令行可用 `binding-add --hmi-driver` 指定目录中的驱动 ID。以下查询无需创建绑定，变量表样本仅随源码提供，请将 HMI 路径替换为自己的工作副本。
+本机接口包括 `POST /api/plc/inspect-cpus`、`POST /api/hmi/inspect-devices` 和 `GET /api/drivers?plc_platform=tia_portal&hmi_platform=mcgs_stu&hmi_mode=auto`。驱动目录中的 `compatible` 表示组合兼容，`real_write_supported` 表示支持写入。命令行可用 `binding-add --hmi-driver` 指定目录中的驱动 ID。以下查询无需创建绑定。绿色版请把命令开头的 `python` 换成 `.\runtime\python\python.exe`。变量表样本仅随源码提供，请将样本和 HMI 路径替换为自己的工作副本。
 
 ```powershell
 python -B -X utf8 -m engine.cli drivers --plc-platform tia_portal --hmi-platform mcgs_stu --hmi-mode auto
@@ -176,17 +176,11 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 首次出现博图访问提示时，请确认采集器路径和来源。按[西门子 Openness 防火墙说明](https://docs.tia.siemens.cloud/r/en-us/v20/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/general-functions/tia-portal-openness-firewall)，单次授权可选“是”，需要长期授权且权限允许时可手动选择一次“全部为是”。更换路径或重编可能要求重新授权。
 
-**桥接目录。** 引擎优先使用显式配置或环境变量 `MCGS_ENGINEERING_ROOT`，随后查找已有的本机安装（`$HOME\.codex\skills\mcgs-engineering`），最后查找源码树中的 `bridges/mcgs-engineering/`。选中的目录应直接包含 `scripts/`。显式指定的目录不完整时，请修复配置，程序不会跨版本拼接脚本与运行文件。非标准驱动目录可分别通过 `MCGS_STU_DRIVERS` 和 `MCGS_PRO_DRIVERS` 指定。
+**桥接目录。** 绿色版默认使用包内 `bridges/mcgs-engineering/`，其中 `turnkey-location.json` 按相对路径指向同目录下的 `bundle/`。整包可以一起移动，勿单独拷贝启动器、脚本或 DLL。内置 Stu v2 支持在线删除与替换，Pro 支持 512 字节长名。在线写入仍需核验业务引擎、清单、驱动和编辑器会话。
 
-便携包不含桥接源码或已编译桥接组件。尚未安装桥接组件时，请先解压同版源码包，从**源码根目录**在当前 PowerShell 会话中设置以下变量，再前往便携包目录运行体检与启动命令。
+**已有环境。** 显式配置或 `MCGS_ENGINEERING_ROOT` 优先于内置桥接。未指定时，引擎先查包内整合包，再查本机安装（`$HOME\.codex\skills\mcgs-engineering`）和源码树。显式配置错误或检测到损坏的内置包时，请修复配置或完整重新解压。非标准驱动目录可用 `MCGS_STU_DRIVERS` 和 `MCGS_PRO_DRIVERS` 指定。
 
-```powershell
-$env:MCGS_ENGINEERING_ROOT = (Resolve-Path -LiteralPath '.\bridges\mcgs-engineering').Path
-```
-
-在线写入还要核验业务引擎、清单、驱动和会话。Stu 在线删除或替换要求配套的 v2 引擎。若使用已安装的 Codex 或 Gemini 桥接指针，两端指针须与选定发行版一致。
-
-**McgsPro 运行资料。** 生成 Pro 业务组件后，在线使用还需要与编辑器版本匹配的 ABI 参考目录及配套运行资料。新建工程和部分离线测试使用本机准备的 `blank-project*.json` 模板。参考资料和工程模板均不随包发布。请按[桥接构建与运行说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)准备并核验。
+**McgsPro 运行资料。** 绿色版内含配套 ABI 参考目录和 161 份校验资料。源码包单独构建时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)另备这些资料。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
 
 ## 连续扫描与缓存
 
@@ -209,7 +203,7 @@ $env:MCGS_ENGINEERING_ROOT = (Resolve-Path -LiteralPath '.\bridges\mcgs-engineer
 
 ## 从源码构建
 
-在独立源码目录操作，避免覆盖本机已授权的采集器或正在使用的桌面端。使用 Windows PowerShell 或 PowerShell 7，从仓库根目录执行。先准备 .NET 10 SDK、.NET 8 Windows 桌面目标包、.NET Framework 4.8 Targeting Pack 和 TIA Portal V21 的 net48 PublicAPI。
+在独立源码目录操作，避免覆盖本机已授权的采集器或正在使用的桌面端。从仓库根目录执行，先准备 Python 3.11+（含 SQLite）、.NET 10 SDK、.NET 8 Windows 桌面目标包、.NET Framework 4.8 Targeting Pack 和 TIA Portal V21 的 net48 PublicAPI。直接运行标准 Release 或轻量包需要本机安装 .NET 8 Windows Desktop Runtime。
 
 ```powershell
 # 桌面端、SelfTest、UiCheck
@@ -224,11 +218,13 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 若 PublicAPI 安装位置不同，给采集器构建命令追加 `"-p:OpennessDir=$env:TIA_OPENNESS_DIR"`，变量须指向包含 `Siemens.Engineering.Base.dll` 和 `Siemens.Engineering.Step7.dll` 的本机目录。两个程序集均不应复制到 Release 输出。
 
-自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0/bridges/mcgs-engineering)。便携包中没有开发工具。
+标准桌面端和采集器的产品版本含构建时的 Git 修订号。复现 v0.1.0 定版元数据时，在上面两条 `dotnet build` 命令末尾各加 `-p:SourceRevisionId=0d2dd48aaf1ae59362dfe298d82679be8364d593`。还需匹配源码、编译工具链和依赖，最终以 SHA-256 校验结果为准。
+
+自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0/bridges/mcgs-engineering)。
 
 ## 发行与无头验收
 
-以下命令仅在源码根目录运行。打包器只复制现有文件，按 `packaging/Portable-Requirements.psd1` 核查 71 个引擎源文件（70 个 Python 文件和 `G2SymbolProbe.cs`）、桌面端 EXE 与 DLL、定版采集器，以及根目录的 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。本地重编产物的摘要可能与发布版不同。正式验收和打包要求与[定版摘要](packaging/README.md#如何读体检结果)一致，摘要不符会停止。
+以下命令仅在源码根目录运行，默认生成用于快速验收的轻量包。构建正式绿色版需加 `-Standalone` 和 `-BridgeStagingDir`，详见[两种打包方式](packaging/README.md#从源码构建发行包)。打包器按 `packaging/Portable-Requirements.psd1` 核查 71 个引擎源文件（70 个 Python 文件和 `G2SymbolProbe.cs`）、桌面端 EXE 与 DLL、定版采集器，以及根目录的 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。正式验收和打包要求与[定版摘要](packaging/README.md#如何读体检结果)一致，摘要不符会停止。
 
 ```powershell
 .\packaging\Test-PortableBundle.ps1
@@ -238,8 +234,8 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 总验收也可单独运行 `.\scripts\Verify-All.ps1`。默认不编译。`-IncludePackaging` 加入只读体检、隔离打包和快捷方式回读。`-ReportOut` 可保存各检查项、跳过原因和清理证据。任一检查失败返回非零退出码。
 
-- **采集器**核对定版 SHA-256 `9705BD959DE63CD783867ED2876080482764450B8A424AD67C3A993C9C74D09E`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
-- **引擎与桌面契约。** 本版包含 777 项 Python 测试。常规隔离验收使用仓内源码和合成夹具，依赖外部工程、私有缓存或实物条件的用例按环境跳过，报告分别列出通过和跳过数。标准 Release 的 SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
+- **采集器**核对定版 SHA-256 `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
+- **引擎与桌面契约。** 本版包含 796 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 755 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
 - **真实 HTTP 链路**用独立临时端口和台账启动引擎，检查健康状态、驱动、CPU 和设备探测。使用仓库 `siemens.csv` 和临时生成的最小只读 MCS 数据建绑定，核对默认 `auto`、差异计划与历史回读，再停机清理。该流程不打开桌面端，不提交工程写入。
 
 **现场验证。** 无头验收不连接真实编辑器，也不执行现场 PLC 通信。投用前请在授权副本上验证设备寻址、原厂 F4、保存和重开后的读数，以及独立备份恢复。引用扫描不完整时，不能仅凭“未找到引用”判断某变量可删除。

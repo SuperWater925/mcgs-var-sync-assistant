@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from engine.core.naming import native_name
+from engine.bridge_paths import portable_bundle
 
 
 # Local Pro S7Plus managed scalar-name validation, not a general ObjData limit.
@@ -24,11 +25,12 @@ def _installed_pro_bridge():
     from .s7_cache import _local
 
     try:
-        pointer = json.loads(_local(_skill_root() / "turnkey-location.json").read_bytes())
+        skill = _skill_root()
+        pointer = json.loads(_local(skill / "turnkey-location.json").read_bytes())
         if (pointer["schema"] != 1 or pointer["packaged_engine_sha256"] != PRO_LONG_ENGINE
                 or any(pointer["source_contract"][k] != v for k, v in _PRO_SOURCE.items())):
             return False
-        root = Path(pointer["bundle_root"])
+        root = portable_bundle(skill) or Path(pointer["bundle_root"])
         if not root.is_absolute():
             return False
         bundle = json.loads(_local(root / "bundle.json").read_bytes())

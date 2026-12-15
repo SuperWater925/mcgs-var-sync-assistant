@@ -27,6 +27,7 @@ if __name__ == "__main__":
 from engine.bridge_paths import driver_directory
 from engine.core.execution import writable
 from engine.adapters.hmi import mcgs_pro_comments as notes
+from engine.adapters.hmi.tool_runner import bridge_command, bridge_transport
 from engine.adapters.hmi.native_aliases import (
     PRO_LEGACY_REASON, PRO_LONG_ENGINE, check_online_budget, check_selection, exact_s7_plan,
 )
@@ -754,8 +755,7 @@ class ProBridge:
         folder = Path(directory).resolve()
         selection = (["--connection", str(editor_pin)] if editor_pin is not None
                      else ["--scope-config", str(self.scope)])
-        argv = [os.environ.get("MCGS_PWSH") or "pwsh", "-NoLogo", "-NonInteractive", "-NoProfile",
-                "-File", str(_skill_root() / "run.ps1"), "sync-plc-online", "sync", "--family", "pro",
+        argv = [*bridge_command(_skill_root()), "sync-plc-online", "sync", "--family", "pro",
                 "--driver", self.DRIVER, *selection, "--scope-sha256", self.pin,
                 "--project", str(self.project), "--device", self.device, "--aglink-cache", str(self.cache),
                 "--tags-file", str(folder / "tags.json"), "--out-dir", str(folder / "sync"),
@@ -788,12 +788,13 @@ class ProBridge:
         # capability request, before any preparation, import or save.
         editor_pin = self._pin_editor(folder) if self.editor else None
         argv = self.build_command(folder, dry_run=dry_run, editor_pin=editor_pin)
+        env = dict(os.environ, TMP=str(folder), TEMP=str(folder), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+        argv, _ = bridge_transport(argv, env)
         _check(_sha(self.scope) == self.pin and _sha(self.project) == self.expected_sha
                and _sha(self.cache) == self.cache_sha, "Pro scope、工程或 AGLink 在调用前变化")
         proc = subprocess.run(argv, cwd=folder, shell=False, capture_output=True, stdin=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=3600,
-                              env={**os.environ, "TMP": str(folder), "TEMP": str(folder),
-                                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"})
+                              env=env)
         if proc.stderr:
             (folder / "stderr.log").write_bytes(proc.stderr)
         out = folder / "sync"

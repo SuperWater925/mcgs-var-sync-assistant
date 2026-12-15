@@ -1,0 +1,189 @@
+"""Portable CLI dispatch only. No editor discovery, vendor setup or network calls."""
+import contextlib
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "bridges/mcgs-engineering/scripts"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("test_" + name, SCRIPTS / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PortableTurnkey(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.skill = self.tmp / "解压 目录/bridges/mcgs-engineering"
+        self.root = self.skill / "bundle"
+        self.cli = load("turnkey")
+        self.helper = load("turnkey_bundle")
+        self.cli.SKILL = self.skill
+        self.cli._bundle_helper = self.helper
+        self.enterContext(patch.dict(os.environ, HOME=str(self.tmp), USERPROFILE=str(self.tmp),
+                                     LOCALAPPDATA=str(self.tmp / "local"), MCGS_PWSH=str(self.tmp / "powershell.exe")))
+        os.environ.pop("MCGS_BUNDLE_ROOT", None)
+        self.enterContext(patch.object(self.helper, "_obtain", side_effect=AssertionError("download")))
+        self.enterContext(patch.object(self.cli, "processes", side_effect=AssertionError("real editor discovery")))
+        self.enterContext(patch.dict(sys.modules))
+        self.info = {"schema": self.helper.SCHEMA, "portable": True, "products": [],
+                     "release": self.helper._PORTABLE_RELEASE, "bridge_artifacts": "engine/bridge",
+                     "business_engine": "engine/business/McgsEngineering.Portable.dll",
+                     "business_engines": {"stu": "engine/business/stu/McgsStuBusinessEngine.dll"}}
+
+    def write(self, path, obj):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(obj), encoding="utf-8")
+        return self.helper._sha(path)
+
+    def fixture(self):
+        # Synthetic release pins exist only on this private module instance.
+        # The production manifest verifier and CLI still perform real file I/O.
+        h = self.helper
+        self.write(self.root / "bundle.json", self.info)
+        (self.skill / "scripts").mkdir()
+        shutil.copyfile(SCRIPTS / "turnkey_delivery.py", self.skill / "scripts/turnkey_delivery.py")
+        bridge = self.root / self.info["bridge_artifacts"]
+        h._BRIDGE_FILES = {name: self.write(bridge / name, name) for name in h._BRIDGE_FILES}
+        contract = "mcgs-portable-bridge/v6"
+        identity = dict(zip(("client_file", "bridge_file", "hook_file"), h._BRIDGE_FILES), release=contract)
+        self.write(bridge / "portable-bridge-manifest.json", {
+            "contract": contract, "identity": identity,
+            "artifacts": [{"file": name, "sha256": sha} for name, sha in h._BRIDGE_FILES.items()]})
+        self.pro_assets = self.skill / "assets/pro-native-bridge"
+        manifest = {"owned_artifacts": [{"task_relative_file": "sample.json",
+                                        "sha256": hashlib.sha256(b"{}").hexdigest()}]}
+        h._PRO_INPUTS = {k: (rel, self.write(self.pro_assets / rel, manifest if k == "source_manifest_sha256" else k))
+                         for k, (rel, _) in h._PRO_INPUTS.items()}
+        pins = {k: sha for k, (_, sha) in h._PRO_INPUTS.items()}
+        pro = self.root / self.info["business_engine"]
+        h._PRO_SHA = self.write(pro, "Pro")
+        self.write(pro.with_name("portable-engine-manifest.json"), {
+            **pins, "schema": "mcgs-portable-engine-release/v1", "file": pro.name, "sha256": h._PRO_SHA})
+        stu = self.root / self.info["business_engines"]["stu"]
+        h._STU_SHA = self.write(stu, "Stu")
+        sources = [{"file": path, "sha256": self.write(self.skill / path, path)}
+                   for path in ("assets/stu-native/src/build-engine.py", "assets/stu-native/profile/reference.json")]
+        self.write(stu.with_name("stu-engine-manifest.json"), {
+            "family": "stu", "file": stu.name, "sha256": h._STU_SHA, "sources": sources})
+        h._MANIFESTS = {name: h._sha(self.root / name) for name in h._MANIFESTS}
+        h._STU_SOURCE = h.stu_engine_source_sha256(self.skill)
+        self.write(self.skill / "turnkey-location.json", {
+            "schema": 1, "bundle_root": "bundle", "release": self.info["release"], "source_contract": pins,
+            "packaged_engine_sha256": h._PRO_SHA, "stu_engine_sha256": h._STU_SHA,
+            "stu_engine_source_sha256": h._STU_SOURCE})
+
+    def cli_result(self, *args):
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["turnkey.py", *args]), contextlib.redirect_stdout(out):
+            self.assertEqual(self.cli.main(), 0)
+        return json.loads(out.getvalue())
+
+    def test_verify_and_prepare_both_families_without_runtime_media_or_global_cache(self):
+        self.fixture()
+        with patch.object(self.cli, "online_target", return_value=(None, None, None, {"status": "mock"})) as target, \
+             patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+            report = self.cli_result("verify", "--full")
+            self.assertEqual(report["files_verified"], 8)
+            self.assertFalse(report["vendor_media_verified"])
+            for family in ("stu", "pro"):
+                result = self.cli_result("fetch-bundle", "--family", family, "--no-download")
+                self.assertEqual(Path(result["runtime"]["python"]), Path(sys.executable).resolve())
+                self.assertEqual(result["runtime"]["powershell"], os.environ["MCGS_PWSH"])
+                self.assertEqual(self.cli_result("prepare-online", "--family", family, "--pid", "123",
+                                                 "--no-download"), {"family": family, "status": "mock"})
+                target.assert_called_with(None, None, 123, family)
+        self.assertFalse((self.tmp / "local").exists())
+
+    def test_portable_mismatch_cannot_update_or_borrow_another_installation(self):
+        self.fixture()
+        delivery = load("turnkey_delivery")
+        with patch.object(delivery, "matches", return_value=False), \
+             patch.object(self.helper, "default_cache", side_effect=AssertionError("cache")):
+            with self.assertRaises(self.helper.BundleUnavailable) as error:
+                delivery.ensure_matching(self.skill, self.root, self.info, self.helper, family="stu")
+        self.assertEqual(error.exception.report["status"], "portable_release_mismatch")
+
+    def test_portable_setup_only_selects_existing_editor_even_in_interactive_mode(self):
+        self.write(self.root / "bundle.json", self.info)
+        installer = load("turnkey_installation")
+        with patch.object(installer, "discover_installations") as discover, \
+             patch.object(installer, "run_ui_helper", side_effect=AssertionError("UI")), \
+             patch.object(installer, "make_plan", side_effect=AssertionError("installer")):
+            for n, status in enumerate(("editor_not_found", "current_installation_selected",
+                                        "installation_selection_required")):
+                discover.return_value = {"installations": [{"family": "Stu"}] * n}
+                result = installer.setup_bundle(self.root, "stu", interactive=True)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["editor_ready"], n == 1)
+                self.assertFalse(result["software_changed"])
+        self.assertFalse((self.tmp / "local").exists())
+
+    def test_isolated_python_imports_only_asset_siblings_with_unicode_arguments(self):
+        assets = self.skill / "assets/目录"
+        assets.mkdir(parents=True)
+        (assets / "sibling.py").write_text("VALUE = 42", encoding="utf-8")
+        script = assets / "fixture.py"
+        script.write_text("import sibling,sys,json;print(json.dumps([sibling.VALUE,sys.argv[1]]))", encoding="utf-8")
+        bootstrap = ("import importlib.util as u,sys;from pathlib import Path;"
+                     "s=u.spec_from_file_location('cli',sys.argv[1]);m=u.module_from_spec(s);"
+                     "s.loader.exec_module(m);m.SKILL=Path(sys.argv[2]);"
+                     "print(m.run_json([sys.executable,sys.argv[3],sys.argv[4]],m.os.environ))")
+        p = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", bootstrap,
+                            SCRIPTS / "turnkey.py", self.skill, script, "中文 参数"],
+                           env=dict(os.environ, MCGS_PYTHON=sys.executable), cwd=self.tmp,
+                           capture_output=True, encoding="utf-8", check=True, timeout=15)
+        self.assertEqual(p.stdout.strip(), "[42, '中文 参数']")
+
+    def test_windows_powershell_version_only_falls_back_for_portable_packages(self):
+        doctor = load("pro_native_doctor")
+        shell = self.tmp / "powershell.exe"
+        shell.touch()
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "5.1.26100.1")):
+            self.assertEqual(doctor.command_check(shell, [], version=True, portable=True)["status"], "passed")
+            self.assertEqual(doctor.command_check(shell, [], version=True)["status"], "failed")
+
+    @unittest.skipUnless(os.name == "nt", "ACE provider discovery requires Windows")
+    def test_portable_ace_probe_uses_the_same_local_policy_as_data_worker(self):
+        probe = load("ace_probe")
+        response = subprocess.CompletedProcess([], 0, '{"ready": true}')
+        with patch.object(subprocess, "run", return_value=response) as child:
+            self.assertTrue(probe.offline_status(portable=True)["offline_ready"])
+            self.assertIn("RemoteSigned", child.call_args.args[0])
+            probe.offline_status()
+            self.assertNotIn("-ExecutionPolicy", child.call_args.args[0])
+
+    def test_doctor_verifies_portable_payload_without_vendor_file_index(self):
+        self.fixture()
+        doctor = load("pro_native_doctor")
+        doctor.__file__ = str(self.skill / "scripts/pro_native_doctor.py")
+        with patch.object(doctor, "importlib") as imports:
+            imports.util.module_from_spec.return_value = self.helper
+            files, inputs, shell = doctor._distribution(None)
+            self.assertEqual(inputs["status"], "failed")
+            self.assertFalse(inputs["reference_catalog_valid"])
+            self.assertEqual(inputs["first_invalid_profile"], "sample.json")
+            self.write(self.pro_assets / "delivery/source/artifacts/sample.json", {})
+            catalog = self.pro_assets / "abi-adapter/catalogs/reference.json.gz"
+            catalog.write_bytes(gzip.compress(b'{"schema":"mcgs-native-reference-catalog/v1"}'))
+            self.assertEqual(doctor._distribution(None)[1]["status"], "passed")
+            self.assertEqual(str(shell), os.environ["MCGS_PWSH"])
+            self.assertEqual(set(files), {self.info["business_engine"],
+                             *("engine/bridge/" + name for name in self.helper._BRIDGE_FILES)})
+            (self.root / self.info["business_engine"]).write_bytes(b"tampered")
+            with self.assertRaises(self.helper.BundleUnavailable):
+                doctor._distribution(None)

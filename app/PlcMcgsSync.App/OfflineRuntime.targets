@@ -1,0 +1,56 @@
+<Project>
+  <!-- No remote feeds. Keep the SDK's runtime packs when installed. On an
+       offline Windows build host the matching shared frameworks can supply
+       the same SDK RuntimeList inputs without caching synthetic packages. -->
+  <Target Name="PreferInstalledDesktopRuntime" BeforeTargets="ProcessFrameworkReferences"
+          Condition="'$(SelfContained)' == 'true' and '$(RuntimeIdentifier)' == 'win-x64'
+                     and '$(TargetFramework)' == 'net8.0-windows' and '$(OS)' == 'Windows_NT'
+                     and '$(RuntimeFrameworkVersion)' == '' and '$(PublishSingleFile)' != 'true'">
+    <PropertyGroup>
+      <EnableRuntimePackDownload>false</EnableRuntimePackDownload>
+      <_CheckDesktopRuntime>true</_CheckDesktopRuntime>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="ResolveInstalledDesktopRuntime" BeforeTargets="ResolveRuntimePackAssets"
+          DependsOnTargets="ResolveFrameworkReferences"
+          Condition="'$(_CheckDesktopRuntime)' == 'true'">
+    <ItemGroup>
+      <_MissingPack Include="@(ResolvedRuntimePack)"
+                    Condition="('%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App' or
+                                '%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.WindowsDesktop.App')
+                               and !Exists('%(ResolvedRuntimePack.PackageDirectory)/data/RuntimeList.xml')" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_ManifestRoot>$(IntermediateOutputPath)desktop-runtime</_ManifestRoot>
+    </PropertyGroup>
+    <Exec Condition="'@(_MissingPack)' != ''" ConsoleToMSBuild="true" StandardOutputImportance="Low" UseUtf8Encoding="Always"
+          Command="pwsh -NoProfile -NonInteractive -File &quot;$(MSBuildThisFileDirectory)DesktopRuntime.ps1&quot; -DotnetRoot &quot;$(NetCoreRoot).&quot; -OutputDirectory &quot;$(_ManifestRoot)&quot;">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_DesktopVersion" />
+    </Exec>
+    <Message Condition="'$(_DesktopVersion)' != ''" Importance="high"
+             Text="Offline win-x64 publish using installed .NET Desktop Runtime $(_DesktopVersion)." />
+    <ItemGroup Condition="'$(_DesktopVersion)' != ''">
+      <FileWrites Include="$(_ManifestRoot)/*/data/RuntimeList.xml" />
+      <ResolvedRuntimePack Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App' or
+                                      '%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.WindowsDesktop.App'">
+        <PackageDirectory>$(_ManifestRoot)/%(ResolvedRuntimePack.FrameworkName)</PackageDirectory>
+        <NuGetPackageVersion>$(_DesktopVersion)</NuGetPackageVersion>
+      </ResolvedRuntimePack>
+      <RuntimeFramework Condition="'%(RuntimeFramework.Identity)' == 'Microsoft.NETCore.App' or
+                                   '%(RuntimeFramework.Identity)' == 'Microsoft.WindowsDesktop.App'">
+        <Version>$(_DesktopVersion)</Version>
+      </RuntimeFramework>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="IncludeDesktopRuntimeNotices" BeforeTargets="ComputeFilesToPublish"
+          Condition="'$(SelfContained)' == 'true' and '$(RuntimeIdentifier)' == 'win-x64'">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(NetCoreRoot)LICENSE.txt" RelativePath="DOTNET-LICENSE.txt"
+                             CopyToPublishDirectory="PreserveNewest" />
+      <ResolvedFileToPublish Include="$(NetCoreRoot)ThirdPartyNotices.txt" RelativePath="DOTNET-ThirdPartyNotices.txt"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+</Project>

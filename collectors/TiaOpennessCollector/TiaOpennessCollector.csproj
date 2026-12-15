@@ -9,6 +9,13 @@
     <EnableDefaultItems>false</EnableDefaultItems>
     <OpennessDir Condition="'$(OpennessDir)' == ''">C:\Program Files\Siemens\Automation\Portal V21\PublicAPI\V21\net48</OpennessDir>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PathMap>$(MSBuildProjectDirectory)=/_/$(MSBuildProjectName)</PathMap>
+  </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
     <Reference Include="System.Web.Extensions" />

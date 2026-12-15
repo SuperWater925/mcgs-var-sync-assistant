@@ -772,12 +772,12 @@ def run_ui_helper(helper, command, request, *, output=None, elevate=False):
 def setup_bundle(bundle_root, family, explicit_editor=None, interactive=False):
     """Common-environment choice only; never starts a vendor installer implicitly."""
     root=canonical(bundle_root,must_exist=True);family=family_name(family)
-    manifest=read_json(root/'bundle.json');products=manifest['products']
+    manifest=read_json(root/'bundle.json');products=manifest.get('products',[])
     if isinstance(products,dict):
         products=[dict(value,family=value.get('family',key)) for key,value in products.items()]
+    portable=manifest.get('portable') is True and products==[]
     matches=[item for item in products if family_name(item['family'])==family]
-    if len(matches)!=1:raise ValueError('Bundle must identify one product for the selected family')
-    product=matches[0]
+    if not portable and len(matches)!=1:raise ValueError('Bundle must identify one product for the selected family')
     explicit=[]
     if explicit_editor:
         explicit=[dict(explicit_editor,family=family)] if isinstance(explicit_editor,dict) else [{'family':family,'editor_executable':str(explicit_editor)}]
@@ -787,6 +787,22 @@ def setup_bundle(bundle_root, family, explicit_editor=None, interactive=False):
         requested=canonical(explicit[0]['editor_executable'],must_exist=True)
         candidates=[item for item in candidates if canonical(item['editor_executable'])==requested]
         if not candidates:raise ValueError('Explicit editor could not be identified as the requested product')
+    if portable:
+        # Portable packages only select an existing editor. No vendor setup,
+        # UI helper, installation plan or machine-local staging is needed.
+        result={'ok':True,'family':family,'portable':True,'environment_ready':False,
+                'business_adaptation_verified':False,'receiver_compilation_required':False,
+                'automatic_reinstall':False,'software_changed':False,'editor_ready':False}
+        if not candidates:
+            return {**result,'status':'editor_not_found',
+                    'next_step':'请先安装对应的 MCGS 编辑器，或用 --editor 指定本机编辑器路径。'}
+        if len(candidates)>1:
+            return {**result,'status':'installation_selection_required','installations':candidates}
+        return {**result,'status':'current_installation_selected','editor_ready':True,
+                'offline_ready':None,'online_ready':None,'mode_selection_required':True,
+                'installation':candidates[0],'selected_installation':candidates[0],
+                'local_adaptation_required':True}
+    product=matches[0]
     helper=root/'tools'/'InstallerChoice.exe'
     work=canonical(Path(os.environ.get('LOCALAPPDATA',Path.home()/'AppData'/'Local'))/'mcgs-engineering'/'setup'/uuid.uuid4().hex)
     work.mkdir(parents=True,exist_ok=False)

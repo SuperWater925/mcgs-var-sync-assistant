@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from uuid import uuid4
 
+from engine.bridge_paths import portable_bundle, powershell_executable
 from engine.core.errors import launch_error, process_json, report_error, subprocess_error
 
 
@@ -17,12 +19,51 @@ _WORKERS = {"mcgs_stu_cleanup.py": "Stu 离线设备与实时库核验",
             "mcgs_pro_bridge.py": "Pro 离线处理"}
 
 
-def _ace_action(argv):
-    if "-File" in argv:
-        i = argv.index("-File") + 1
-        if i + 1 < len(argv) and Path(argv[i]).name.lower() == "run.ps1" and argv[i + 1] in _ACE:
-            return argv[i + 1]
-    return None
+def bridge_command(skill):
+    """Keep the dispatcher's public argv for legacy installations and CLI review."""
+    return [powershell_executable(), "-NoLogo", "-NonInteractive", "-NoProfile",
+            "-File", str(skill / "run.ps1")]
+
+
+def bridge_transport(argv, env):
+    """Resolve the child interpreter once, before any potentially mutating call.
+
+    A portable ZIP ships neither a nested Python/PowerShell runtime nor a vendor
+    installer. Do not let run.ps1 resolve another bundle through the working
+    directory, the receiver's PATH or a machine-wide installation.
+    """
+    if "-File" not in argv:
+        return argv, None
+    i = argv.index("-File") + 1
+    if i + 1 >= len(argv) or Path(argv[i]).name.lower() != "run.ps1":
+        return argv, None
+    skill = Path(argv[i]).parent.resolve()
+    args = argv[i + 1:]
+    action = args[0] if args[0] in _ACE else None
+    bundle = portable_bundle(skill)
+    if bundle is None:
+        return argv, action
+    env.update(MCGS_BUNDLE_ROOT=str(bundle), MCGS_PYTHON=sys.executable, MCGS_PWSH=argv[0])
+    if action:
+        entry = "stu_project.ps1"
+    elif args[:4] == ["turnkey", "prepare-online", "--family", "stu"] and "--no-download" in args:
+        entry = "turnkey.py"
+    elif args[:4] == ["sync-plc-online", "sync", "--family", "pro"]:
+        entry = "sync_plc_to_hmi_online.py"
+    else:
+        raise ValueError("未支持的便携版桥接命令")
+    script = skill / "scripts" / entry
+    if not script.is_file() or script.resolve(strict=True) != script:
+        raise ValueError(f"便携版缺少独立桥接脚本或路径包含链接：{entry}")
+    if action:
+        # Stock Windows PowerShell 5.1 otherwise defaults to Restricted. Keep
+        # signature checks for downloaded files and leave machine policy intact.
+        return [*argv[:i - 1], "-ExecutionPolicy", "RemoteSigned", "-File", str(script), *args], action
+    # Both -I and the embedded Python ._pth file exclude script siblings.
+    return [sys.executable, "-I", "-B", "-X", "utf8", "-c",
+            "import runpy,sys,pathlib;sys.argv=sys.argv[1:];"
+            "sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent));"
+            "runpy.run_path(sys.argv[0],run_name='__main__')", str(script), *args[1:]], None
 
 
 def _read_report(path, action, argv):
@@ -72,7 +113,8 @@ def _read_report(path, action, argv):
 def run_json(command, *, cwd, payload=None):
     argv = list(map(str, command))
     work = Path(cwd).resolve()
-    action = _ace_action(argv)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", TEMP=str(work), TMP=str(work))
+    argv, action = bridge_transport(argv, env)
     stage = _WORKERS.get(Path(argv[-1]).name, "MCGS 工程工具")
     if action:
         stage = f"{_ACE[action]}（{action}）"
@@ -85,8 +127,7 @@ def run_json(command, *, cwd, payload=None):
         proc = subprocess.run(argv, cwd=work, capture_output=True,
                               input=payload.encode("utf-8") if isinstance(payload, str) else payload,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1",
-                                   "TEMP": str(work), "TMP": str(work)})
+                              env=env)
     except subprocess.SubprocessError as exc:
         raise RuntimeError(f"{stage}失败，{report_error(exc)}") from None
     except OSError as exc:

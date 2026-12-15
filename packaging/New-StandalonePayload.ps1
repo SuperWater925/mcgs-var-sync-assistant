@@ -1,0 +1,108 @@
+﻿#requires -Version 7.0
+# 仅由构建器在 -Standalone 时调用，所有 obj、bin 和生成文件都位于本次构建的临时目录。
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$WorkDir,
+    [Parameter(Mandatory)][string]$BridgeStagingDir,
+    [Parameter(Mandatory)][string]$DesktopPath
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$output = Join-Path $WorkDir 'payload'
+$bridge = 'bridges/mcgs-engineering'
+$assets = "$bridge/assets/pro-native-bridge"
+$inputRoot = (Get-Item -LiteralPath $BridgeStagingDir -Force).FullName
+$utf8 = [Text.UTF8Encoding]::new($false)
+
+function Assert-PlainEntry([string]$Path) {
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) {
+        throw "拒绝从链接或重解析点打包 $Path"
+    }
+}
+
+function Copy-Asset([string]$Source, [string]$Target, [switch]$AllowIdentical) {
+    Assert-PlainEntry $Source
+    if ($AllowIdentical -and [IO.File]::Exists($Target)) {
+        if ((Get-FileHash -LiteralPath $Source).Hash -ne (Get-FileHash -LiteralPath $Target).Hash) {
+            throw "外部资料与同版桥接源文件不一致 $Source"
+        }
+        return
+    }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Target))
+    [IO.File]::Copy($Source, $Target, $false)
+}
+
+function Copy-Tree([string]$From, [string]$To) {
+    Assert-PlainEntry $From
+    foreach ($item in Get-ChildItem -LiteralPath $From -Force) {
+        Assert-PlainEntry $item.FullName
+        $target = Join-Path $To $item.Name
+        if ($item.PSIsContainer) {
+            if ($item.Name -in '.git','__pycache__','.venv','obj','bin','state','.tmp','.smoke') { continue }
+            Copy-Tree $item.FullName $target
+        } else {
+            if ($item.Name -match '\.(pyc|pyo|pdb|bak|log|sqlite3.*|mcs|mcp|ap21|chm)$') {
+                throw "发现不应交付的文件 $($item.Name)"
+            }
+            Copy-Asset $item.FullName $target
+        }
+    }
+}
+
+# 目标目录必须还不存在，防止意外覆盖。只取确切要求的 staging 子树。
+Assert-PlainEntry $inputRoot
+if (Test-Path -LiteralPath $output) { throw '构建临时目录已存在。' }
+foreach ($part in 'runtime','bundle','pro-assets','pro-assets/abi-adapter','pro-assets/abi-adapter/catalogs',
+                  'pro-assets/delivery','pro-assets/delivery/source') {
+    Assert-PlainEntry (Join-Path $inputRoot $part)
+}
+Copy-Tree (Join-Path $root $bridge) (Join-Path $output $bridge)
+Copy-Tree "$inputRoot/bundle/engine" "$output/$bridge/bundle/engine"
+Copy-Tree "$inputRoot/runtime/python" "$output/runtime/python"
+Copy-Tree "$inputRoot/pro-assets/delivery/source/artifacts" "$output/$assets/delivery/source/artifacts"
+foreach ($name in 'abi-adapter/catalogs/reference.json.gz','abi-adapter/catalogs/source-addresses.json',
+                   'delivery/source/source-and-dependency-manifest.json') {
+    Copy-Asset "$inputRoot/pro-assets/$name" "$output/$assets/$name" -AllowIdentical
+}
+
+# Python 嵌入版逐行解析相对路径。根路径须保留末尾的斜杠，不启用用户 site。
+$paths = @('python314.zip','.','Lib/site-packages','../../','../../bridges/mcgs-engineering/scripts')
+[IO.File]::WriteAllText("$output/runtime/python/python314._pth", ($paths -join "`n") + "`n", $utf8)
+$bundle = '{"schema":"mcgs-turnkey-bundle/v1","portable":true,"release":"1214pros7plus_online_delete_v2","bridge_artifacts":"engine/bridge","business_engine":"engine/business/McgsEngineering.Portable.dll","business_engines":{"stu":"engine/business/stu/McgsStuBusinessEngine.dll"},"products":[]}'
+$pointer = '{"schema":1,"bundle_root":"bundle","release":"1214pros7plus_online_delete_v2","receiver_compilation_required":false,"packaged_engine_sha256":"e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83","source_contract":{"source_manifest_sha256":"a105299430a3d350425bf3d8362931eedf55c655c93e40e2bdf140a5dd7d7940","source_catalog_sha256":"0dfea2aa4af384b247ed3c0c253d03d0c98b550d43527e5fefca0f51720ae75a"},"stu_engine_sha256":"29a367732df11cf2ec843023c289e7d8ee16247f019e5cc69b79b2bf71584f8c","stu_engine_source_sha256":"03640e3217d160c086e218867df74c970d10bac7b0ec0684cc166da863ce9477"}'
+[IO.File]::WriteAllText("$output/$bridge/bundle/bundle.json", $bundle, $utf8)
+[IO.File]::WriteAllText("$output/$bridge/turnkey-location.json", $pointer, $utf8)
+
+# 从独立项目副本离线发布。沿用已校验标准 DLL 的产品版本，避免当前 Git HEAD 改变发布摘要。
+$project = Join-Path $WorkDir 'app/PlcMcgsSync.App'
+Copy-Asset "$root/app/Directory.Build.targets" "$WorkDir/app/Directory.Build.targets"
+foreach ($file in Get-ChildItem -LiteralPath "$root/app/PlcMcgsSync.App" -File) {
+    if ($file.Extension -in '.cs','.csproj','.ico','.xaml','.targets','.ps1') {
+        Copy-Asset $file.FullName (Join-Path $project $file.Name)
+    }
+}
+$version = (Get-Item -LiteralPath "$root/$DesktopPath/PlcMcgsSync.App.dll").VersionInfo.ProductVersion
+if ($version -notmatch '^\d+\.\d+\.\d+(\+[a-f0-9]+)?$') { throw '桌面端产品版本异常。' }
+$publish = Join-Path $output $DesktopPath
+$oldTelemetry = $env:DOTNET_CLI_TELEMETRY_OPTOUT
+$oldNotify = $env:DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE
+try {
+    $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+    $env:DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = '1'
+    $argsList = @('publish', "$project/PlcMcgsSync.App.csproj", '-c','Release','-r','win-x64',
+        '--self-contained','true','-o',$publish,'-warnaserror','--disable-build-servers',
+        '-p:UseSharedCompilation=false','-p:NuGetAudit=false',"-p:RestoreSources=$project",
+        "-p:InformationalVersion=$version",'-p:IncludeSourceRevisionInInformationalVersion=false')
+    $log = & dotnet @argsList 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "离线自包含发布失败 $($log -join [Environment]::NewLine)" }
+    Write-Verbose ($log -join [Environment]::NewLine)
+} finally {
+    $env:DOTNET_CLI_TELEMETRY_OPTOUT = $oldTelemetry
+    $env:DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = $oldNotify
+}
+$runtime = [IO.File]::ReadAllText("$publish/PlcMcgsSync.App.runtimeconfig.json") | ConvertFrom-Json
+foreach ($name in 'Microsoft.NETCore.App','Microsoft.WindowsDesktop.App') {
+    $selected = @($runtime.runtimeOptions.includedFrameworks | Where-Object { $_.name -eq $name })
+    if ($selected.Count -ne 1 -or $selected[0].version -ne '8.0.21') { throw "需要 $name 8.0.21。" }
+}

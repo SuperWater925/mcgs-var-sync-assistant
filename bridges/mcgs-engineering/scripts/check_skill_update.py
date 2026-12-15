@@ -56,7 +56,8 @@ def archive_base(root, head, local_blob, fetch):
     if pointer.is_file():
         try:
             location = json.loads(pointer.read_bytes())
-            metadata = json.loads((Path(location['bundle_root']) / 'bundle.json').read_bytes())
+            from turnkey_bundle import pointer_root
+            metadata = json.loads((pointer_root(pointer, location['bundle_root']) / 'bundle.json').read_bytes())
             if metadata.get('source_commit'):
                 hints.insert(0, sha(metadata['source_commit']))
         except (OSError, ValueError, KeyError, TypeError):

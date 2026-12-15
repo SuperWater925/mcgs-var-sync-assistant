@@ -1,0 +1,247 @@
+﻿#requires -Version 7.0
+# 仅对本机从当前版本构建的可信绿色包执行解压与启停验收。
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$ZipPath)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$archive = Get-Item -LiteralPath $ZipPath
+if ($archive.PSIsContainer -or $archive.Extension -ne '.zip') { throw '需要绿色版 ZIP 文件。' }
+$parent = Get-Item -LiteralPath $PSScriptRoot
+if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '测试目录不能是重解析点。' }
+$leaf = 'PlcMcgsSync-test-' + [guid]::NewGuid().ToString('N')
+$work = Join-Path $parent.FullName $leaf
+$root = Join-Path $work '全新 电脑'
+$profileDir = Join-Path $work '空白 用户'
+$python = Join-Path $root 'runtime\python\python.exe'
+$system = Join-Path $env:SystemRoot 'System32'
+$shellDir = Join-Path $system 'WindowsPowerShell\v1.0'
+$shell = Join-Path $shellDir 'powershell.exe'
+$report = [ordered]@{ zipSha256 = (Get-FileHash -LiteralPath $archive.FullName).Hash; http = [ordered]@{} }
+
+# 环境仅在子进程生效。保留系统工具与 Windows PowerShell 5.1，不继承外部安装和个人配置。
+function Invoke-Isolated([string]$File, [string[]]$Arguments, [switch]$SpawnsEngine) {
+    $info = [Diagnostics.ProcessStartInfo]::new($File)
+    $info.WorkingDirectory = $root
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    # 后台服务可能继承 5.1 调用端的管道，启动回执改用隔离目录内的单独文件。
+    if (-not $SpawnsEngine) {
+        $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    }
+    foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
+    $childEnv = $info.Environment
+    foreach ($key in @($childEnv.Keys)) {
+        if ($key -match '^(MCGS|PLCMCGS|CONDA|PYTHON|DOTNET|COREHOST|VIRTUAL_ENV|PSMODULE|PSHOME|XDG_|CODEX|GEMINI)') {
+            [void]$childEnv.Remove($key)
+        }
+    }
+    $childEnv['PATH'] = "$system;$env:SystemRoot;$system\Wbem;$shellDir"
+    $childEnv['PSModulePath'] = "$shellDir\Modules"
+    $childEnv['USERPROFILE'] = $childEnv['HOME'] = $profileDir
+    $childEnv['HOMEDRIVE'] = [IO.Path]::GetPathRoot($profileDir).TrimEnd('\')
+    $childEnv['HOMEPATH'] = $profileDir.Substring($childEnv['HOMEDRIVE'].Length)
+    $childEnv['LOCALAPPDATA'] = "$profileDir\AppData\Local"
+    $childEnv['APPDATA'] = "$profileDir\AppData\Roaming"
+    $childEnv['TEMP'] = $childEnv['TMP'] = $childEnv['TMPDIR'] = "$work\temp"
+    $proc = [Diagnostics.Process]::Start($info)
+    try {
+        if (-not $SpawnsEngine) {
+            $out = $proc.StandardOutput.ReadToEndAsync()
+            $err = $proc.StandardError.ReadToEndAsync()
+        }
+        if (-not $proc.WaitForExit(150000)) {
+            $proc.Kill()
+            $null = $proc.WaitForExit(5000)
+            throw "隔离命令超时 $File"
+        }
+        if ($SpawnsEngine) {
+            if (Test-Path -LiteralPath "$work\temp\start-error.txt") { throw [IO.File]::ReadAllText("$work\temp\start-error.txt") }
+            if ($proc.ExitCode) { throw "启动脚本异常退出 $($proc.ExitCode)" }
+            return [IO.File]::ReadAllText("$work\temp\started.json")
+        }
+        if (-not $out.Wait(5000) -or -not $err.Wait(5000)) { throw "隔离输出管道未结束 $File" }
+        $stdout = $out.GetAwaiter().GetResult().Trim()
+        $stderr = $err.GetAwaiter().GetResult().Trim()
+        if ($proc.ExitCode) { throw "隔离命令失败 $File ($($proc.ExitCode)) $stderr $stdout" }
+        return $stdout
+    } finally { $proc.Dispose() }
+}
+
+function Invoke-WindowsPS([string]$Command, [switch]$SpawnsEngine) {
+    $preamble = @'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Windows PowerShell 5.1 required' }
+'@
+    if ($SpawnsEngine) {
+        $Command = 'try { $reply = ' + $Command + '
+        [IO.File]::WriteAllText("$env:TEMP\started.json", $reply)
+        } catch { [IO.File]::WriteAllText("$env:TEMP\start-error.txt", $_.Exception.Message); exit 1 }'
+    }
+    Invoke-Isolated -SpawnsEngine:$SpawnsEngine $shell @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',($preamble + [Environment]::NewLine + $Command))
+}
+
+function Invoke-TestApi([string]$Route, [hashtable]$Body) {
+    if ($port -eq 18765 -or -not $started.Started -or $started.Port -ne $port -or $engine.HasExited) {
+        throw '禁止向非本次创建的实例发送请求。'
+    }
+    $options = @{
+        Uri = "http://127.0.0.1:$port/api/$Route"; NoProxy = $true
+        MaximumRedirection = 0; TimeoutSec = 90
+    }
+    if ($Body) {
+        $options.Method = 'POST'
+        $options.ContentType = 'application/json; charset=utf-8'
+        $options.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 5 -Compress))
+    }
+    $reply = Invoke-WebRequest @options
+    $data = $reply.Content | ConvertFrom-Json
+    if ($reply.StatusCode -ne 200 -or $data.ok -isnot [bool] -or -not $data.ok) { throw "接口异常 $Route" }
+    $method = if ($Body) { 'POST' } else { 'GET' }
+    $report.http["$method $Route"] = [int]$reply.StatusCode
+    return $data
+}
+
+# 驱动目录只声明兼容性，此处另行验证便携 DLL 与源码指纹，绝不连接编辑器。
+$checkBridge = @'
+import json, os, platform, shutil, sqlite3, sys
+from pathlib import Path
+from importlib.metadata import version
+import capstone, PIL
+from PIL import Image
+from engine import bridge_paths
+from engine.adapters.hmi import stu_delete_capability as stu, native_aliases as pro
+
+root = Path.cwd().resolve()
+skill = root / 'bridges/mcgs-engineering'
+assert sys.flags.isolated and platform.python_version() == '3.14.7'
+assert Path(sys.executable).resolve() == root / 'runtime/python/python.exe'
+assert not any(shutil.which(p) for p in ('python.exe', 'pwsh.exe', 'dotnet.exe'))
+assert Path.home() == Path(os.environ['HOME']) and root.parent == Path.home().parent
+assert all(Path(m.__file__).resolve().is_relative_to(root) for m in (stu, pro, capstone, PIL, Image))
+assert bridge_paths.bridge_root() == skill
+assert bridge_paths.portable_bundle() == skill / 'bundle'
+assert Path(bridge_paths.powershell_executable()).name.lower() == 'powershell.exe'
+assert stu._release() == (skill / 'scripts/turnkey.py', skill / 'bundle')
+assert pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*256}], engine_sha256=pro.PRO_LONG_ENGINE)
+try:
+    pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*257}], engine_sha256=pro.PRO_LONG_ENGINE)
+except ValueError:
+    pass
+else:
+    raise AssertionError('Pro accepted 514 bytes')
+print(json.dumps(dict(python=platform.python_version(), sqlite=sqlite3.sqlite_version,
+                      capstone=version("capstone"), capstoneModule=capstone.__version__, pillow=PIL.__version__, stuV2=stu.ENGINE_SHA256,
+                      pro512=pro.PRO_LONG_ENGINE, rejected514=True, isolated=True)))
+'@
+
+$null = New-Item -Path $work -ItemType Directory
+$engine = $prefix = $started = $null
+try {
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive.FullName, $root)
+    foreach ($dir in "$profileDir\AppData\Local", "$profileDir\AppData\Roaming", "$work\temp") {
+        $null = [IO.Directory]::CreateDirectory($dir)
+    }
+    $verified = (& "$PSScriptRoot\Verify-Bundle.ps1" -BundleRoot $root -Json) | ConvertFrom-Json
+    if ($LASTEXITCODE -or -not $verified.ok -or -not $verified.standalone) { throw "解压校验失败 $($verified.errors)" }
+    $manifest = [IO.File]::ReadAllText("$root\bundle-manifest.json") | ConvertFrom-Json
+    if ($verified.verified -ne $manifest.fileCount -or @($manifest.files.path -cmatch '^engine/.+\.py$').Count -ne 70) {
+        throw '清单核验数或引擎源码计数不符。'
+    }
+    $winResult = Invoke-WindowsPS '& .\Verify-Bundle.ps1 -Json' | ConvertFrom-Json
+    if (-not $winResult.ok -or -not $winResult.standalone -or $winResult.verified -ne $verified.verified) {
+        throw 'Windows PowerShell 5.1 未能验证完整绿色包。'
+    }
+    $report.verifiedWindowsPS = $winResult.verified
+    $report.verified = $verified.verified
+    $report.bridge = Invoke-Isolated $python @('-I','-B','-X','utf8','-c',$checkBridge) | ConvertFrom-Json
+    $diagnosis = Invoke-WindowsPS '& .\packaging\Doctor.ps1 -Json' | ConvertFrom-Json
+    if (-not $diagnosis.ok -or $diagnosis.summary.FAIL -or -not $diagnosis.embedded.python -or
+        -not $diagnosis.embedded.desktopRuntime -or -not $diagnosis.embedded.bridge) { throw '体检未识别内置组件。' }
+    foreach ($key in 'python','desktopRuntime','skill','turnkey') {
+        $check = @($diagnosis.checks | Where-Object { $_.id -eq $key })
+        if ($check.Count -ne 1 -or $check[0].status -ne 'OK' -or $check[0].detail -notmatch '内置') {
+            throw "体检未通过 $key"
+        }
+    }
+    $report.doctor = $diagnosis.summary
+    $report.warnings = @($diagnosis.checks | Where-Object { $_.status -eq 'WARN' } | Select-Object -ExpandProperty id)
+    $report.embedded = $diagnosis.embedded
+    $repo = Split-Path $PSScriptRoot -Parent
+    $csv = Join-Path $work 'siemens.csv'
+    $hmi = Join-Path $work '内置 只读.MCS'
+    [IO.File]::Copy("$repo\tests\fixtures\generic_plc\siemens.csv", $csv)
+    $null = Invoke-Isolated $python @('-I','-B','-X','utf8',"$repo\scripts\New-ScanFixture.py",$hmi)
+    $inputHashes = (Get-FileHash -LiteralPath $csv,$hmi).Hash -join ','
+    do {
+        $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        try { $socket.Start(); $port = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
+    } while ($port -eq 18765)
+    $report.port = $port
+    if (Test-Path -LiteralPath "$root\engine\state") { throw '包中已含运行态文件。' }
+    $prefix = Join-Path $root "engine\state\engine.$port"
+    $started = Invoke-WindowsPS -SpawnsEngine ('& .\scripts\Start-PlcMcgsSync.ps1 -EngineOnly -Port {0} 6>$null | ConvertTo-Json -Compress' -f $port) | ConvertFrom-Json
+    if (-not $started.Started -or $started.Port -ne $port) { throw '禁止复用其他服务。' }
+    $engine = Get-Process -Id $started.ProcessId
+    $owner = [IO.File]::ReadAllText("$prefix.owner.json") | ConvertFrom-Json
+    if ($owner.pid -ne $engine.Id -or $engine.Path -ne $python -or $owner.python -ne $python -or
+        $owner.project -ne $root -or $owner.db -ne "$root\engine\state\registry.sqlite3" -or
+        $owner.startTicks -ne $engine.StartTime.ToUniversalTime().Ticks.ToString()) { throw '内置解释器或隔离台账身份不符。' }
+    $report.pid = $engine.Id
+    $report.interpreter = [IO.Path]::GetRelativePath($root, $engine.Path)
+    $health = Invoke-TestApi 'health'
+    if ($health.service -cne 'PlcMcgsSync.Engine' -or $health.active_watchers.Count -or
+        (Invoke-TestApi 'bindings').bindings.Count) { throw '临时台账或引擎身份异常。' }
+    $report.drivers = (Invoke-TestApi 'drivers').drivers.Count
+    foreach ($platform in 'mcgs_stu','mcgs_pro') {
+        $matrix = (Invoke-TestApi "drivers?plc_platform=tia_portal&hmi_platform=$platform&hmi_mode=auto").compatibility
+        if (-not $matrix.compatible -or -not $matrix.real_write_supported -or $matrix.resolved_driver -ne 'siemens_s7plus') {
+            throw "S7Plus 兼容检查失败 $platform"
+        }
+    }
+    $device = (Invoke-TestApi 'hmi/inspect-devices' @{
+        hmi_project_path = $hmi; hmi_platform = 'mcgs_stu'; plc_platform = 'tabular_plc'
+    }).devices[0]
+    if ($device.driver_id -ne 'siemens_smart200' -or $device.real_write_supported) { throw '只读样本识别失败。' }
+    $binding = (Invoke-TestApi 'bindings' @{
+        name = '绿色包只读扫描'; plc_platform = 'tabular_plc'; plc_project_path = $csv; plc_cpu = ''
+        hmi_platform = 'mcgs_stu'; hmi_project_path = $hmi; hmi_device = $device.device_name
+        hmi_driver = $device.driver_id; hmi_options = @{device_row = $device.device_row}
+        sync_policy = 'option_a'; auto_watch_enabled = $false
+    }).binding
+    $id = $binding.binding_id
+    if ($binding.real_write_supported -or $binding.auto_watch_enabled -or $id -notmatch '^[a-zA-Z0-9_-]+$') { throw '只读绑定异常。' }
+    $scan = Invoke-TestApi "bindings/$id/scan" @{ trigger = 'manual'; auto_execute_safe = $false }
+    $runs = (Invoke-TestApi "bindings/$id/runs").runs
+    if ($scan.execution_mode -ne 'read_only' -or $scan.real_write_supported -or $null -ne $scan.auto_applied_result -or
+        $scan.collection.tag_count -ne 11 -or $scan.adoptable_count -ne 1 -or $scan.plan.summary.by_action.ADD -ne 10 -or
+        $runs.Count -ne 1 -or $runs[0].run_id -ne $scan.run_id -or $runs[0].status -ne 'planned' -or $runs[0].applied_ids.Count -or
+        ((Get-FileHash -LiteralPath $csv,$hmi).Hash -join ',') -ne $inputHashes) { throw '只读扫描、台账回读或输入摘要不符。' }
+    $report.scan = @{mode = $scan.execution_mode; tags = $scan.collection.tag_count; matched = $scan.adoptable_count
+        add = $scan.plan.summary.by_action.ADD; historyVerified = $true; inputsUnchanged = $true}
+} finally {
+    try {
+        if ($prefix -and (Test-Path -LiteralPath "$prefix.pid")) {
+            $null = Invoke-WindowsPS "& .\scripts\Stop-PlcMcgsSync.ps1 -Port $port"
+            if (($engine -and -not $engine.WaitForExit(5000)) -or (Test-Path -LiteralPath "$prefix.pid") -or
+                (Test-Path -LiteralPath "$prefix.owner.json") -or
+                [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port) {
+                throw "端口 $port 或启动记录未释放。"
+            }
+            $report.stopped = $true
+        } elseif ($started -and $started.Started) { throw '隔离服务缺少所属 PID 记录。' }
+    } finally {
+        if ($engine) { $engine.Dispose() }
+    }
+    $scratch = Get-Item -LiteralPath $work -Force
+    if ($scratch.Parent.FullName -ne $parent.FullName -or $scratch.Name -ne $leaf -or
+        $leaf -notmatch '^PlcMcgsSync-test-[a-f0-9]{32}$' -or $scratch.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw '拒绝清理异常测试目录。'
+    }
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+    if (Test-Path -LiteralPath $work) { throw '隔离解压目录清理失败。' }
+    $report.cleaned = $true
+}
+$report | ConvertTo-Json -Depth 6

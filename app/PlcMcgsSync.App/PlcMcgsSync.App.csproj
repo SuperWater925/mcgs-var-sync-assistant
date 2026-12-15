@@ -11,7 +11,15 @@
     <Product>MCGS 变量同步助手</Product>
     <Description>PLC 与 MCGS 工程绑定、差异审核和快照管理</Description>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PathMap>$(MSBuildProjectDirectory)=/_/$(MSBuildProjectName)</PathMap>
+  </PropertyGroup>
   <ItemGroup>
     <Resource Include="Sync.ico" />
   </ItemGroup>
+  <Import Project="OfflineRuntime.targets" />
 </Project>

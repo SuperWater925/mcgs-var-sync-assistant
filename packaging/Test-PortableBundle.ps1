@@ -235,7 +235,7 @@ function Set-TestStartupArguments([string]$Arguments) {
 $savedBridge = $env:MCGS_ENGINEERING_ROOT
 $null = New-Item -Path $work -ItemType Directory
 try {
-    # 自检使用同版公开源码。便携包本身不内置桥接程序。
+    # 快速验收仅构建轻量包，完整绿色版由 Test-StandaloneBundle.ps1 验收。
     $env:MCGS_ENGINEERING_ROOT = Join-Path $root 'bridges\mcgs-engineering'
     $bridgeLicense = Join-Path $env:MCGS_ENGINEERING_ROOT 'LICENSE'
     if ((Get-FileHash -LiteralPath $bridgeLicense).Hash -ne $requirements.LicenseSha256) {
@@ -315,6 +315,24 @@ try {
         -not $built.appWordingMarkersVerified -or $built.appSha256 -ne $requirements.AppSha256) {
         throw '缺少桌面端版本校验回执。'
     }
+    if ($built.standalone -or $checked.standalone -or $manifest.standalone) { throw '快速验收应使用轻量包。' }
+    $launchTargets = @{
+        '启动-昆仑通态变量同步助手.cmd' = 'scripts\Start-PlcMcgsSync.ps1'
+        '停止-昆仑通态变量同步助手.cmd' = 'scripts\Stop-PlcMcgsSync.ps1'
+        '环境体检-Doctor.cmd' = 'packaging\Doctor.ps1'
+        '安装桌面快捷方式.cmd' = 'packaging\Install-Shortcuts.ps1'
+    }
+    foreach ($launcherName in $launchTargets.Keys) {
+        $cmd = Join-Path $unpacked $launcherName
+        $content = [IO.File]::ReadAllText($cmd)
+        if ($launcherName -cnotin $manifest.files.path -or -not $content.Contains(('"%~dp0' + $launchTargets[$launcherName] + '"')) -or
+            ($launcherName -eq '环境体检-Doctor.cmd' -and $content -notmatch '(?m)^pause\s*$') -or
+            ($launcherName -eq '安装桌面快捷方式.cmd' -and $content -notmatch '-DesktopShortcut') -or
+            (Get-FileHash -LiteralPath $cmd).Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot\launchers\$launcherName").Hash) {
+            throw "一键入口验证失败 $launcherName"
+        }
+    }
+    $summary.LaunchersVerified = $true
     Test-MissingModules $built.zip $manifest
     $summary.AppExeSha256 = $built.appExeSha256
     $summary.AppSha256 = $built.appSha256

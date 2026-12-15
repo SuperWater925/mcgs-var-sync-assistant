@@ -3,7 +3,9 @@
 param(
     [ValidateNotNullOrEmpty()][string]$OutDir = (Join-Path ([IO.Path]::GetTempPath()) 'PlcMcgsSync-Portable'),
     [switch]$Zip,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$Standalone,
+    [string]$BridgeStagingDir
 )
 
 Set-StrictMode -Version Latest
@@ -14,6 +16,12 @@ $app = 'app/PlcMcgsSync.App/bin/Release/net8.0-windows'
 $appFiles = @('exe','dll','deps.json','runtimeconfig.json') | ForEach-Object { "$app/PlcMcgsSync.App.$_" }
 $requirements = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Portable-Requirements.psd1')
 $fixedHash = $requirements.CollectorSha256
+$desktopHash = $requirements.AppSha256
+if ($Standalone) {
+    if ($PSVersionTable.PSVersion.Major -lt 7) { throw '全内置构建需要 PowerShell 7，使用绿色版仅需 Windows PowerShell 5.1。' }
+    if ([string]::IsNullOrWhiteSpace($BridgeStagingDir)) { throw '全内置构建需要 -BridgeStagingDir。' }
+    $desktopHash = $requirements.StandaloneAppSha256
+} elseif ($BridgeStagingDir) { throw '仅 -Standalone 模式可以指定 -BridgeStagingDir。' }
 $requiredEngineModules = $requirements.RequiredEngineModules
 $verifier = Join-Path $PSScriptRoot 'Verify-Bundle.ps1'
 
@@ -43,7 +51,7 @@ $baseEngineFiles = @(
     'engine/ir/models.py'
 )
 
-function Assert-AppMarkers([string]$Dll) {
+function Assert-AppMarkers([string]$Dll, [string]$ExpectedHash = $requirements.AppSha256) {
     # 只读字节。标识符位于元数据中，字符串常量可能是未对齐的 UTF-16LE。
     $bytes = [IO.File]::ReadAllBytes($Dll)
     $symbols = [Text.Encoding]::UTF8.GetString($bytes)
@@ -69,7 +77,7 @@ function Assert-AppMarkers([string]$Dll) {
     if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $requirements.AppExeSha256) {
         throw "桌面端 EXE 与定版 SHA-256 不符，停止打包 $exe"
     }
-    if ((Get-FileHash -LiteralPath $Dll -Algorithm SHA256).Hash -ne $requirements.AppSha256) {
+    if ((Get-FileHash -LiteralPath $Dll -Algorithm SHA256).Hash -ne $ExpectedHash) {
         throw "桌面端 DLL 与定版 SHA-256 不符，停止打包 $Dll"
     }
 }
@@ -182,7 +190,7 @@ if ($destination.Length -le [IO.Path]::GetPathRoot($resolved).Length -or
     ($root + '\').StartsWith($destination + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw '不能在卷根、源码根或其上级目录生成发行包。'
 }
-foreach ($sourceTree in @('app','engine','collectors','tests','docs','scripts')) {
+foreach ($sourceTree in @('app','engine','collectors','tests','docs','scripts','bridges')) {
     if (($destination + '\').StartsWith("$root\$sourceTree\", [StringComparison]::OrdinalIgnoreCase)) {
         throw "输出目录不能位于源码树 $sourceTree 中。"
     }
@@ -220,7 +228,7 @@ Assert-Output
 $paths = @(
     "$collector/TiaOpennessCollector.exe"
     "$collector/TiaOpennessCollector.exe.config"
-    $appFiles
+    $requirements.Launchers
     'scripts/Start-PlcMcgsSync.ps1'
     'scripts/Stop-PlcMcgsSync.ps1'
     'packaging/Doctor.ps1'
@@ -246,11 +254,23 @@ $byteCount = [long]0
 $preserveWork = $false
 $null = New-Item -ItemType Directory -Path $work
 try {
+    $payload = Join-Path $work 'payload'
+    if ($Standalone) {
+        & "$PSScriptRoot\New-StandalonePayload.ps1" -WorkDir $work -DesktopPath $app -BridgeStagingDir $BridgeStagingDir
+        $paths += @(Get-ChildItem -LiteralPath $payload -Recurse -Force -File | ForEach-Object {
+            $_.FullName.Substring($payload.Length + 1).Replace('\','/')
+        })
+    } else {
+        $paths += $appFiles
+    }
     foreach ($path in ($paths | Sort-Object)) {
-        $source = if ($path -eq 'Verify-Bundle.ps1') { $verifier } else { Join-Path $root $path }
+        $source = if ($path -eq 'Verify-Bundle.ps1') { $verifier }
+            elseif ($path -cin $requirements.Launchers) { Join-Path $PSScriptRoot "launchers/$path" }
+            elseif ($Standalone -and $path -match '^(app|runtime|bridges)/') { Join-Path $payload $path }
+            else { Join-Path $root $path }
         $target = Join-Path $stage $path
         $inputFile = Get-Item -LiteralPath $source -Force
-        if ($inputFile.Length -le 0 -and $inputFile.Name -ne '__init__.py') { throw "文件为空 $source" }
+        if ($inputFile.Length -le 0 -and $inputFile.Name -notin '__init__.py','py.typed') { throw "文件为空 $source" }
         if ($inputFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "拒绝打包链接 $source" }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         [IO.File]::Copy($source, $target, $false)
@@ -263,9 +283,10 @@ try {
         $byteCount += $length
     }
     Assert-Collector $stage
-    Assert-AppMarkers (Join-Path $stage "$app/PlcMcgsSync.App.dll")
+    Assert-AppMarkers (Join-Path $stage "$app/PlcMcgsSync.App.dll") $desktopHash
     $manifest = [ordered]@{
         schema = 'PlcMcgsSync.portable/v1'
+        standalone = $Standalone.IsPresent
         generatedUtc = [DateTime]::UtcNow.ToString('o')
         fileCount = $records.Count
         totalBytes = $byteCount
@@ -309,7 +330,8 @@ try {
         appReleaseMarkersVerified = $true
         appWordingMarkersVerified = $true
         appExeSha256 = $requirements.AppExeSha256
-        appSha256 = $requirements.AppSha256
+        standalone = $Standalone.IsPresent
+        appSha256 = $desktopHash
         appNotificationMarkersVerified = $true
         appAlwaysOnTopMarkersVerified = $true
         manifestSha256 = (Get-FileHash -LiteralPath (Join-Path $destination 'bundle-manifest.json')).Hash

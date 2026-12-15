@@ -10,15 +10,25 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $programFiles64 = $env:ProgramW6432
 if (-not $programFiles64) { $programFiles64 = $env:ProgramFiles }
+$appDir = Join-Path $root 'app\PlcMcgsSync.App\bin\Release\net8.0-windows'
+$pythonPath = Join-Path $root 'runtime\python\python.exe'
+$usesEmbeddedPython = [IO.File]::Exists($pythonPath)
+$embedded = [ordered]@{ python = $false; desktopRuntime = $false; bridge = $false }
+$repoBridge = Join-Path $root 'bridges\mcgs-engineering'
+$hasPointer = [IO.File]::Exists("$repoBridge\turnkey-location.json") -or
+              [IO.File]::Exists("$repoBridge\bundle\bundle.json")
 $skill = $env:MCGS_ENGINEERING_ROOT
 if (-not $skill) {
-    $installed = Join-Path $HOME '.codex\skills\mcgs-engineering'
-    $repoBridge = Join-Path $root 'bridges\mcgs-engineering'
-    $skill = if ([IO.Directory]::Exists("$installed\scripts") -or -not [IO.Directory]::Exists("$repoBridge\scripts")) {
-        $installed
-    } else { $repoBridge }
+    $skill = $repoBridge
+    if (-not $hasPointer) {
+        $installed = Join-Path $HOME '.codex\skills\mcgs-engineering'
+        if ([IO.Directory]::Exists("$installed\scripts") -or -not [IO.Directory]::Exists("$repoBridge\scripts")) {
+            $skill = $installed
+        }
+    }
 }
 if (-not [IO.Path]::IsPathRooted($skill)) { $skill = Join-Path $root $skill }
+$usePortableBridge = [IO.Path]::GetFullPath($skill).TrimEnd('\') -eq $repoBridge -and $hasPointer
 $checks = [Collections.Generic.List[object]]::new()
 
 # 每项独立执行。缺少某个平台时保留其它平台和核心运行环境的检测结果。
@@ -79,18 +89,16 @@ Invoke-Diagnostic engine 'Python 同步引擎' FAIL '请恢复 packaging\Portabl
     "已核对 $($modules.Count) 个必需源文件，其中 $py 个为 Python 模块。"
 }
 
-Invoke-Diagnostic python 'Python 与 sqlite3' FAIL '请将可用的 Python 3.11+ 加入 PATH，确认标准库包含 sqlite3。' {
-    $exe = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
-    if ($exe -match '\\Microsoft\\WindowsApps\\python\.exe$') {
-        throw 'PATH 首项为 Windows 应用执行别名，为避免启动商店，未执行该别名。'
-    }
-    # 不加载用户站点、自定义启动代码或 pyc 缓存，只查询内存数据库。
-    $code = "import sys,sqlite3; print(sys.version.split()[0], sqlite3.connect(':memory:').execute('select sqlite_version()').fetchone()[0])"
-    $info = [Diagnostics.ProcessStartInfo]::new($exe, ('-I -S -B -c "{0}"' -f $code))
+# 两次只读探测都禁用用户站点、启动脚本、字节码写入和控制台窗口。
+function Invoke-PythonProbe([string]$Exe, [string]$Code) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Exe, ('-I -S -B -X utf8 -c "{0}"' -f $Code))
+    $info.WorkingDirectory = $root
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $info.StandardErrorEncoding = [Text.Encoding]::UTF8
     $child = [Diagnostics.Process]::Start($info)
     try {
         $stdout = $child.StandardOutput.ReadToEndAsync()
@@ -99,16 +107,55 @@ Invoke-Diagnostic python 'Python 与 sqlite3' FAIL '请将可用的 Python 3.11+
             $child.Kill()
             throw "解释器探测超过 10 秒 $exe"
         }
-        $output = $stdout.GetAwaiter().GetResult().Trim()
-        if ($child.ExitCode -ne 0) { throw "Python 或 sqlite3 不可用 $exe $($stderr.GetAwaiter().GetResult().Trim())" }
-        if ($output -notmatch '^(\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+)$' -or [version]$Matches[1] -lt [version]'3.11') {
-            throw "需要 Python 3.11+ 和 sqlite3，检测到 $output $exe"
-        }
-        "Python $($Matches[1])，SQLite $($Matches[2])，$exe"
+        if ($child.ExitCode -ne 0) { throw "Python 探测失败 $Exe $($stderr.GetAwaiter().GetResult().Trim())" }
+        $stdout.GetAwaiter().GetResult().Trim()
     } finally { $child.Dispose() }
 }
 
-Invoke-Diagnostic desktopRuntime '.NET 8 Windows Desktop Runtime' FAIL '请安装 x64 版 .NET 8 Windows Desktop Runtime，检查 DOTNET_ROOT 设置。' {
+Invoke-Diagnostic python 'Python 与 sqlite3' FAIL '请重新完整解压绿色版，或将含 sqlite3 的 Python 3.11+ 加入 PATH。' {
+    $code = "import sys,sqlite3; print(sys.version.split()[0], sqlite3.connect(':memory:').execute('select sqlite_version()').fetchone()[0])"
+    if ($usesEmbeddedPython) {
+        $exe = $pythonPath
+        $expected = @('python314.zip', '.', 'Lib/site-packages', '../../', '../../bridges/mcgs-engineering/scripts')
+        $paths = [IO.File]::ReadAllLines("$root\runtime\python\python314._pth")
+        if (($paths -join '|') -cne ($expected -join '|')) { throw '内置 Python 的模块搜索路径不完整或已更改。' }
+        $code += '; import capstone; from PIL import Image'
+    } else {
+        $cmd = Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\python\.exe$' } | Select-Object -First 1
+        if (-not $cmd) { throw '未找到内置 Python 或 PATH 中的 Python，已排除 WindowsApps 执行别名。' }
+        $exe = $cmd.Source
+    }
+    $output = Invoke-PythonProbe $exe $code
+    if ($output -notmatch '^(\d+\.\d+\.\d+)\s+(\d+\.\d+\.\d+)$' -or [version]$Matches[1] -lt [version]'3.11') {
+        throw "需要 Python 3.11+ 和 sqlite3，检测到 $output $exe"
+    }
+    $label = '系统'
+    if ($usesEmbeddedPython) {
+        if ($Matches[1] -ne '3.14.7') { throw "内置 Python 版本不符，检测到 $output" }
+        $label = '内置'
+        $embedded.python = $true
+    }
+    "$label Python $($Matches[1])，SQLite $($Matches[2])，$exe"
+}
+
+Invoke-Diagnostic desktopRuntime '.NET 8 Windows Desktop Runtime' FAIL '请重新完整解压绿色版，或安装 x64 版 .NET 8 Windows Desktop Runtime 并检查 DOTNET_ROOT 设置。' {
+    $config = [IO.File]::ReadAllText("$appDir\PlcMcgsSync.App.runtimeconfig.json") | ConvertFrom-Json
+    $included = $config.runtimeOptions.includedFrameworks
+    if ($included -or [IO.File]::Exists("$appDir\hostfxr.dll")) {
+        foreach ($framework in 'Microsoft.NETCore.App','Microsoft.WindowsDesktop.App') {
+            $entry = @($included | Where-Object { $_.name -eq $framework })
+            if ($entry.Count -ne 1 -or $entry[0].version -ne '8.0.21') { throw "内置 $framework 8.0.21 版本声明缺失或不匹配。" }
+        }
+        foreach ($dll in 'hostfxr','hostpolicy','coreclr','System.Private.CoreLib','PresentationCore','PresentationFramework','WindowsBase','System.Windows.Forms') {
+            Assert-File "$appDir\$dll.dll"
+        }
+        if ([Diagnostics.FileVersionInfo]::GetVersionInfo("$appDir\coreclr.dll").FileMajorPart -ne 8) {
+            throw '内置 coreclr.dll 主版本不符。'
+        }
+        $embedded.desktopRuntime = $true
+        return "内置 .NET 8.0.21 Windows Desktop Runtime（win-x64 自包含），$appDir"
+    }
     $base = $env:DOTNET_ROOT_X64
     if (-not $base) { $base = $env:DOTNET_ROOT }
     if (-not $base) {
@@ -134,13 +181,15 @@ Invoke-Diagnostic netFramework '.NET Framework 4.8' FAIL '请安装或启用 .NE
     "$version，Release $release"
 }
 
-Invoke-Diagnostic skill 'mcgs-engineering' FAIL '请解压同版源码包，并将 MCGS_ENGINEERING_ROOT 指向其中的 bridges\mcgs-engineering 目录。' {
+Invoke-Diagnostic skill 'mcgs-engineering' FAIL '请完整解压绿色版，或将 MCGS_ENGINEERING_ROOT 指向同版源码包的 bridges\mcgs-engineering。' {
     Assert-File "$skill\scripts\tia_manifest_model.py"
     Assert-File "$skill\scripts\plc_export_tia_tags.py"
+    if ($usePortableBridge) { return "内置桥接脚本 $skill" }
     $skill
 }
 
-Invoke-Diagnostic turnkey 'Stu + Pro 整合包' WARN '请安装与技能配套的 1214pros7plus_online_delete_v2 整合包，核对 Codex 和 Gemini 两端的 turnkey-location.json、Stu 源码清单和业务引擎版本。' {
+$bridgeSeverity = if ($usePortableBridge -or ($usesEmbeddedPython -and -not $env:MCGS_ENGINEERING_ROOT)) { 'FAIL' } else { 'WARN' }
+Invoke-Diagnostic turnkey 'Stu + Pro 整合包' $bridgeSeverity '请完整解压绿色版并核对 Verify-Bundle.ps1，或检查自定义桥接目录与配套的 1214pros7plus_online_delete_v2 整合包。' {
     $expectedRelease = '1214pros7plus_online_delete_v2'
     $stuHash = '29A367732DF11CF2EC843023C289E7D8EE16247F019E5CC69B79B2BF71584F8C'
     $stuSource = '03640E3217D160C086E218867DF74C970D10BAC7B0EC0684CC166DA863CE9477'
@@ -152,6 +201,27 @@ Invoke-Diagnostic turnkey 'Stu + Pro 整合包' WARN '请安装与技能配套�
     Assert-File $locator
     $config = [IO.File]::ReadAllText($locator) | ConvertFrom-Json
     $bundle = [string]$config.bundle_root
+    if ($usePortableBridge) {
+        if (-not $embedded.python) { throw '内置 Python 校验未通过，无法核对随包桥接。' }
+        if ($bundle -cne 'bundle') { throw '绿色版要求 bundle_root 使用本目录内的相对路径 bundle。' }
+        # 与引擎共用校验器，核实相对路径、三份清单、五个二进制、Stu 源码和 Pro 输入摘要。
+        # 不触发安装、下载、运行编辑器或连接现有会话。
+        # Pro 资产含多层长路径，使用内置解释器逐项核对，兼容 Windows PowerShell 5.1。
+        $code = @(
+            'import hashlib,json'
+            'from engine.bridge_paths import portable_bundle'
+            'from pathlib import Path'
+            'bundle = portable_bundle()'
+            "assert bundle == (Path.cwd() / 'bridges/mcgs-engineering/bundle').resolve()"
+            "source = bundle.parent / 'assets/pro-native-bridge/delivery/source'"
+            "rows = json.loads((source / 'source-and-dependency-manifest.json').read_bytes())['owned_artifacts']"
+            "print(len(rows) == 161 and all(hashlib.sha256((source / 'artifacts' / r['task_relative_file']).read_bytes()).hexdigest() == r['sha256'] for r in rows))"
+        ) -join '; '
+        if ((Invoke-PythonProbe $pythonPath $code) -cne 'True') { throw '内置 Pro 模板或校验文件缺失或摘要不匹配。' }
+        Assert-FileDigest "$skill\assets\pro-native-bridge\abi-adapter\catalogs\reference.json.gz" '6272DDC5F3634DEF952F7EF6436803103F123A0DE97F66091DD81B0985DB527F'
+        $embedded.bridge = $true
+        return "内置 $expectedRelease，Stu v2 与 Pro 512B 桥接文件已通过本地校验，未连接编辑器。$skill\bundle"
+    }
     if ($bundle -notmatch '^[A-Za-z]:[\\/]') { throw "$locator 未指定本机整合包的绝对路径。" }
     if ($config.schema -ne 1 -or $config.release -cne $expectedRelease -or $config.stu_engine_sha256 -ne $stuHash -or
         $config.stu_engine_source_sha256 -ne $stuSource -or $config.packaged_engine_sha256 -ne $proHash) {
@@ -314,8 +384,9 @@ Invoke-Diagnostic app 'PlcMcgsSync.App.exe' FAIL '请恢复完整的 WPF Release
     foreach ($suffix in '.deps.json','.runtimeconfig.json') { $null = [IO.File]::ReadAllText("$base$suffix") | ConvertFrom-Json }
     if (-not $spec) { throw "无法加载发行清单。$specError" }
     Assert-FileDigest "$base.exe" $spec.AppExeSha256
-    Assert-FileDigest "$base.dll" $spec.AppSha256
-    "$base.exe，EXE SHA-256 $($spec.AppExeSha256)，DLL SHA-256 $($spec.AppSha256)"
+    $appHash = if ($embedded.desktopRuntime) { $spec.StandaloneAppSha256 } else { $spec.AppSha256 }
+    Assert-FileDigest "$base.dll" $appHash
+    "$base.exe，EXE SHA-256 $($spec.AppExeSha256)，DLL SHA-256 $appHash"
 }
 
 $summary = [ordered]@{ OK = 0; WARN = 0; FAIL = 0 }
@@ -326,6 +397,7 @@ $result = [ordered]@{
     root = $root
     ok = $summary.FAIL -eq 0
     summary = $summary
+    embedded = $embedded
     checks = $checks
 }
 if ($Json -or $ReportOut) { $output = $result | ConvertTo-Json -Depth 5 }

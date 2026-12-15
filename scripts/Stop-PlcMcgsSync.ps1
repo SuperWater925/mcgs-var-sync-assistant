@@ -28,11 +28,19 @@ try {
             $null = $process.Handle
             $owner = [IO.File]::ReadAllText("$prefix.owner.json") | ConvertFrom-Json
             $actual = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $engineId"
+            # 只核对解释器的身份，不执行 Python。系统版允许 PATH 顺序在启动后改变。
+            $embedded = Join-Path $root 'runtime\python\python.exe'
+            $interpreters = if ([IO.File]::Exists($embedded)) { $embedded } else {
+                Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\python\.exe$' } |
+                    Select-Object -ExpandProperty Source
+            }
             $arguments = '-B -m engine.cli serve --port {0} --db "{1}"' -f $Port, $owner.db
             $commands = @(('"{0}" {1}' -f $owner.python, $arguments), ('{0} {1}' -f $owner.python, $arguments))
             if ($owner.pid -ne $engineId -or $owner.port -ne $Port -or $owner.project -ne $root -or
                 $owner.startTicks -ne $process.StartTime.ToUniversalTime().Ticks.ToString() -or
                 -not [IO.Path]::IsPathRooted($owner.db) -or $owner.db -match '["\r\n]' -or
+                $owner.python -notin @($interpreters) -or
                 $actual.Name -ne 'python.exe' -or $actual.ExecutablePath -ne $owner.python -or
                 ([string]$actual.CommandLine).TrimEnd() -cnotin $commands) {
                 throw "PID $engineId 与本项目的引擎启动记录不符，拒绝停止。"

@@ -20,8 +20,6 @@ import tempfile
 import time
 import uuid
 
-from turnkey_installation import installation_root_from_editor
-
 SKILL = Path(__file__).resolve().parents[1]
 
 
@@ -49,6 +47,10 @@ def load_module(name, path):
     return module
 
 
+# Load the sibling by trusted location even when embedded Python omits
+# the entry-point directory from sys.path.
+installation_root_from_editor = load_module(
+    'mcgs_turnkey_installation', SKILL / 'scripts/turnkey_installation.py').installation_root_from_editor
 _bundle_helper = None
 
 
@@ -72,6 +74,14 @@ def contained(root, relative):
 
 def verify(root, full=False):
     root, info = bundle(root)
+    helper = bundle_helper()
+    if helper.is_portable(info):
+        # The portable payload is pinned by its three component manifests.
+        # It deliberately has no installer media or full-distribution index.
+        helper.verify_complete(root)
+        return {'status': 'bundle_files_verified', 'portable': True,
+                'files_verified': sum(p.is_file() for p in root.rglob('*') if p.name != 'bundle.json'),
+                'vendor_media_verified': False, 'receiver_compilation_required': False}
     listing = read(root / 'bundle-files.json')['files']
     total = 0
     for row in listing:
@@ -93,7 +103,22 @@ def verify(root, full=False):
             'vendor_media_verified': full, 'receiver_compilation_required': False}
 
 
+def _asset_command(argv, env):
+    """Embedded Python's ._pth omits the invoked file's trusted sibling modules."""
+    if (sys.flags.safe_path and env and len(argv) > 1
+            and argv[0] == env.get('MCGS_PYTHON') and Path(argv[1]).suffix == '.py'):
+        script = Path(argv[1]).resolve(strict=True)
+        if not script.is_relative_to(SKILL / 'assets'):
+            raise ValueError('Python helper is outside the selected bridge assets')
+        return [argv[0], '-I', '-B', '-X', 'utf8', '-c',
+                'import pathlib,runpy,sys;sys.argv=sys.argv[1:];'
+                'sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent));'
+                'runpy.run_path(sys.argv[0],run_name="__main__")', script, *argv[2:]]
+    return argv
+
+
 def run_json(argv, env=None, timeout=180):
+    argv = _asset_command(argv, env)
     result = subprocess.run([os.fspath(x) for x in argv], capture_output=True,
                             text=True, encoding='utf-8-sig', errors='strict',
                             env=env, timeout=timeout)
@@ -106,10 +131,19 @@ def run_json(argv, env=None, timeout=180):
     return value
 
 
+def runtime_paths(root, info):
+    if info.get('portable') is not True:
+        return {key: str(contained(root, info[key])) for key in ('python', 'powershell')}
+    helper = bundle_helper()
+    return {'python': str(helper.python_executable(root, info)),
+            'powershell': str(helper.powershell_executable(root, info))}
+
+
 def runtime_env(root, info):
+    paths = runtime_paths(root, info)
     env = os.environ.copy()
-    env['MCGS_PYTHON'] = str(contained(root, info['python']))
-    env['MCGS_PWSH'] = str(contained(root, info['powershell']))
+    env['MCGS_PYTHON'] = paths['python']
+    env['MCGS_PWSH'] = paths['powershell']
     env['PYTHONUTF8'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['MCGS_BUNDLE_ROOT'] = str(root)
@@ -160,7 +194,7 @@ def inventory(root=None, family=None, editor=None, cache_dir=None):
         installations = [item for item in installations if item['family'].casefold() == family.casefold()]
     return {'schema': 1, 'status': 'installation_inventory', 'installations': installations,
             'observations': discovered['observations'],
-            'products': info['products'], 'version_policy': 'choice_not_admission',
+            'products': info.get('products', []), 'version_policy': 'choice_not_admission',
             'bundle_available': root is not None, 'bundle_root': str(root) if root else None,
             'bundle_recovery': recovery, 'download_performed': False,
             'software_changed': False}
@@ -710,6 +744,11 @@ def install_skill(root, destination=None, *, family='pro'):
         if stu is None or not delivery.matches(root, info, contract, helper):
             raise ValueError('The bundle needs the matching precompiled Stu engine before installing')
         location['packaged_stu_engine_sha256'] = digest(stu)
+    if helper.is_portable(info):
+        # The self-contained directory travels with the copy. Keep both
+        # families' validated pins and never point back at the old location.
+        location = read(source / 'turnkey-location.json')
+        location['bundle_root'] = root.relative_to(source).as_posix()
     if destination != source and (destination.is_relative_to(source) or source.is_relative_to(destination)):
         raise ValueError('Skill source and installation directories cannot contain each other')
     scan_root = destination.parent
@@ -733,6 +772,8 @@ def install_skill(root, destination=None, *, family='pro'):
         if delivery.source_contract(prepared, helper, family=family) != contract:
             raise ValueError('The copied skill source contract differs from the chosen source')
         save(prepared / 'turnkey-location.json', location)
+        if helper.is_portable(info):
+            helper.verify_complete(prepared / location['bundle_root'])
         if destination.exists():
             backup = transaction_root / (
                 destination.name + '.backup-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex)
@@ -762,7 +803,7 @@ def source_matches_engine(root, info):
 def delegate_to_bundle(root, info, args):
     """Use bundled Python with the current entry; never delegate to an old skill."""
     script = Path(__file__).resolve()
-    python = contained(root, info['python'])
+    python = bundle_helper().python_executable(root, info)
     if Path(sys.executable).resolve() == python:
         return None
     argv = [python, '-B', '-X', 'utf8', script,
@@ -837,7 +878,7 @@ def main():
     if args.command == 'fetch-bundle':
         result = {'status': 'complete_bundle_ready', 'bundle_root': str(root), 'release': info['release'],
                   'family': family,
-                  'runtime': {key: str(contained(root, info[key])) for key in ('python', 'powershell')},
+                  'runtime': runtime_paths(root, info),
                   'receiver_compilation_required': False, 'software_changed': False, 'project_written': False}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -853,7 +894,7 @@ def main():
     else:
         module = load_module('mcgs_turnkey_installation', SKILL / 'scripts/turnkey_installation.py')
         result = module.setup_bundle(root, args.family, explicit_editor=args.editor, interactive=args.interactive)
-        result['runtime'] = {key: str(contained(root, info[key])) for key in ('python', 'powershell')}
+        result['runtime'] = runtime_paths(root, info)
         try:
             online_available = args.family == 'pro' or stu_business_engine(root, info) is not None
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -863,7 +904,8 @@ def main():
         editor_ready = result.get('editor_ready', result.get('environment_ready', False))
         if editor_ready and result['mode'] == 'offline':
             probe = load_module('mcgs_ace_probe', SKILL / 'scripts/ace_probe.py')
-            result.update(probe.offline_status(powershell=contained(root, info['powershell'])))
+            result.update(probe.offline_status(powershell=Path(result['runtime']['powershell']),
+                                               portable=bundle_helper().is_portable(info)))
             result['environment_ready'] = bool(result.get('offline_ready'))
         elif editor_ready and result['mode'] == 'online':
             result['environment_ready'] = True

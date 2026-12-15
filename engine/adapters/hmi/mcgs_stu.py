@@ -12,7 +12,7 @@ import time
 from tempfile import mkdtemp
 from typing import Callable
 
-from engine.bridge_paths import bridge_root
+from engine.bridge_paths import bridge_root, powershell_executable
 from engine.core.errors import user_message
 from engine.core.mapping_rules import apply_naming_rules
 from engine.core.naming import native_driver, native_path, planned_name
@@ -20,6 +20,7 @@ from engine.ir.models import BindingConfig, CanonicalTagIR, DiffAction, DiffItem
 from .base import Execution, HmiCapabilities, IHmiTargetAdapter
 from .stu_catalog_guard import REFRESH, dirty_modules, require_saved, verify_data_catalog
 from .stu_python import SESSION_KEYS, digest, direct_argv, file_sha
+from .tool_runner import bridge_command
 
 
 class StuPlanConflict(RuntimeError):
@@ -160,7 +161,7 @@ class StuBridge:
             return [sys.executable, "-I", "-B", "-X", "utf8",
                     str(Path(__file__).with_name("mcgs_stu_bridge.py").resolve()),
                     self.CLOSE, self.connection, self.project]
-        argv = ["pwsh", "-NoLogo", "-NonInteractive", "-NoProfile", "-File", str(self.SCRIPT)]
+        argv = bridge_command(self.SCRIPT.parent)
         if command == self.SYNC:
             argv += ["sync-plc-online", "sync", "--driver", self.DRIVER, "--connection", self.connection,
                      "--project", self.project, "--device", self.device, "--aglink-cache", self.cache,
@@ -449,7 +450,7 @@ $code = if ($exited) { $p.ExitCode } else { $null }
 @{pid=$p.Id; exited=$exited; exit_code=$code} | ConvertTo-Json -Compress
 """
         payload = dict(pid=stu_pid, created=str(creation_filetime), editor=str(editor), wait=timeout * 1000)
-        proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        proc = subprocess.run([powershell_executable(), "-NoProfile", "-NonInteractive", "-Command", script],
                               input=json.dumps(payload), encoding="utf-8", errors="replace", capture_output=True,
                               timeout=timeout + 10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if proc.returncode:

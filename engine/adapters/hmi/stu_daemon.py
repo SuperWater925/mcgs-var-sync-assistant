@@ -173,6 +173,10 @@ def _pump(child, pending):
 
 class _Client:
     def __init__(self, script):
+        # Authenticate before loading the native parsers, even if the ZIP
+        # includes a legacy PowerShell entry point. No check per queue call.
+        from engine.bridge_paths import portable_bundle
+        portable_bundle(script.parent)
         self.script = script
         self.connection = None
         self.pending = SimpleQueue()
@@ -246,7 +250,7 @@ def warm_stu(script=None) -> int:
     if script is None:
         script = bridge_root() / "run.ps1"
     with _lock:
-        return _get(Path(script).resolve(strict=True)).child.pid
+        return _get(cli.dispatcher(script)).child.pid
 
 
 def read_stu_data(folder, root, kind):
@@ -256,7 +260,7 @@ def read_stu_data(folder, root, kind):
 def read_stu_copy(folder, job):
     """Use the existing sequential client without rebinding its queue."""
     global _client
-    script = (Path(job["skill"]) / "run.ps1").resolve(strict=True)
+    script = cli.dispatcher(Path(job["skill"]) / "run.ps1")
     with _lock:
         client = _get(script)
         try:
@@ -276,7 +280,7 @@ def run_stu(argv, *, cwd, env, timeout) -> subprocess.CompletedProcess[str]:
     argv = list(map(str, argv))
     if len(argv) < 8 or argv != cli.direct_argv(*argv[6:]):
         raise ValueError("仅支持经过校验的 Stu Python 客户端命令")
-    script = Path(argv[6]).resolve(strict=True)
+    script = cli.dispatcher(argv[6])
     work = Path(cwd).resolve(strict=True)
     args = argv[7:]
     with _lock:

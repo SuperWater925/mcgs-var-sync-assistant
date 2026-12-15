@@ -4,6 +4,13 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PathMap>$(MSBuildProjectDirectory)=/_/$(MSBuildProjectName)</PathMap>
+  </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../PlcMcgsSync.App/*.xaml" LogicalName="%(Filename)%(Extension)" />
     <!-- Inspect call sites as text only. Do not compile or execute desktop code here. -->

@@ -101,7 +101,9 @@ Windows 桌面端位于 GitHub 仓库 [`mcgs-var-sync-assistant`](../) 的 `app/
 
 ## 安装维护与无界面检查
 
-运行需要 .NET 8 Windows 桌面运行时。构建使用 .NET 10 SDK 和已安装或缓存的 .NET 8 桌面目标包。三个项目使用 `net8.0-windows`，不依赖第三方 NuGet 包。构建前先从托盘退出桌面端，在本目录打开 PowerShell。
+**绿色版**随附 Windows x64 桌面运行时，用户无需另装 .NET 8。请完整解压，保留所有子目录。**常规版**需要本机安装 .NET 8 Windows 桌面运行时。
+
+构建使用 .NET 10 SDK 和已安装或缓存的 .NET 8 桌面目标包。三个项目使用 `net8.0-windows`，不依赖第三方 NuGet 包。构建前先从托盘退出桌面端，在本目录打开 PowerShell。
 
 ```powershell
 dotnet build PlcMcgsSync.slnx -c Release --no-incremental -warnaserror
@@ -116,3 +118,13 @@ dotnet build PlcMcgsSync.slnx -c Release --no-incremental -warnaserror
 SelfTest 在本机内存中模拟服务，验证通信、操作选择、文字转换和导出文件回读。置顶和提醒设置的自检使用独立的临时设置文件和模拟托盘图标，检查开关联动、旧设置兼容、保存与恢复，以及通知的关闭和重新开启，不读写用户设置。测试生成的文件在检查完成后清理。
 
 UiCheck 读取嵌入的 XAML 和源码，核对按钮标题、提示、页面布局、勾选方式、托盘菜单和确认窗口。两项检查都不启动桌面程序，也不连接现场工程。切换程序或从托盘还原时的实际置顶效果、编辑窗口和确认框的显示顺序、组态软件编译和工程恢复都需要单独验收。
+
+### 为绿色版发布桌面端
+
+```powershell
+dotnet publish .\PlcMcgsSync.App\PlcMcgsSync.App.csproj -c Release -r win-x64 --self-contained true -warnaserror
+```
+
+将 `PlcMcgsSync.App/bin/Release/net8.0-windows/win-x64/publish/` 整个目录交给打包步骤，保留运行时文件、语言目录和微软声明。此目录只提供桌面端，本地同步服务等组件需随整包分发。
+
+发布优先使用 SDK 可用的运行时包。离线构建机缺包时，PowerShell 7 从本机 .NET 8 x64 桌面运行时的文件清单生成 SDK 发布清单，选择桌面组件、核心组件和 hostfxr 都已安装的最高共同补丁版本。请保持构建机运行时更新，并在发布日志中核对版本。此步骤不联网，不修改已安装的运行时。Release 关闭项目调试符号，并在复制到发布目录前清除项目启动程序中残留的 PDB 文件名。微软运行时文件原样分发。

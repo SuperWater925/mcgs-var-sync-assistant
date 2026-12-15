@@ -5,6 +5,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PathMap>$(MSBuildProjectDirectory)=/_/$(MSBuildProjectName)</PathMap>
+  </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../PlcMcgsSync.App/DiffPanel.xaml" LogicalName="DiffPanel.xaml" />
     <Compile Include="../PlcMcgsSync.App/Contracts.cs" Link="Contracts.cs" />

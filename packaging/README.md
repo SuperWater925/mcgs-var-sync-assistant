@@ -3,19 +3,21 @@
 [![GNU AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](../LICENSE)
 [GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [v0.1.0 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) · [使用手册](../README.md)
 
-## Windows x64 便携发行包
+## Windows x64 开箱即用绿色版
 
-本项目与 `bridges/mcgs-engineering/` 中的自研桥接源码采用 GNU AGPL-3.0。便携包附带[协议全文](../LICENSE)和[第三方说明](../THIRD_PARTY_NOTICES.md)。包中不附 Python、.NET、桥接组件、第三方运行时、用户工程或台账。发行包不包含西门子或昆仑通态的原厂安装介质、DLL 或 CHM。
+**完整解压，双击 `启动-昆仑通态变量同步助手.cmd`。免装 Python，免装 .NET 8，内置自研桥接。** 日常使用只需绿色版 ZIP 和 Windows 自带的 PowerShell 5.1，无需另下源码或安装开发工具。
 
 | 发布文件 | 用途 |
 | --- | --- |
-| `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` | 桌面端、采集器、Python 引擎、启停与校验工具 |
-| `mcgs-var-sync-assistant-v0.1.0-source.zip` | 完整源码，含桥接脚本、桥接组件源码、测试和构建工具。无本机桥接安装时需要此包 |
+| `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` | 绿色版。含自包含桌面端、采集器、嵌入式 Python 3.14.7、同步引擎、Stu v2 和 Pro 长名桥接、运行资料及校验工具 |
+| `mcgs-var-sync-assistant-v0.1.0-source.zip` | 给开发者的源码、测试和构建工具。含自研桥接源码，需另备发布资产 |
 | `SHA256SUMS.txt` | 两个 ZIP 的 SHA-256。请从可信发布渠道获取 |
+
+本项目与 `bridges/mcgs-engineering/` 的自研代码采用 [GNU AGPL-3.0](../LICENSE)。运行时许可见[第三方说明](../THIRD_PARTY_NOTICES.md)。包中无用户工程、台账或西门子、昆仑通态的原厂安装介质、DLL、CHM、驱动或运行时。采集博图、读写组态工程和连接设备仍需[相应厂商软件、授权和本机组件](../README.md#运行环境与桥接组件)。
 
 ## 收到 ZIP 后
 
-使用 PowerShell 7 或 Windows PowerShell 5.1。在下载目录执行以下命令，逐个核对摘要与文件名。校验成功后，将所需 ZIP 分别解压到用户可写的新目录，不要相互覆盖。
+在下载目录用 Windows PowerShell 5.1 或 PowerShell 7 核对下载文件的摘要与文件名。确认来源可信、校验成功后，如 Windows 标记了来自网络的文件，可在 ZIP 属性中选择「解除锁定」。再将绿色版完整解压到可写的新目录。可用带中文和空格的本地路径，避免多层嵌套、网络共享或目录链接。
 
 ```powershell
 Get-Content -LiteralPath .\SHA256SUMS.txt
@@ -23,25 +25,22 @@ Get-FileHash -Path .\mcgs-var-sync-assistant-v0.1.0-*.zip -Algorithm SHA256 |
     Select-Object Hash, Path | Format-List
 ```
 
-安装 Python 3.11+（含 SQLite）、.NET 8 Windows Desktop Runtime 和 .NET Framework 4.8。没有本机桥接安装时，请在**同版源码根目录**执行以下命令，然后在同一 PowerShell 会话切换到便携包根目录。后续启动可在用户自己的启动脚本里设置这一变量。
+在**解压根目录**先校验，再从下表选择操作。首次校验应早于启动，以免把运行后生成的台账误作额外文件。
 
 ```powershell
-$env:MCGS_ENGINEERING_ROOT = (Resolve-Path -LiteralPath '.\bridges\mcgs-engineering').Path
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 ```
 
-在**便携包根目录**执行以下命令。首次校验应早于启动，以免把后续生成的台账误作额外文件。
+| 双击根目录文件 | 用途 |
+| --- | --- |
+| `环境体检-Doctor.cmd` | 查看内置运行时、桥接、厂商软件及端口状态。窗口停留供查看 |
+| `启动-昆仑通态变量同步助手.cmd` | 启动引擎并打开桌面端。已有健康服务时复用 |
+| `安装桌面快捷方式.cmd` | 为当前用户创建桌面快捷方式。登录时自动启动需单独设置 |
+| `停止-昆仑通态变量同步助手.cmd` | 停止本目录启动的默认端口引擎。请先等任务完成，再从托盘退出桌面端 |
 
-```powershell
-.\Verify-Bundle.ps1
-.\packaging\Doctor.ps1
-.\scripts\Start-PlcMcgsSync.ps1 -DryRun
-```
+`Verify-Bundle.ps1` 按 `bundle-manifest.json` 检查文件长度和 SHA-256，并核对必需模块、`LICENSE` 和 `THIRD_PARTY_NOTICES.md`。缺失、内容变化、清单外文件、重复记录或链接均会失败。加 `-Json` 可获得结构化结果。清单可检出内容变化，发布来源需另行核实。
 
-1. **校验发行包。** `Verify-Bundle.ps1` 按 `bundle-manifest.json` 检查每个文件的长度与 SHA-256，并核对必需的引擎源文件、根目录 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。缺失、内容变化、清单外文件、重复记录或链接均会失败。加 `-Json` 可获得结构化结果。清单可检出内容变化，不能证明发布者身份。
-2. **体检电脑。** `Doctor.ps1` 检查 Python 3.11+ 和内存 SQLite 查询、.NET 8 桌面运行时、.NET Framework 4.8、两端 Release 产物、技能和 Stu + Pro 整合包、V18 至 V21 PublicAPI、当前登录令牌的 Openness 本地组、McgsStu / McgsPro / iFA Evolution 路径以及 18765 端口。它只读本地文件、配置和 TCP 监听表，不连接博图或已运行的服务，也不执行安装或修复。
-3. **预览启动。** `-DryRun` 显示健康检查地址与启动计划，不连接端口、不启动进程。准备好后执行 `.\scripts\Start-PlcMcgsSync.ps1`，只需引擎时加 `-EngineOnly`，直接进入托盘时加 `-Minimized`。引擎和桌面端共用 `-Port` 指定的端口，默认 18765。退出托盘后，使用 `.\scripts\Stop-PlcMcgsSync.ps1` 停止本目录启动的引擎。自定义端口时，停止命令也要传入同一端口。日常操作详见[根说明](../README.md)。
-
-本机默认使用 `127.0.0.1:18765`，日常启动无需手填接口地址或额外授权参数。需要隔离预览时，可选用空闲端口，例如 18766。预期桌面参数为 `--port 18766 --minimized`。体检工具仍只读检查默认端口的监听状态。
+默认服务地址为 `127.0.0.1:18765`。命令行启动可用 `-Minimized` 直接进入托盘，或用 `-EngineOnly` 仅启动引擎。使用自定义端口时，停止命令要传入同一端口。以下命令只预览参数，不连接端口、不启动进程。
 
 ```powershell
 .\scripts\Start-PlcMcgsSync.ps1 -DryRun -Port 18766 -Minimized
@@ -76,7 +75,7 @@ $env:MCGS_ENGINEERING_ROOT = (Resolve-Path -LiteralPath '.\bridges\mcgs-engineer
 
 首次博图查找或导出会按需启动常驻采集器 `daemon`，同一工程可复用连接。请保留定版采集器和配置文件，首次连接仍须核对 Openness 授权。Stu 客户端和 S7Plus G2 符号转换复用各自的常驻 Worker，减少重复启动开销。Stu 请求串行执行，工作进程超时或通信失败后不自动重放写入。Jet 直读在校验后的副本中读取设备与实时库，按需扩展到引用检查。写入前仍核对完整前像。XML、解析结果与 S7Plus 符号缓存按来源和指纹复用，缓存与台账不随包分发。
 
-源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 777 项 Python 测试，报告将实际通过与按环境跳过的数量分列。Release SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
+源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 796 项 Python 测试，常规隔离环境下 755 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,319 项断言，UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
 
 ### 如何读体检结果
 
@@ -88,17 +87,19 @@ $env:MCGS_ENGINEERING_ROOT = (Resolve-Path -LiteralPath '.\bridges\mcgs-engineer
 
 出现 FAIL 时退出码为 1，仅有 OK 或 WARN 时为 0。体检只读核对磁盘和本机环境，写入前仍须确认当前会话实际加载的引擎及其能力。
 
-- **找不到解析脚本。** 首先检查 `MCGS_ENGINEERING_ROOT`，再核对已有的本机安装和仓内 `bridges/mcgs-engineering/`。所选根目录应直接包含 `scripts/`。显式指定目录时不会自动改用其他版本。便携包内没有这棵源码树。
-- **只有桥接源码。** 缺少外部整合包时体检会提醒。解析脚本就绪不能证明在线写入可用。工程操作需要自行准备获授权的软件、匹配的设备驱动和数据库访问组件。Stu 在线删除和替换要求已验证的 v2 引擎。使用已安装的 Codex 或 Gemini 桥接指针时，两端还须与当前发行版一致。
-- **Pro ABI 和模板。** 在线适配所需的版本参考资料及运行文件、用于新建工程和部分离线测试的 `blank-project*.json` 模板都不随源码或便携包分发。请按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)准备相应的本机材料。资料不完整时不要执行写入。
+- **运行时。** 绿色版应识别到 `runtime\python\python.exe`、内存 SQLite 查询、自包含 .NET 8 桌面运行时和内置 Stu / Pro 业务组件。轻量包则需本机 Python 3.11+、.NET 8 Windows Desktop Runtime 和配套桥接目录。WindowsApps 商店别名不能代替 Python 解释器。
+- **找不到解析脚本。** 显式配置与 `MCGS_ENGINEERING_ROOT` 优先于内置桥接。默认使用包内 `bridges/mcgs-engineering/`，`turnkey-location.json` 通过相对路径指向 `bundle/`。若内置文件缺失或损坏，请完整重新解压。仅在无内置包时才查找本机安装和源码目录。解析脚本就绪不能证明在线写入可用。
+- **原厂条件。** 体检另查 .NET Framework 4.8、采集器、V18 至 V21 PublicAPI、Openness 本地组、McgsStu / McgsPro / iFA Evolution 目录与 18765 端口的监听表，不连接博图或已运行的服务。使用前请核对相应授权、驱动和数据库访问组件。
+- **Pro ABI 和模板。** 绿色版提供匹配的 ABI 参考资料和运行文件。源码包独立构建时，须按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)另备资料。新建工程和部分离线测试需要的 `blank-project*.json` 模板不随包分发。
 
 | 本版配套文件 | SHA-256 |
 | --- | --- |
-| 便携包 `TiaOpennessCollector.exe` | `9705BD959DE63CD783867ED2876080482764450B8A424AD67C3A993C9C74D09E` |
-| 便携包 `PlcMcgsSync.App.exe` | `FA08383A34641469C4E59A8430AF971274E6B7160D12CAC7D44F07F98E30A9A3` |
-| 便携包 `PlcMcgsSync.App.dll` | `60EBA3C3C91625FA80B8A59A7E64E0651CD8CE888C68E695978CCF85E6D92540` |
-| 外部技能 `McgsStuBusinessEngine.dll` | `29a367732df11cf2ec843023c289e7d8ee16247f019e5cc69b79b2bf71584f8c` |
-| 外部技能 `McgsEngineering.Portable.dll` | `e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83` |
+| 两种包 `TiaOpennessCollector.exe` | `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A` |
+| 两种包 `PlcMcgsSync.App.exe` | `F18F4971C05FB8A7E934F6458BCE461750E8CFF495E518E851303BFA52AC67B3` |
+| 标准 Release 与轻量包 `PlcMcgsSync.App.dll` | `45D95274166163D41F9D37734A7AC046213899171328086031A71845ECBA443E` |
+| 自包含绿色版 `PlcMcgsSync.App.dll` | `ADD49A3A7B4AFF241C2D2847196A1E8CB3339CB6A2D70DD085EC242477DB9098` |
+| 绿色版 `McgsStuBusinessEngine.dll` | `29a367732df11cf2ec843023c289e7d8ee16247f019e5cc69b79b2bf71584f8c` |
+| 绿色版 `McgsEngineering.Portable.dll` | `e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83` |
 
 ```powershell
 .\packaging\Doctor.ps1 -Json
@@ -134,27 +135,46 @@ $testDir = Join-Path $env:TEMP ('PlcMcgsSync-links-' + [guid]::NewGuid().ToStrin
 
 ## 从源码构建发行包
 
-以下工具仅随源码提供。按[从源码构建](../README.md#从源码构建)准备标准 Release 输出，在源码根目录执行。打包期间不要更新源码和 Release 文件。
+以下工具仅随源码提供。按[从源码构建](../README.md#从源码构建)准备标准 Release 输出，在源码根目录执行。两种模式都核验[定版摘要](#如何读体检结果)、71 个引擎源文件和两份协议说明，并将 `packaging/launchers/` 下四个 CMD 复制到包根目录。两种模式都不会重编采集器。摘要不符或采集器目录混入 Siemens DLL 时停止。
+
+### 正式绿色版
+
+构建机使用 PowerShell 7、.NET SDK 和配套的 x64 .NET 8.0.21 桌面运行时。准备独立的只读资产目录，通过 `-BridgeStagingDir` 指定。下面以系统临时目录中的 `PlcMcgsSync-OOB` 为例，路径可替换。
 
 ```powershell
+$assets = Join-Path $env:TEMP 'PlcMcgsSync-OOB'
 $out = '.\dist\mcgs-var-sync-assistant-v0.1.0-win-x64-portable'
-.\packaging\Build-PortableBundle.ps1 -OutDir $out -Zip
+.\packaging\Build-PortableBundle.ps1 -Standalone -BridgeStagingDir $assets -OutDir $out -Zip
 .\packaging\Verify-Bundle.ps1 -BundleRoot $out
+pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 ```
 
-默认输出到 `%TEMP%\PlcMcgsSync-Portable`，`-Zip` 在同级生成同名 ZIP 并报告 ZIP 哈希。使用 `-Force` 可替换通过完整性检查的旧包。含运行数据的目录请保留，改用新的输出位置。为避免将旧 ZIP 误认为新包，更新已有压缩包时请再次指定 `-Zip`。
+| 资产目录下的路径 | 本版需要的输入 |
+| --- | --- |
+| `runtime/python/` | Python 3.14.7 嵌入式发行版、Capstone 5.0.9、Pillow 13.0.0 及各自许可证。包内 `python314._pth` 使用相对路径加载项目根目录与桥接脚本 |
+| `bundle/engine/` | 自研共享桥和 Stu / Pro 业务组件，共 5 个二进制文件与 3 份原始清单。请保持文件内容不变 |
+| `pro-assets/` | `abi-adapter/catalogs/` 中的 `reference.json.gz`、`source-addresses.json`，以及 `delivery/source/` 中的 `source-and-dependency-manifest.json` 和 `artifacts/` 下 161 份配套文件 |
 
-构建器只复制现有产物，不调用编译器。定版文件的 SHA-256 见[体检说明](#如何读体检结果)。本地重编产物可能与定版哈希不同，哈希不符或采集器目录混入 Siemens DLL 时会停止。发行包保留采集器及配置、WPF 运行文件、引擎 Python 源文件和 `G2SymbolProbe.cs` 探针源码、启停脚本、体检和快捷方式工具、独立校验脚本、必需清单、根说明、本说明、架构文档、AGPL-3.0 全文及第三方说明。桥接源码、构建与测试脚本、调试符号、缓存、工程快照、运行状态和数据库不入便携包。
+绿色版在独立目录中离线发布 `win-x64` 自包含桌面端，不覆盖工作区的 `bin/Release/`。包内桌面目录共 465 个文件，含 4 个应用文件、459 个运行时文件和 2 份许可说明。桥接目录合并仓内 485 个文件和上述配套资产，生成 `bundle/bundle.json`、`turnkey-location.json`，共 657 个文件。仓内已有的两份 Pro 清单与资产目录中的配套版本须一致。以上外部发布资产不进入源码包。
 
-### 桌面端取自哪个目录
+`Test-StandaloneBundle.ps1` 从 ZIP 开始验收。在带中文及空格的新目录解压，隔离用户目录，从 `PATH` 移除系统 Python、PowerShell 7 和 .NET。用 Windows PowerShell 5.1 体检，核对内置桥接和运行时，再用内置 Python 在临时端口启动引擎，核对健康、驱动与只读扫描结果。结束时停止该实例并清理目录。该测试不启动桌面应用，不验证真实编辑器的在线写入。
 
-构建器固定使用 `app/PlcMcgsSync.App/bin/Release/net8.0-windows/`，仅复制 `PlcMcgsSync.App.exe`、`PlcMcgsSync.App.dll`、`PlcMcgsSync.App.deps.json` 和 `PlcMcgsSync.App.runtimeconfig.json`。预检要求文件齐全、非空、目录及文件无重解析点，且配置匹配 .NET 8 桌面运行时。缺件会停止打包。构建器不会搜索 `bin/TrackR/`、Debug 或其他临时构建目录，也不会自动重编或切换版本。
+### 轻量包
+
+不传 `-Standalone` 时仅复制定版文件，适合开发和快速回归。桌面端从 `app/PlcMcgsSync.App/bin/Release/net8.0-windows/` 取 EXE、DLL、`deps.json` 和 `runtimeconfig.json`。需另备系统 Python、.NET 8 Windows Desktop Runtime 和匹配的桥接组件。
+
+```powershell
+.\packaging\Build-PortableBundle.ps1 -OutDir .\dist\light -Zip
+.\packaging\Verify-Bundle.ps1 -BundleRoot .\dist\light
+```
+
+默认输出到 `%TEMP%\PlcMcgsSync-Portable`，`-Zip` 在同级生成同名 ZIP 并报告摘要。使用 `-Force` 可替换通过完整性检查的旧包。含运行数据的目录请保留，改用新的输出位置。更新已有压缩包时请再次指定 `-Zip`。
 
 标准 Release 与包内的桌面端 EXE、DLL 都要核对定版哈希。DLL 还要检查「窗口置顶」、`Topmost`、`always_on_top`、「系统消息提醒」「弹出系统消息」、`system_notifications_enabled` 和 `ui-settings.json`。其他检查覆盖 CPU 和设备查找、驱动查询、执行状态标记，以及「识别已有变量」「仅对比查看」「立即同步」「同步记录与恢复」等中文文案。静态检查通过后，实际窗口层叠、托盘交互和弹窗显示仍需另行验收。
 
 ### 引擎必需清单
 
-构建器、便携自检、独立校验和体检共用 [Portable-Requirements.psd1](Portable-Requirements.psd1)。本版 `RequiredEngineModules` 共 71 项，含 70 份 Python 源文件和 `engine/adapters/hmi/G2SymbolProbe.cs`。新增的 `engine/bridge_paths.py` 负责查找外部桥接和驱动目录。构建前逐项检查，缺失时列出路径并停止。构建器与独立校验脚本也会拦截未列入必需清单的引擎源码，即使其哈希与发行清单一致。新增依赖时请同步更新必需清单，再运行双版本自检。
+构建器、便携自检、独立校验和体检共用 [Portable-Requirements.psd1](Portable-Requirements.psd1)。本版 `RequiredEngineModules` 共 71 项，含 70 份 Python 源文件和 `engine/adapters/hmi/G2SymbolProbe.cs`。`engine/bridge_paths.py` 负责查找内置或外部桥接和驱动目录。构建前逐项检查，缺失时列出路径并停止。构建器与独立校验脚本也会拦截未列入必需清单的引擎源码，即使其哈希与发行清单一致。新增依赖时请同步更新必需清单，再运行双版本自检。
 
 | 本版能力 | 相关必需模块举例 |
 | --- | --- |
@@ -164,7 +184,7 @@ $out = '.\dist\mcgs-var-sync-assistant-v0.1.0-win-x64-portable'
 | 清洁关闭与文件等价核验 | `stu_lifecycle.py`、`stu_equivalence.py`、`jet_inventory.py` |
 | 常驻进程与同步提速 | `tia_daemon.py`、`g2_daemon.py`、`stu_daemon.py`、`stu_python.py`、`stu_fast_sync.py`、`tool_runner.py`、`parallel_scan.py`、`sync_trace.py` |
 
-清单中的 `generatedUtc` 记录 UTC 打包时间，`fileCount` 与 `totalBytes` 统计被校验的文件，`files` 逐项记录相对路径、字节数与 SHA-256。校验脚本本身也在清单内。清单不计算自身，本版 `fileCount` 为 88，ZIP 内另有 `bundle-manifest.json`，合计 89 个文件。
+`bundle-manifest.json` 的 `generatedUtc` 记录 UTC 打包时间，`fileCount` 与 `totalBytes` 统计被校验的文件，`files` 逐项记录相对路径、字节数与 SHA-256。清单计入校验脚本，排除清单自身。轻量包登记 92 个文件，绿色版登记 1,431 个文件，两个 ZIP 各另含一份清单。绿色版还按相对路径和逐文件摘要核对 `DesktopTree`、`PythonTree`、`BridgeTree` 三份目录摘要，分别覆盖 465、221、657 个文件。
 
 ### 双版本无头回归
 
@@ -173,7 +193,7 @@ pwsh.exe -NoProfile -NonInteractive -File .\packaging\Test-PortableBundle.ps1
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\packaging\Test-PortableBundle.ps1
 ```
 
-自检在隔离临时目录验证体检报告、打包和覆盖、解压、排除规则、同长度改动识别、启动预览与便携目录体检。解压后逐个核对四个桌面端文件与标准 Release 的 SHA-256，并复核两份 DLL 的接口和中文文案。
+轻量包自检在隔离临时目录验证体检报告、打包和覆盖、解压、排除规则、同长度改动识别、启动预览与便携目录体检。解压后逐个核对四个桌面端文件与标准 Release 的 SHA-256，并复核两份 DLL 的接口和中文文案。
 
 缺件回归逐一移除 71 个源文件，构建器应在生成目录或 ZIP 前拦截每个缺件（`MissingModulesRejected=71`）。即便同时从发行清单里删除对应记录，独立校验也应逐项发现遗漏（`ManifestOmissionsRejected=71`）。
 

@@ -12,7 +12,9 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import stat
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -111,11 +113,161 @@ def _inside(root, relative):
     return target
 
 
-def _bundle_metadata(root):
-    root = Path(root).expanduser().resolve()
-    metadata = _read(root / 'bundle.json')
+# The ZIP uses a small, pinned distribution. Its pointer must never redirect
+# discovery to an unrelated installation if validation of the local files fails.
+_PORTABLE_RELEASE = '1214pros7plus_online_delete_v2'
+_STU_SHA = '29a367732df11cf2ec843023c289e7d8ee16247f019e5cc69b79b2bf71584f8c'
+_STU_SOURCE = '03640e3217d160c086e218867df74c970d10bac7b0ec0684cc166da863ce9477'
+_PRO_SHA = 'e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83'
+_PRO_INPUTS = {
+    'source_manifest_sha256': ('delivery/source/source-and-dependency-manifest.json',
+                               'a105299430a3d350425bf3d8362931eedf55c655c93e40e2bdf140a5dd7d7940'),
+    'source_catalog_sha256': ('abi-adapter/catalogs/source-addresses.json',
+                              '0dfea2aa4af384b247ed3c0c253d03d0c98b550d43527e5fefca0f51720ae75a'),
+}
+_BRIDGE_FILES = {
+    'McgsPortableAttach_v6.exe': 'ba5c1d2a9c9a04f1d137585fcc243cd59df246c0b1c918eeda22f1a2ecc32851',
+    'McgsPortableBridge_v6.dll': '28ab638d102fe2bb01690f447f1acecef261336d386ab873ae22afe02e8b1e87',
+    'McgsPortableHook_v6.dll': 'd2936201b9af976d2b9679f5dd1d2f8ea9c34dc63a6a135c91483da9f787c08b',
+}
+_MANIFESTS = {
+    'engine/bridge/portable-bridge-manifest.json': 'a7a11f6144d85ac0d03cae1dcca3e7a8dc62cabd26b29f28632f35954164011c',
+    'engine/business/portable-engine-manifest.json': '722c4ed7aa191926756ce113ff27dbf95af5670b59551b70933aeac5492d5987',
+    'engine/business/stu/stu-engine-manifest.json': 'a5ea876cfc126ed2c0de32560e39bce691d42885d3db158896d4165c09152d8f',
+}
+
+
+def is_portable(info):
+    return info.get('portable') is True
+
+
+def _plain(path, *, directory=False):
+    """Check the lexical path *before* resolve can hide a junction."""
+    path = Path(path).absolute()
+    if str(path).startswith(('\\\\', '//')) or '..' in path.parts or ':' in str(path)[len(path.drive):]:
+        raise ValueError('Expected a local bundle path')
+    for component in (*reversed(path.parents), path):
+        entry = component.lstat()
+        if stat.S_ISLNK(entry.st_mode) or getattr(entry, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('Bundle path contains a link or junction')
+    if not (stat.S_ISDIR if directory else stat.S_ISREG)(entry.st_mode):
+        raise ValueError('Unexpected bundle component type')
+    return path.resolve(strict=True)
+
+
+def pointer_root(pointer_file, value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('Expected a non-empty bundle_root')
+    if Path(value).is_absolute():
+        return _plain(value, directory=True)
+    parts = _relative(value.replace('\\', '/'))
+    skill = _plain(pointer_file).parent
+    root = _plain(skill.joinpath(*parts), directory=True)
+    if root == skill or not root.is_relative_to(skill):
+        raise ValueError('Portable bundle must be inside the pointer directory')
+    return root
+
+
+def skill_directory(root, info):
+    if not is_portable(info):
+        return _inside(root, info['skill_directory'])
+    root = _plain(root, directory=True)
+    for parent in root.parents:
+        pointer = parent / 'turnkey-location.json'
+        if os.path.lexists(pointer):
+            if pointer_root(pointer, _read(_plain(pointer))['bundle_root']) == root:
+                return parent
+            break
+    raise ValueError('Missing or mismatched portable skill pointer')
+
+
+def python_executable(root, info):
+    if not is_portable(info):
+        return _inside(root, info['python'])
+    # The launcher selects the outer embedded interpreter. Keep its isolated
+    # module search path and never look up a different Python on PATH.
+    return Path(sys.executable).resolve(strict=True)
+
+
+def powershell_executable(root, info):
+    if not is_portable(info):
+        return _inside(root, info['powershell'])
+    if os.environ.get('MCGS_PWSH'):
+        return Path(os.environ['MCGS_PWSH'])
+    for name in ('pwsh.exe', 'pwsh', 'powershell.exe'):
+        found = shutil.which(name)
+        if found:
+            return Path(found).resolve()
+    if os.environ.get('SystemRoot'):
+        system = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        if system.is_file():
+            return system
+    raise ValueError('Windows PowerShell or PowerShell 7 is required for the ACE tools')
+
+
+def _verify_portable(root, info, skill=None):
+    if (info['release'] != _PORTABLE_RELEASE or info['bridge_artifacts'] != 'engine/bridge'
+            or info['business_engine'] != 'engine/business/McgsEngineering.Portable.dll'
+            or info['business_engines'] != {'stu': 'engine/business/stu/McgsStuBusinessEngine.dll'}
+            or info.get('products', []) != []):
+        raise ValueError('Unknown portable release or component layout')
+    skill = skill_directory(root, info) if skill is None else _plain(skill, directory=True)
+    pointer = skill / 'turnkey-location.json'
+    location = _read(_plain(pointer))
+    if (pointer_root(pointer, location['bundle_root']) != root
+            or type(location['schema']) is not int or location['schema'] != 1
+            or location.get('receiver_compilation_required', False) is not False
+            or location['release'] != _PORTABLE_RELEASE or location['stu_engine_sha256'] != _STU_SHA
+            or location['stu_engine_source_sha256'] != _STU_SOURCE
+            or location['packaged_engine_sha256'] != _PRO_SHA):
+        raise ValueError('Portable delivery pointer does not match this release')
+
+    for relative, digest in _MANIFESTS.items():
+        if _sha(_plain(root / relative)) != digest:
+            raise ValueError('Portable manifest checksum mismatch: ' + relative)
+    bridge = root / 'engine/bridge'
+    inventory = _read(_plain(bridge / 'portable-bridge-manifest.json'))
+    identity = inventory['identity']
+    if (inventory['contract'] != 'mcgs-portable-bridge/v6'
+            or identity['release'] != inventory['contract']
+            or [identity[k] for k in ('client_file', 'bridge_file', 'hook_file')] != list(_BRIDGE_FILES)
+            or len(inventory['artifacts']) != len(_BRIDGE_FILES)
+            or {row['file']: row['sha256'] for row in inventory['artifacts']} != _BRIDGE_FILES):
+        raise ValueError('Invalid portable transport manifest')
+    for name, digest in _BRIDGE_FILES.items():
+        if _sha(_plain(bridge / name)) != digest:
+            raise ValueError('Portable transport checksum mismatch: ' + name)
+
+    pro = _plain(root / info['business_engine'])
+    manifest = _read(_plain(pro.parent / 'portable-engine-manifest.json'))
+    if (manifest['schema'] != 'mcgs-portable-engine-release/v1' or manifest['file'] != pro.name
+            or manifest['sha256'] != _PRO_SHA or _sha(pro) != _PRO_SHA):
+        raise ValueError('Pro portable engine checksum mismatch')
+    for key, (relative, digest) in _PRO_INPUTS.items():
+        if (location['source_contract'][key] != digest or manifest[key] != digest
+                or _sha(_plain(skill / 'assets/pro-native-bridge' / relative)) != digest):
+            raise ValueError('Pro source contract mismatch: ' + key)
+
+    stu = _plain(root / info['business_engines']['stu'])
+    release = _read(_plain(stu.parent / 'stu-engine-manifest.json'))
+    inputs = sorted((row['file'], row['sha256']) for row in release['sources'])
+    encoded = json.dumps(inputs, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if release['sha256'] != _STU_SHA or hashlib.sha256(encoded).hexdigest() != _STU_SOURCE:
+        raise ValueError('Stu portable engine or source manifest mismatch')
+    verify_stu_engine(root, info, skill_root=skill)
+    if stu_engine_source_sha256(skill) != _STU_SOURCE:
+        raise ValueError('The portable Stu source tree does not match its release')
+
+
+def _bundle_metadata(root, *, skill_root=None):
+    root = Path(root).expanduser()
+    metadata = _read(_plain(root / 'bundle.json'))
+    root = root.resolve()
     if metadata.get('schema') != SCHEMA:
         raise ValueError('Unknown complete bundle schema')
+    if is_portable(metadata):
+        _verify_portable(root, metadata, skill_root)
+        return root, metadata
     for key in ('python', 'powershell', 'business_engine', 'choice_helper', 'bridge_artifacts', 'skill_directory'):
         path = _inside(root, metadata[key])
         expected = path.is_dir() if key in ('bridge_artifacts', 'skill_directory') else path.is_file()
@@ -144,12 +296,14 @@ def verify_stu_engine(root, metadata, *, skill_root=None):
     if (manifest.get('family') != 'stu' or manifest.get('file') != engine.name
             or _sha(engine) != manifest.get('sha256')):
         raise ValueError('Stu engine differs from its own publisher manifest')
-    skill = Path(skill_root) if skill_root is not None else _inside(root, metadata['skill_directory'])
+    skill = Path(skill_root) if skill_root is not None else skill_directory(root, metadata)
     sources = manifest.get('sources')
     if not isinstance(sources, list) or not sources:
         raise ValueError('Stu engine source evidence is missing')
     for row in sources:
-        if _sha(_inside(skill, row['file'])) != row['sha256']:
+        path = (_plain(skill.joinpath(*_relative(row['file']))) if is_portable(metadata)
+                else _inside(skill, row['file']))
+        if _sha(path) != row['sha256']:
             raise ValueError('The bundled Stu engine was built from different source: ' + row['file'])
     return engine
 
@@ -170,6 +324,19 @@ def stu_engine_source_sha256(skill_root):
 def verify_complete(root):
     """Full file verification after extraction; never executes a packaged EXE."""
     root, metadata = _bundle_metadata(root)
+    if is_portable(metadata):
+        expected = {'bundle.json', *_MANIFESTS,
+                    metadata['business_engine'], metadata['business_engines']['stu'],
+                    *('engine/bridge/' + name for name in _BRIDGE_FILES)}
+        actual = set()
+        for path in root.rglob('*'):
+            directory = path.is_dir()
+            _plain(path, directory=directory)
+            if not directory:
+                actual.add(path.relative_to(root).as_posix())
+        if actual != expected:
+            raise ValueError('Portable bundle contains unexpected files')
+        return root, metadata
     listing = _read(root / 'bundle-files.json')
     seen = set()
     for row in listing['files']:
@@ -201,14 +368,14 @@ def _candidate_paths(skill_root, cache):
     pointer = skill / 'turnkey-location.json'
     if pointer.is_file():
         try:
-            values.append(('skill_pointer', Path(_read(pointer)['bundle_root'])))
+            values.append(('skill_pointer', pointer_root(pointer, _read(_plain(pointer))['bundle_root'])))
         except (OSError, ValueError, KeyError, TypeError):
             pass
     values.extend([('skill_directory', skill), ('adjacent_directory', skill.parent)])
     pointer = cache / 'current.json'
     if pointer.is_file():
         try:
-            values.append(('shared_cache', Path(_read(pointer)['bundle_root'])))
+            values.append(('shared_cache', pointer_root(pointer, _read(_plain(pointer))['bundle_root'])))
         except (OSError, ValueError, KeyError, TypeError):
             pass
     seen = set()
@@ -220,11 +387,28 @@ def _candidate_paths(skill_root, cache):
 
 
 def resolve(skill_root, explicit_root=None, allow_download=False, cache_dir=None):
+    # A self-contained ZIP is authoritative, even when the host happens to
+    # have a different global installation, environment hint or download cache.
+    pointer = Path(skill_root).expanduser() / 'turnkey-location.json'
+    if not os.path.lexists(pointer) and (pointer.parent / 'bundle/bundle.json').is_file():
+        raise BundleUnavailable('The portable distribution has no location pointer')
+    if os.path.lexists(pointer):
+        try:
+            value = _read(_plain(pointer))['bundle_root']
+            if not isinstance(value, str) or not value:
+                raise ValueError('Invalid bundle_root')
+            if not Path(value).is_absolute():
+                selected = pointer_root(pointer, value)
+                if explicit_root is not None and _plain(explicit_root, directory=True) != selected:
+                    raise ValueError('Explicit bundle differs from the local portable pointer')
+                return _bundle_metadata(selected, skill_root=pointer.parent)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise BundleUnavailable('Invalid local bundle pointer or portable release', detail=str(error)) from error
     cache = Path(cache_dir).expanduser().resolve() if cache_dir else default_cache().resolve()
     if explicit_root is not None:
         try:
             result = _bundle_metadata(explicit_root)
-            if allow_download:
+            if allow_download and not is_portable(result[1]):
                 _remember(*result, cache)
             return result
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -234,7 +418,7 @@ def resolve(skill_root, explicit_root=None, allow_download=False, cache_dir=None
     for origin, root in _candidate_paths(skill_root, cache):
         try:
             result = _bundle_metadata(root)
-            if allow_download:
+            if allow_download and not is_portable(result[1]):
                 _remember(*result, cache)
             return result
         except (OSError, ValueError, KeyError, TypeError) as error:

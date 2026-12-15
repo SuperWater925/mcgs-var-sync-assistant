@@ -24,7 +24,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from engine.bridge_paths import bridge_root, driver_directory
-from engine.adapters.hmi.tool_runner import run_json as _run
+from engine.adapters.hmi.tool_runner import bridge_command, run_json as _run
 from engine.adapters.hmi.native_aliases import check_online_budget, check_selection, exact_s7_plan
 from engine.adapters.hmi.stu_bindings import binding_matches, freetag_validation, status_id
 
@@ -70,8 +70,7 @@ def _path(value):
 
 
 def _ps(work, *args):
-    return _run([os.environ.get("MCGS_PWSH") or "pwsh", "-NonInteractive", "-NoProfile",
-                 "-File", _skill_root() / "run.ps1", *args], cwd=work)
+    return _run([*bridge_command(_skill_root()), *args], cwd=work)
 
 
 def _skill_root():

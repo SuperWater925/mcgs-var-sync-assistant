@@ -22,7 +22,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from engine.bridge_paths import bridge_root
-from engine.adapters.hmi.tool_runner import run_json as _run
+from engine.adapters.hmi.tool_runner import bridge_command as _ps, run_json as _run
 from engine.adapters.hmi.stu_bindings import binding_matches, freetag_validation, status_id
 from engine.core.comments import checked_comment, normalize_comment
 
@@ -42,11 +42,6 @@ def _require(value, message):
 def _sha(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _ps(skill):
-    return [os.environ.get("MCGS_PWSH") or "pwsh", "-NoLogo", "-NonInteractive", "-NoProfile",
-            "-File", str(skill / "run.ps1")]
 
 
 def _symbol(name):

@@ -45,7 +45,7 @@ def matches(root, info, wanted, helper):
                 or helper._sha(engine) != release['sha256']):
             return False
         if STU_CONTRACT in wanted:
-            skill = helper._inside(root, info['skill_directory'])
+            skill = helper.skill_directory(root, info)
             return (helper.stu_engine_source_sha256(skill) == wanted[STU_CONTRACT]
                     and helper.verify_stu_engine(root, info, skill_root=skill) is not None)
         return True
@@ -160,9 +160,14 @@ def _apply(skill, base, extracted, output, helper):
 
 def ensure_matching(skill, base, info, helper, allow_download=True, cache_dir=None, *, family='pro'):
     wanted = source_contract(skill, helper, family=family)
-    cache = Path(cache_dir).expanduser().resolve() if cache_dir else helper.default_cache().resolve()
     if matches(base, info, wanted, helper):
         return base, info
+    if helper.is_portable(info):
+        # Never let a damaged portable release select an unrelated installed
+        # bundle, write a global cache pointer or fetch an unrequested update.
+        raise helper.BundleUnavailable('便携桥接组件与源码清单不匹配，请重新解压完整发行包。',
+            status='portable_release_mismatch', family=family, download_performed=False)
+    cache = Path(cache_dir).expanduser().resolve() if cache_dir else helper.default_cache().resolve()
     cache.mkdir(parents=True, exist_ok=True)
     # An already upgraded body wins over a stale installed-skill pointer.
     candidates = [path for _, path in helper._candidate_paths(skill, cache)]
@@ -171,7 +176,7 @@ def ensure_matching(skill, base, info, helper, allow_download=True, cache_dir=No
     for candidate in candidates:
         try:
             root, metadata = helper._bundle_metadata(candidate)
-            if matches(root, metadata, wanted, helper):
+            if not helper.is_portable(metadata) and matches(root, metadata, wanted, helper):
                 helper._remember(root, metadata, cache)
                 return root, metadata
         except (OSError, ValueError, KeyError, TypeError):

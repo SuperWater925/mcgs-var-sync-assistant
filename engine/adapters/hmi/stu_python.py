@@ -9,6 +9,16 @@ import sys
 from pathlib import Path
 
 
+def dispatcher(script) -> Path:
+    """The hot client only needs a stable file identifying its script tree."""
+    marker = Path(script)
+    if marker.name == "run.ps1" and not os.path.lexists(marker):
+        from engine.bridge_paths import portable_bundle
+        if portable_bundle(marker.parent) is not None:
+            marker = marker.with_name("turnkey-location.json")
+    return marker.resolve(strict=True)
+
+
 def direct_argv(script, *args) -> list[str]:
     """Use the same client parser and arguments, without starting PowerShell."""
     args = [str(arg) for arg in args]
@@ -217,7 +227,7 @@ def _sync(client, key):
 def _main(script, *args):
     import importlib
     name, tail = _target(list(args))
-    scripts = Path(script).resolve(strict=True).parent / "scripts"
+    scripts = dispatcher(script).parent / "scripts"
     target = scripts / (name + ".py")
     if not target.is_file():
         raise FileNotFoundError(target)
@@ -234,6 +244,8 @@ def _main(script, *args):
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from engine.bridge_paths import portable_bundle
     from engine.adapters.hmi.stu_daemon import _DeliveryReader
+    portable_bundle(Path(sys.argv[1]).parent)
     sys.meta_path.insert(0, _DeliveryReader(Path(sys.argv[1]).resolve()))
     raise SystemExit(_main(*sys.argv[1:]))

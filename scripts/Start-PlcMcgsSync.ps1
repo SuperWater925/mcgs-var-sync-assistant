@@ -16,6 +16,16 @@ $prefix = Join-Path $state "engine.$Port"
 $app = Join-Path $root 'app\PlcMcgsSync.App\bin\Release\net8.0-windows\PlcMcgsSync.App.exe'
 $healthUrl = "http://127.0.0.1:$Port/api/health"
 
+function Resolve-EnginePython {
+    $embedded = Join-Path $root 'runtime\python\python.exe'
+    if ([IO.File]::Exists($embedded)) { return $embedded }
+    $system = Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\python\.exe$' } |
+        Select-Object -First 1
+    if (-not $system) { throw '未找到内置 Python 或 PATH 中可用的 Python 3.11+，已排除 WindowsApps 执行别名。' }
+    return $system.Source
+}
+
 function Test-EngineHealth {
     $request = [Net.WebRequest]::CreateHttp($healthUrl)
     $request.Proxy = $null
@@ -127,22 +137,27 @@ try {
         $result = [pscustomobject]@{ Started = $false; ProcessId = $null; Port = $Port }
     } else {
         if (-not $DryRun) { Assert-EnginePortFree }
-        $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+        $python = Resolve-EnginePython
         $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($python)
         if ($version.FileMajorPart -lt 3 -or ($version.FileMajorPart -eq 3 -and $version.FileMinorPart -lt 11)) {
             throw "需要 Python 3.11+，请检查 $python"
         }
         $skill = $env:MCGS_ENGINEERING_ROOT
         if (-not $skill) {
-            $installed = Join-Path $HOME '.codex\skills\mcgs-engineering'
+            # 与 engine.bridge_paths 一致，优先使用随包的相对指针，源码版兼容本机安装。
             $repoBridge = Join-Path $root 'bridges\mcgs-engineering'
-            $skill = if ([IO.Directory]::Exists("$installed\scripts") -or -not [IO.Directory]::Exists("$repoBridge\scripts")) {
-                $installed
-            } else { $repoBridge }
+            $skill = $repoBridge
+            if (-not [IO.File]::Exists("$repoBridge\turnkey-location.json") -and
+                -not [IO.File]::Exists("$repoBridge\bundle\bundle.json")) {
+                $installed = Join-Path $HOME '.codex\skills\mcgs-engineering'
+                if ([IO.Directory]::Exists("$installed\scripts") -or -not [IO.Directory]::Exists("$repoBridge\scripts")) {
+                    $skill = $installed
+                }
+            }
         }
         if (-not [IO.Path]::IsPathRooted($skill)) { $skill = Join-Path $root $skill }
         foreach ($file in @("$root\engine\cli.py", "$root\engine\bridge_paths.py", "$skill\scripts\tia_manifest_model.py", "$skill\scripts\plc_export_tia_tags.py")) {
-            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少引擎或解析依赖 $file。请检查 MCGS_ENGINEERING_ROOT 是否指向同版源码包的 bridges\mcgs-engineering。" }
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少引擎或解析依赖 $file。请重新完整解压绿色版，或检查 MCGS_ENGINEERING_ROOT 是否指向同版源码包的 bridges\mcgs-engineering。" }
         }
         $engineArgs = '-B -m engine.cli serve --port {0} --db "{1}"' -f $Port, $DbPath
         Write-Host "工作目录 $root"

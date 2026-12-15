@@ -11,15 +11,15 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $collectorDir = Join-Path $root 'collectors\TiaOpennessCollector'
 $collector = Join-Path $collectorDir 'bin\Release\net48\TiaOpennessCollector.exe'
-$collectorHash = '9705BD959DE63CD783867ED2876080482764450B8A424AD67C3A993C9C74D09E'
+$collectorHash = 'DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A'
 $selfTest = Join-Path $root 'app\PlcMcgsSync.SelfTest\bin\Release\net8.0-windows\PlcMcgsSync.SelfTest.exe'
 $uiCheck = Join-Path $root 'app\PlcMcgsSync.UiCheck\bin\Release\net8.0-windows\PlcMcgsSync.UiCheck.exe'
 $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
 if ($python -match '\\Microsoft\\WindowsApps\\python\.exe$') { throw '请使用已安装的 Python，不能使用商店别名。' }
 $app = Join-Path $root 'app\PlcMcgsSync.App\bin\Release\net8.0-windows\PlcMcgsSync.App.exe'
 $appDll = [IO.Path]::ChangeExtension($app, '.dll')
-$appExeHash = 'FA08383A34641469C4E59A8430AF971274E6B7160D12CAC7D44F07F98E30A9A3'
-$appHash = '60EBA3C3C91625FA80B8A59A7E64E0651CD8CE888C68E695978CCF85E6D92540'
+$appExeHash = 'F18F4971C05FB8A7E934F6458BCE461750E8CFF495E518E851303BFA52AC67B3'
+$appHash = '45D95274166163D41F9D37734A7AC046213899171328086031A71845ECBA443E'
 $rows = [Collections.Generic.List[object]]::new()
 $report = [ordered]@{
     startedUtc = [DateTime]::UtcNow.ToString('o')
@@ -463,6 +463,10 @@ Invoke-Check 'B 引擎单测' {
         'test_incomplete_override_never_leaks_into_a_different_release'
         'test_no_external_inputs_no_sample_or_collector_probe'
         'test_rebuild_once_only_for_transport_fault'
+        'test_tampered_executables_are_rejected'
+        'test_relocated_and_independent_of_cwd_and_cache'
+        'test_prepare_and_pro_sync_use_isolated_current_interpreter_without_path'
+        'test_verify_and_prepare_both_families_without_runtime_media_or_global_cache'
     )
     # 实物开关关闭时也必须执行 v2 混合批次、版本及编译 ID 防错检查。
     $v2Cases = @(
@@ -485,7 +489,7 @@ Invoke-Check 'B 引擎单测' {
     $evidence.tests = [int]$run.Groups[1].Value
     $evidence.skipped = [int]$ok.Groups[1].Value
     $evidence.passed = $evidence.tests - $evidence.skipped
-    if ($evidence.tests -lt 777 -or $evidence.passed -lt 736) {
+    if ($evidence.tests -lt 796 -or $evidence.passed -lt 755) {
         throw "测试发现不完整，共 $($evidence.tests) 项，实际通过 $($evidence.passed) 项。"
     }
     if ($evidence.skipped) {
@@ -585,7 +589,7 @@ if ($IncludePackaging) {
             $bundle.MissingModulesRejected -ne $bundle.RequiredEngineModules -or
             $bundle.ManifestOmissionsRejected -ne $bundle.RequiredEngineModules -or
             -not $bundle.AppReleaseMarkersVerified -or
-            -not $bundle.StandardReleaseVerified -or -not $bundle.EngineOnlyDryRun -or
+            -not $bundle.LaunchersVerified -or -not $bundle.StandardReleaseVerified -or -not $bundle.EngineOnlyDryRun -or
             -not $bundle.StartDryRun -or -not $bundle.TrayMinimized -or
             $bundle.ShortcutsReadBackAndRemoved -ne 2 -or -not $bundle.Cleaned) {
             throw '便携包校验、托盘参数或临时目录清理回执不完整。'

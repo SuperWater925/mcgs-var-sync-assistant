@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 from engine.core.errors import process_json
+from engine.bridge_paths import portable_bundle
 from . import auto_route
 from .mcgs_stu_bridge import _skill_root
 
@@ -73,17 +74,17 @@ def _release():
     from .s7_cache import _local
 
     skill = _skill_root()
-    installed = {Path.home() / ".codex/skills/mcgs-engineering",
-                 Path.home() / ".gemini/config/skills/mcgs-engineering"}
-    # A standalone source checkout has no editor skills. If either installed
-    # pointer exists, require both and the selected distribution to agree.
-    roots = {skill}
-    if skill in installed or any(os.path.lexists(p / "turnkey-location.json") for p in installed):
-        roots.update(installed)
     try:
+        portable = portable_bundle(skill)
+        roots = {skill}
+        if portable is None:
+            installed = {Path.home() / ".codex/skills/mcgs-engineering",
+                         Path.home() / ".gemini/config/skills/mcgs-engineering"}
+            if skill in installed or any(os.path.lexists(p / "turnkey-location.json") for p in installed):
+                roots.update(installed)
         pointers = [json.loads(_local(root / "turnkey-location.json").read_bytes()) for root in roots]
         pointer = pointers[0]
-        bundle = Path(pointer["bundle_root"])
+        bundle = portable or Path(pointer["bundle_root"])
         folder = bundle / "engine/business/stu"
         if (not bundle.is_absolute() or not all(p == pointer for p in pointers)
                 or pointer["schema"] != 1 or pointer["release"] != _RELEASE
