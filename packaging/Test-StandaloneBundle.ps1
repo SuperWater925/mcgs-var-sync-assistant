@@ -174,7 +174,9 @@ assert bridge_paths.bridge_root() == skill
 asset = skill / 'assets/pro-native-bridge'
 stage = asset / 'delivery/source'
 sys.path.insert(0, str(asset / 'portable-engine'))
-from portable_support import verified_source_files
+sys.path.insert(0, str(asset / 'bootstrap'))
+from portable_support import verified_source_files, declared_aliases
+from materialize import verified_engine_inputs
 
 # 禁止进程在校验时写出临时文件，即便随后会删除也要拦截。
 def forbid_write(event, args):
@@ -192,6 +194,21 @@ payload = verified_source_files(stage, manifest)
 sources = {k for k in payload if k.startswith('sources/')}
 artifacts = {k for k in payload if k.startswith('artifacts/')}
 assert (len(sources), len(artifacts), len(payload)) == (178, 161, 339)
+# 用预编译 DLL 的固定清单交叉验证公开资料，不连接或加载编辑器。
+engine_bytes = (skill / 'bundle/engine/business/McgsEngineering.Portable.dll').read_bytes()
+raw_manifest, checked, checked_files, _ = verified_engine_inputs(stage, engine_bytes, pro.PRO_LONG_ENGINE)
+assert payload == checked_files and manifest == checked
+original = json.loads(raw_manifest)
+changed = [(a, b) for a, b in zip(original['owned_artifacts'], checked['owned_artifacts'], strict=True) if a != b]
+assert len(changed) == 1
+before, after = changed[0]
+relative = before['task_relative_file']
+assert relative.endswith('/strategy-product-capability-static-proof-0001.json')
+assert declared_aliases(checked, {})[before['sha256']] == relative
+assert json.loads(payload['artifacts/' + relative])['local_official_help']['path'] == ''
+for row in checked['owned_artifacts']:
+    data = payload['artifacts/' + row['task_relative_file']]
+    assert hashlib.sha256(data).hexdigest() == row['sha256']
 assert not sources.intersection({'sources/NativeAbiTargetProfiles.cs', 'sources/NativeEngineeringDeliveryLayout.cs',
                                  'sources/NativePortableRuntime.cs'})
 with gzip.open(asset / 'abi-adapter/catalogs/reference.json.gz', 'rb') as stream:
@@ -215,7 +232,7 @@ else:
 print(json.dumps(dict(python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                       capstone=version("capstone"), capstoneModule=capstone.__version__, pillow=PIL.__version__, stuV2=stu.ENGINE_SHA256,
                       sources=len(sources), artifacts=len(artifacts), packVerified=len(payload),
-                      abiVerified=len(profiles), memoryOnly=True,
+                      abiVerified=len(profiles), publicProofVerified=True, memoryOnly=True,
                       pro512=pro.PRO_LONG_ENGINE, rejected514=True, isolated=True)))
 '@
 

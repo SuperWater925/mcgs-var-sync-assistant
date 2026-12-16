@@ -22,8 +22,10 @@ _COMPILE = "博图工程中的块或数据类型尚未编译，请在博图按 C
 _TIA_HINTS = {
     "PROJECT_UNSAVED": "博图工程存在未保存更改，请先在博图按 Ctrl+S 保存后再扫描同步。",
     "PROJECT_CHANGED": "采集期间博图工程已变化，请等待工程保存完成后重新扫描。",
-    "PROJECT_NOT_OPEN": ("未检测到博图已打开该工程（PROJECT_NOT_OPEN）。请打开工程后重试，"
-                         "或勾选允许无头只读探测，也可留空 CPU 名称自动识别。"),
+    "TIA_ACCESS_DENIED": ("无法访问博图进程（权限不足）。请右键「以管理员身份运行」启动同步助手，"
+                          "或以普通权限打开博图后重试。"),
+    "PROJECT_NOT_OPEN": ("未检测到博图已打开该工程。请先在博图中打开该工程，"
+                         "或勾选「未打开工程时，允许在后台只读打开」。"),
     "PROJECT_NOT_FOUND": "找不到博图工程文件，请核对绑定中的 PLC 工程路径。",
     "PROJECT_INCOMPLETE": "博图工程缺少 System/PEData.plf，请检查工程目录是否完整。",
     "PROJECT_MISMATCH": "博图打开的工程与绑定不一致，请核对工程路径后重新扫描。",
@@ -80,7 +82,25 @@ def _summary(line, exception):
     return line + ("，详情见引擎日志。" if path or cut else "")
 
 
-def _message(source, *, diagnostic=False, tia_code=None):
+def _not_open(open_projects):
+    # Only display paths explicitly reported by the collector. Its error text
+    # may also name the requested (closed) project or include stack frames.
+    from pathlib import PureWindowsPath, PurePosixPath
+    paths = {}
+    if isinstance(open_projects, list):
+        for path in open_projects:
+            if (isinstance(path, str) and not re.search(r"[\x00-\x1f\x7f\x85\u2028\u2029]", path)
+                    and (PureWindowsPath(path).is_absolute() or PurePosixPath(path).is_absolute())
+                    and re.search(r"\.ap\d+(?:_\d+)?$", path, re.I)):
+                paths.setdefault(path.casefold(), path)
+    if not paths:
+        return _TIA_HINTS["PROJECT_NOT_OPEN"]
+    actual = "、".join(paths[key] for key in sorted(paths))
+    return (f"未检测到博图已打开该工程。当前博图实际打开的是：{actual}；"
+            "请核对是否选错了同名副本，或勾选「未打开工程时，允许在后台只读打开」。")
+
+
+def _message(source, *, diagnostic=False, tia_code=None, open_projects=None):
     text = _ANSI.sub("", _text(source)).strip("\ufeff \t\r\n")
     if not text and not tia_code:
         return _GENERIC
@@ -93,6 +113,7 @@ def _message(source, *, diagnostic=False, tia_code=None):
             code = data.get("error_code")
             if not tia_code and isinstance(code, str) and (code in _TIA_HINTS or code in _TIA_DETAIL):
                 tia_code = code
+                open_projects = data.get("open_projects")
             text = next((data[k] for k in ("error", "message", "stderr", "detail")
                          if isinstance(data.get(k), str) and data[k].strip()), "")
             diagnostic = True
@@ -122,6 +143,8 @@ def _message(source, *, diagnostic=False, tia_code=None):
                 "已停止同步，请勿重复写入，请先核对上一次同步前的独立备份。")
     if legacy and not tia_code:
         tia_code, line = legacy[1], legacy[2] or ""
+    if tia_code == "PROJECT_NOT_OPEN":
+        return _not_open(open_projects)
     if tia_code in _TIA_HINTS:
         return _TIA_HINTS[tia_code]
     if (re.match(r"^PROJECT_UNSAVED(?:[:：]|$)", line) or
@@ -176,12 +199,12 @@ def report_error(error):
     return message
 
 
-def report_tia_error(command, code, detail, exit_code):
+def report_tia_error(command, code, detail, exit_code, *, open_projects=None):
     """Keep the collector's structured code authoritative, even with empty stderr."""
     _LOG.warning("TIA %s %s (exit=%s): %s", command, code, exit_code, _text(detail))
     if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code):
         code = f"退出码 {exit_code}"
-    return _message(detail, diagnostic=True, tia_code=code)
+    return _message(detail, diagnostic=True, tia_code=code, open_projects=open_projects)
 
 
 def subprocess_error(proc, *, stage="MCGS 工程工具"):

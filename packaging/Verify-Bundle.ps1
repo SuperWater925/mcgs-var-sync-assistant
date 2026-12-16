@@ -14,6 +14,7 @@ $errorsFound = [Collections.Generic.List[string]]::new()
 $expected = @{}
 $verified = 0
 $verifiedPython = 0
+$verifiedCollector = $null
 $longest = 'bundle-manifest.json'
 $standalone = $false
 $settingsVerified = $false
@@ -202,6 +203,7 @@ try {
                 }
                 $settingsVerified = $true
             }
+            if ($relative -ceq $collectorPath) { $verifiedCollector = $record.sha256.ToUpperInvariant() }
             $verified++
             if ($relative -cmatch '^engine/.+\.py$') { $verifiedPython++ }
         }
@@ -215,6 +217,7 @@ $result = [ordered]@{
     ok = $errorsFound.Count -eq 0
     verified = $verified
     verifiedPython = $verifiedPython
+    collectorSha256 = $verifiedCollector
     maxRelativeLength = $longest.Length
     longestRelativePath = $longest
     standalone = $standalone

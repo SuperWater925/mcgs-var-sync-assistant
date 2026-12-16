@@ -65,7 +65,7 @@ Invoke-CollectorCheck 'missing_output' @('export','--project','x.ap21') 'INVALID
 
 if ($Project) {
     $source = Get-Item -LiteralPath $Project
-    Assert-Result ($source.Extension -match '^\.ap(18|19|20|21)$') 'Expected .ap18 through .ap21'
+    Assert-Result ($source.Extension -match '^\.ap(14|15|15_1|1[6-9]|2[01])$') 'Expected V14 SP1 through V21'
     Assert-Result (-not ($run + '\').StartsWith($source.DirectoryName + '\',[StringComparison]::OrdinalIgnoreCase)) 'Overlapping paths'
     $summary.original_before = (Get-FileHash -LiteralPath $source.FullName).Hash
     $copy = Join-Path $run $source.Directory.Name

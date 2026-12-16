@@ -72,24 +72,24 @@ def inspect_plc_cpus(plc_project_path, *, plc_platform=None, allow_headless_open
 
     mode, note = "offline", ""
     before = None if directory else _sha256(path)
-    try:
-        if plc_platform == "tia_portal":
-            from .tia_portal import inspect_tia_cpus
-            mode, cpus, note = inspect_tia_cpus(path, allow_headless_open=allow_headless_open,
-                                                collector_path=collector_path, daemon=daemon)
-        elif plc_platform == "inovance_ifa":
-            from .inovance_ifa import inspect_ifa_cpus
-            cpus = inspect_ifa_cpus(path, plc_filter=filters)
-        elif plc_platform == "tabular_plc":
-            from .tabular_plc import inspect_tabular_cpus
-            cpus = inspect_tabular_cpus(path, plc_filter=filters)
-        else:
-            from .codesys_plcopen import inspect_codesys_cpus
-            cpus = inspect_codesys_cpus(path, plc_filter=filters)
-    finally:
-        _, current = _local_project(path)
-        if not os.path.samestat(identity, current) or (not directory and _sha256(path) != before):
-            raise ValueError("探测期间 PLC 工程已发生变化，请重新探测")
+    # A collector failure (including access denial) is already translated.
+    # Validate the file again before accepting results, never mask a failure.
+    if plc_platform == "tia_portal":
+        from .tia_portal import inspect_tia_cpus
+        mode, cpus, note = inspect_tia_cpus(path, allow_headless_open=allow_headless_open,
+                                            collector_path=collector_path, daemon=daemon)
+    elif plc_platform == "inovance_ifa":
+        from .inovance_ifa import inspect_ifa_cpus
+        cpus = inspect_ifa_cpus(path, plc_filter=filters)
+    elif plc_platform == "tabular_plc":
+        from .tabular_plc import inspect_tabular_cpus
+        cpus = inspect_tabular_cpus(path, plc_filter=filters)
+    else:
+        from .codesys_plcopen import inspect_codesys_cpus
+        cpus = inspect_codesys_cpus(path, plc_filter=filters)
+    _, current = _local_project(path)
+    if not os.path.samestat(identity, current) or (not directory and _sha256(path) != before):
+        raise ValueError("探测期间 PLC 工程已发生变化，请重新探测")
 
     if not cpus:
         note = note or "未识别到 CPU 或控制器，请检查工程与所选平台"

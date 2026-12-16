@@ -170,8 +170,44 @@ class CpuInspectionTests(unittest.TestCase):
             error = self.post(dict(plc_project_path=str(self.project)), 409)["error"]
         self.assertEqual(run.call_count, 1)
         self.assertNotIn("--allow-headless-open", run.call_args.args[0])
-        for hint in ("PROJECT_NOT_OPEN", "博图", "无头只读探测", "留空 CPU"):
+        for hint in ("请先在博图中打开", "未打开工程时，允许在后台只读打开"):
             self.assertIn(hint, error)
+        self.assertNotRegex(error, "PROJECT_NOT_OPEN|无头|留空 CPU|实际打开")
+
+    def test_permission_and_other_open_copies_are_translated_over_http(self):
+        self.start_server()
+        paths = [r"E:\B\Demo.ap15_1", r"E:\A\Demo.ap15_1", r"e:\b\demo.AP15_1", "", None]
+        for code, expected in (
+            ("TIA_ACCESS_DENIED", "无法访问博图进程（权限不足）。请右键「以管理员身份运行」启动同步助手，或以普通权限打开博图后重试。"),
+            ("PROJECT_NOT_OPEN", "未检测到博图已打开该工程。当前博图实际打开的是：" + paths[1] + "、" + paths[0] +
+             "；请核对是否选错了同名副本，或勾选「未打开工程时，允许在后台只读打开」。"),
+        ):
+            result = dict(ok=False, error_code=code, error="Closed", open_projects=paths)
+            with patch(RUN, return_value=self.completed(result)) as run:
+                self.assertEqual(self.post(dict(plc_project_path=str(self.project)), 409)["error"], expected)
+                run.assert_called_once()
+
+    def test_every_tia_release_and_case_and_invalid_suffix(self):
+        from engine.adapters.plc.tia_portal import check_tia_version
+        from engine.core.watcher import ProjectWatcher
+        versions = ["14sp1", "15", "15.1", "16", "17", "18", "19", "20", "21"]
+        for suffix, key in zip(("14", "15", "15_1", "16", "17", "18", "19", "20", "21"), versions, strict=True):
+            self.project = self.project.with_suffix(".AP" + suffix)
+            self.project.write_bytes(b"metadata")
+            data = self.inspect_receipt("CPU")
+            data["project"].update(tia_version_key=key, tia_major_version=int(suffix[:2]))
+            with self.subTest(key=key), patch(RUN, return_value=self.completed(data)):
+                self.assertEqual(inspect_plc_cpus(self.project)["recommended_cpu"], "CPU")
+                self.assertEqual(ProjectWatcher(self.project, lambda: None).targets[0].parent,
+                                 self.project.parent / "System")
+                check_tia_version(self.project, {"tia_major_version": int(suffix[:2])}, require_major=True)
+                with self.assertRaisesRegex(ValueError, "版本"):
+                    check_tia_version(self.project, dict(data["project"], tia_version_key="15" if key != "15" else "15.1"))
+        for suffix in (".ap15_0", ".ap14_1", ".ap15_2", ".ap21.tmp", ".ap22"):
+            path = self.project.with_suffix(suffix)
+            path.touch()
+            with self.assertRaisesRegex(ValueError, "扩展名"):
+                inspect_plc_cpus(path)
 
     def test_mismatched_response_or_source_change_is_rejected(self):
         receipt = self.inspect_receipt("A")

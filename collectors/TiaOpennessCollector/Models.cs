@@ -21,12 +21,44 @@ namespace TiaOpennessCollector
     internal sealed class CollectorException : Exception
     {
         internal string Code { get; }
+        internal string[] OpenProjects { get; set; }
         internal CollectorException(string code, string message, Exception inner = null) : base(message, inner) { Code = code; }
+    }
+
+    internal sealed class TiaRelease
+    {
+        internal readonly string Key, Extension, Portal, ApiFolder;
+        internal readonly Version Api;
+        internal int Major => Api.Major;
+        internal string RegistryVersion => Api.ToString(2);
+
+        private TiaRelease(string key, int major, int minor = 0, int build = 0)
+        {
+            Key = key;
+            Api = new Version(major, minor, build, 0);
+            var suffix = (major == 14 ? "14" : key.Replace('.', '_'));
+            Extension = ".ap" + suffix;
+            Portal = "Portal V" + suffix;
+            ApiFolder = major == 14 ? "V14 SP1" : "V" + key;
+        }
+
+        internal bool Matches(Version v) =>
+            v != null && Major == v.Major && Api.Minor == v.Minor && Api.Build == v.Build;
+
+        internal static readonly TiaRelease[] All = {
+            new TiaRelease("21", 21), new TiaRelease("20", 20), new TiaRelease("19", 19),
+            new TiaRelease("18", 18), new TiaRelease("17", 17), new TiaRelease("16", 16),
+            new TiaRelease("15.1", 15, 1), new TiaRelease("15", 15), new TiaRelease("14sp1", 14, 0, 1)
+        };
+
+        internal static TiaRelease ForProject(string path) => All.FirstOrDefault(r =>
+            r.Extension.Equals(Path.GetExtension(path), StringComparison.OrdinalIgnoreCase));
     }
 
     internal sealed class ProjectInfo
     {
         public string path { get; set; }
+        public string tia_version_key { get; set; }
         public int tia_major_version { get; set; }
         public int process_id { get; set; }
         public bool is_modified { get; set; }

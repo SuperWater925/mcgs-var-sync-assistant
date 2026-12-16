@@ -7,10 +7,10 @@
     <LangVersion>latest</LangVersion>
     <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
     <EnableDefaultItems>false</EnableDefaultItems>
-    <OpennessDir Condition="'$(OpennessDir)' == ''">C:\Program Files\Siemens\Automation\Portal V21\PublicAPI\V21\net48</OpennessDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <Deterministic>true</Deterministic>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
@@ -20,13 +20,5 @@
     <Compile Include="*.cs" />
     <Reference Include="System.Web.Extensions" />
     <Reference Include="Microsoft.CSharp" />
-    <Reference Include="Siemens.Engineering.Base">
-      <HintPath>$(OpennessDir)\Siemens.Engineering.Base.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="Siemens.Engineering.Step7">
-      <HintPath>$(OpennessDir)\Siemens.Engineering.Step7.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
   </ItemGroup>
 </Project>

@@ -287,43 +287,60 @@ Invoke-Diagnostic turnkey 'Stu + Pro 整合包' $bridgeSeverity '请完整解压
 }
 
 # 对照采集器搜索路径，只读取程序集名称，不加载厂商代码，不枚举博图会话。
-function Find-PublicApi([int]$Major) {
-    $folders = @("$programFiles64\Siemens\Automation\Portal V$Major\PublicAPI\V$Major")
-    $key = "HKLM:\SOFTWARE\Siemens\Automation\Openness\$Major.0\PublicAPI"
-    if (Test-Path -LiteralPath $key) {
-        $keys = @(Get-Item -LiteralPath $key) + @(Get-ChildItem -LiteralPath $key -Recurse -Depth 2)
-        foreach ($item in $keys) {
-            if ($item.Name -match '\\net(?!48)\d') { continue }
-            foreach ($name in @('Siemens.Engineering.Base', 'Siemens.Engineering', 'Path', '')) {
-                $path = $item.GetValue($name) -as [string]
-                if (-not $path -or -not [IO.Path]::IsPathRooted($path)) { continue }
-                if ([IO.File]::Exists($path)) { $path = Split-Path -Parent $path }
-                $folders += $path
-            }
-        }
-    }
-    foreach ($folder in ($folders | Select-Object -Unique)) {
-        foreach ($dir in @("$folder\net48", $folder)) {
-            $dlls = @("$dir\Siemens.Engineering.dll")
-            if ([IO.File]::Exists("$dir\Siemens.Engineering.Base.dll") -and [IO.File]::Exists("$dir\Siemens.Engineering.Step7.dll")) {
-                $dlls = @("$dir\Siemens.Engineering.Base.dll", "$dir\Siemens.Engineering.Step7.dll")
-            }
-            $valid = $true
-            foreach ($dll in $dlls) {
-                try {
-                    if (-not [IO.File]::Exists($dll) -or [Reflection.AssemblyName]::GetAssemblyName($dll).Version.Major -ne $Major) {
-                        $valid = $false
-                    }
-                } catch { $valid = $false }
-            }
-            if ($valid) { return "V$Major $dir" }
+function Get-PublicApiFolders([version]$Api) {
+    $portal = if ($Api.Minor) { '15_1' } else { $Api.Major }
+    "$programFiles64\Siemens\Automation\Portal V$portal\PublicAPI"
+    $key = "HKLM:\SOFTWARE\Siemens\Automation\Openness\$($Api.ToString(2))\PublicAPI"
+    if (-not (Test-Path -LiteralPath $key)) { return }
+    $keys = @(Get-Item -LiteralPath $key) + @(Get-ChildItem -LiteralPath $key -Recurse -Depth 2)
+    foreach ($item in $keys) {
+        if ($item.Name -match '\\net(?!48)\d') { continue }
+        foreach ($name in @('Siemens.Engineering.Base', 'Siemens.Engineering', 'Path', '')) {
+            $path = $item.GetValue($name) -as [string]
+            if (-not $path -or -not [IO.Path]::IsPathRooted($path)) { continue }
+            if ([IO.File]::Exists($path)) { $path = Split-Path -Parent $path }
+            if ([IO.Directory]::Exists($path)) { $path }
         }
     }
 }
 
-Invoke-Diagnostic publicApi 'TIA PublicAPI V18–V21' WARN '如需在线采集，请安装目标工程对应版本的 Openness PublicAPI。已有导出可离线解析。' {
-    $versions = @(foreach ($major in 18..21) { Find-PublicApi $major })
-    if (-not $versions) { throw '未找到采集器可用的 V18–V21 net48 组件。' }
+function Test-ApiAssembly([string]$Directory, [string]$Name, [version]$Api) {
+    $dll = "$Directory\$Name.dll"
+    if (-not [IO.File]::Exists($dll)) { return $false }
+    try {
+        $id = [Reflection.AssemblyName]::GetAssemblyName($dll)
+        return $id.Name -ceq $Name -and $id.Version.ToString(3) -eq $Api.ToString(3)
+    } catch { return $false }
+}
+
+function Find-PublicApi([version]$Api, $Locations) {
+    $label = if ($Api.Major -eq 14) { 'V14 SP1' } elseif ($Api.Minor) { 'V15.1' } else { "V$($Api.Major)" }
+    # 新版 Portal 也可能带有旧版 API。以程序集标识为准，不能只看安装目录。
+    $folders = foreach ($installed in $Locations.Keys) {
+        if ($installed -lt $Api) { continue }
+        foreach ($folder in $Locations[$installed]) {
+            if ($folder -match '^(.*\\PublicAPI)(?:\\|$)') { "$($Matches[1])\$label" }
+            $folder
+        }
+    }
+    foreach ($folder in ($folders | Select-Object -Unique)) {
+        foreach ($dir in @("$folder\net48", $folder)) {
+            if ((Test-ApiAssembly $dir 'Siemens.Engineering' $Api) -or
+                ((Test-ApiAssembly $dir 'Siemens.Engineering.Base' $Api) -and
+                 (Test-ApiAssembly $dir 'Siemens.Engineering.Step7' $Api))) {
+                return "$label $dir"
+            }
+        }
+    }
+}
+
+Invoke-Diagnostic publicApi 'TIA PublicAPI V14 SP1–V21' WARN '如需在线采集，请安装目标工程对应版本的 Openness PublicAPI。已有导出可离线解析。' {
+    $locations = [ordered]@{}
+    foreach ($version in '14.0.1','15.0.0','15.1.0','16.0.0','17.0.0','18.0.0','19.0.0','20.0.0','21.0.0') {
+        $locations[[version]$version] = @(Get-PublicApiFolders $version)
+    }
+    $versions = @(foreach ($api in $locations.Keys) { Find-PublicApi $api $locations })
+    if (-not $versions) { throw '未找到采集器可用的 V14 SP1–V21 PublicAPI 组件。' }
     $versions -join '，'
 }
 

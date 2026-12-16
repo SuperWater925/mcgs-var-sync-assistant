@@ -28,6 +28,7 @@ except ImportError:  # Python 3.11-3.13 keep the isolated subprocess path.
 
 from engine.bridge_paths import driver_directory
 from engine.adapters.plc.simaticml import _skill
+from engine.adapters.plc.tia_portal import TIA_VERSIONS, check_tia_version
 from engine.ir.models import BindingConfig
 from .g2_daemon import G2Daemon
 from .mcgs_stu_bridge import _check, _manifest, _sha, _skill_root
@@ -306,7 +307,7 @@ def _generate(project, fingerprints, platform, output, *, probe_root=None, job=N
     parent = _local(output.parent, folder=True)
     probe_root = _local(Path(probe_root or parent / "probes"), folder=True)
     suffix = project.suffix.lower()
-    _check(suffix in (".ap20", ".ap21") and output.suffix == ".aglink" and not os.path.lexists(output)
+    _check(suffix in TIA_VERSIONS and output.suffix == ".aglink" and not os.path.lexists(output)
            and not parent.is_relative_to(project.parent) and not probe_root.is_relative_to(project.parent),
            "S7Plus 需要独立的符号缓存目录和有效的博图工程。")
     _check(fingerprints == _fingerprints(project), "生成符号缓存前博图工程已变化，请重新扫描。")
@@ -508,13 +509,23 @@ def match_catalog(binding, paths, manifest):
     return _mapping(manifest, paths=paths)
 
 
+def snapshot_key(project):
+    # The bridge reserves snapshot_files_sha256 for its AP20/21 receipt
+    # format. Older projects use a standalone AGLink cache pinned by SHA;
+    # the engine keeps and rechecks all three real filenames and digests.
+    return ("snapshot_files_sha256" if project.suffix.casefold() in (".ap20", ".ap21")
+            else "tia_snapshot_files_sha256")
+
+
 def _attest(current, fingerprints, cache, mode):
     _, rules = _skill()
     with _local(cache).open("rb") as stream:
         _check(stream.read(len(_AGLINK)) == _AGLINK and stream.read(1), "AGLink 缓存格式无效")
-    provenance = dict(current["provenance"], snapshot_files_sha256=fingerprints,
-                      scan_manifest_sha256=current["manifest_sha256"], aglink_cache_sha256=_sha(cache),
-                      aglink_dll_sha256=_G2["AGLink40.dll"], aglink_mode=mode)
+    project = Path(current["project"]["path"]).resolve(strict=True)
+    _check(fingerprints.keys() == {project.name, *_COMPONENTS}, "S7Plus 工程快照文件不完整")
+    provenance = dict(current["provenance"], scan_manifest_sha256=current["manifest_sha256"],
+                      aglink_cache_sha256=_sha(cache), aglink_dll_sha256=_G2["AGLink40.dll"], aglink_mode=mode)
+    provenance[snapshot_key(project)] = fingerprints
     result = dict(current, provenance=provenance)
     result.pop("manifest_sha256")
     return rules.normalize_manifest(result, tia_plc=current["plc"]["name"])
@@ -597,7 +608,7 @@ def prefetch_s7(binding, work_root, fingerprints):
             or any(binding.hmi_options.get(k) for k in ("tia_tags_manifest", "cache_receipt", "aglink_cache"))):
         return None
     start = perf_counter()
-    project = _local(Path(binding.plc_project_path))
+    project = _local(Path(binding.plc_project_path)).resolve(strict=True)
     root = _local(Path(work_root) / "s7plus", folder=True)
     _check(not root.is_relative_to(project.parent), "S7Plus 私有缓存不能位于工程目录")
     key = (root, project, binding.hmi_platform, tuple(sorted(fingerprints.items())), tuple(_G2.items()))
@@ -632,14 +643,14 @@ def prepare_s7(binding: BindingConfig, raw_root, work_root, *, reuse_only=False,
         return binding
     _check(not any(opts.get(k) for k in ("tia_tags_manifest", "cache_receipt", "aglink_cache")),
            "S7Plus 手工证据不完整，请清空后自动生成或提供同源清单与缓存")
-    project = _local(Path(binding.plc_project_path))
-    _check(project.suffix.lower() in (".ap20", ".ap21"), "S7Plus 自动缓存需要 .ap20 或 .ap21 工程")
+    project = _local(Path(binding.plc_project_path)).resolve(strict=True)
+    _check(project.suffix.lower() in TIA_VERSIONS, "S7Plus 自动缓存需要 V14 SP1 至 V21 博图工程")
     raw = _local(Path(raw_root), folder=True)
     _local(raw / "collector_receipt.json")
     current = _manifest(binding, raw)
     origin = current["project"]
-    _check(Path(origin["path"]).absolute() == project and origin.get("saved_last_modified_utc")
-           and str(origin.get("tia_major_version")) == project.suffix[3:],
+    check_tia_version(project, origin, require_major=True)
+    _check(Path(origin["path"]).absolute() == project and origin.get("saved_last_modified_utc"),
            "TIA 清单与绑定工程、版本或保存时间不符，请重新扫描")
     fingerprints = (_fingerprints(project) if reuse_only else
                     _scan_fingerprints(project, current["manifest_sha256"]))

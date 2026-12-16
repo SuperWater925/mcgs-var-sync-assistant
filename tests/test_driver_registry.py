@@ -235,6 +235,56 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(code, 0, output.getvalue())
         return json.loads(output.getvalue())
 
+    def test_locked_mcp_http_reads_live_device_tree_before_a_device_is_selected(self):
+        from engine.adapters.hmi import auto_route, mcgs_pro_bridge as pro
+        from hashlib import sha256
+
+        target = self.root / "panel.MCP"
+        target.write_bytes(b"sample")
+        lock = target.with_suffix(".ldb")
+        lock.write_bytes(b"existing lock")
+        scope = self.root / "p.scope.json"
+        scope.write_bytes(b"{}")
+        pin = sha256(scope.read_bytes()).hexdigest()
+        receipt = dict(family="pro", status="connected", scope_config=str(scope), scope_sha256=pin,
+                       target=dict(pid=51, creation_filetime=921, editor=str(self.root / "McgsSetPro.exe")))
+        editor = dict(process_id=51, creation_filetime=921, native_thread_id=10, engine_sha256="1"*64,
+                      editor_image_sha256="2"*64, bridge_bootstrap_scope_sha256="3"*64)
+        digest = sha256(target.read_bytes()).hexdigest()
+        host = dict(native_name="TCP", path=["TCP"], owned_child_completes=["child"],
+                    native_fields=dict(name="TCP", uid="Host.ui", records=[]))
+        leaf = dict(native_name="控制器", path=["TCP", "控制器"], owned_child_completes=[],
+                    native_fields=dict(name="控制器", uid=S7_UI, records=[{}, {}]))
+        tree = dict(ok=True, module_id=1, write_attempted=False, node_count=2, devices=[host, leaf])
+        for bad in (dict(write_attempted=True), dict(node_count=1), dict(module_id=2)):
+            with self.assertRaises(ValueError):
+                pro._device_rows(dict(tree, **bad))
+
+        def worker(folder, request):
+            self.assertEqual(request, dict(op="device-catalog", project=str(target), scope=str(scope), pin=pin))
+            return dict(ok=True, project=str(target), scope_sha256=pin, editor=editor, rows=pro._device_rows(tree),
+                        project_sha256_before=digest, project_sha256_after=digest)
+
+        with (patch.object(auto_route, "_pro_processes", return_value={51: 921}),
+              patch.object(auto_route, "_ps", return_value=receipt) as prepare,
+              patch.object(pro, "_worker", side_effect=worker),
+              patch.object(pro.tempfile, "tempdir", str(self.root)),
+              patch.object(drivers, "_read_copy", side_effect=AssertionError("Jet must not be opened"))):
+            report = self.request("hmi/inspect-devices", dict(hmi_project_path=str(target), plc_platform="tia_portal"))
+            binding = ProBindingConfig(hmi_mode="online_pro", hmi_project_path=str(target), hmi_device="控制器",
+                                       hmi_options=dict(scope_config=str(scope), scope_sha256=pin))
+            self.assertEqual(drivers.verify_project_driver(binding, expected_sha256=digest).hmi_options["device_row"], "1")
+            with self.assertRaisesRegex(ValueError, "设备名称"):
+                drivers.verify_project_driver(replace(binding, hmi_device="其他设备"))
+            prepare.assert_called_once_with(self.engine.root.resolve() / "connections", "turnkey", "prepare-online",
+                                            "--family", "pro", "--pid", "51", "--no-download")
+        self.assertEqual((report["device_count"], report["project_sha256"], report["project_family"]), (1, digest, "Pro"))
+        row, = report["devices"]
+        self.assertEqual((row["device_row"], row["device_name"], row["channel_count"], row["driver_id"]),
+                         ("1", "控制器", 2, "siemens_s7plus"))
+        self.assertEqual(lock.read_bytes(), b"existing lock")
+        self.assertNotIn("scope", json.dumps(report))
+
     def test_migration_preserves_v1_ledger_through_reopen(self):
         path = self.root / "legacy.sqlite"
         b = replace(self.binding, binding_id="legacy")

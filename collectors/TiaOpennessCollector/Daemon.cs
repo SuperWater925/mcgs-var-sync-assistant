@@ -37,7 +37,8 @@ namespace TiaOpennessCollector
             using (var daemon = new Daemon())
             {
                 Send(Json.Codec.Serialize(new { ok = true, schema = Json.Schema, command = "daemon",
-                    @event = "ready", pid = daemon.pid, installed_versions = daemon.installed.Select(a => a.Major).ToArray() }));
+                    @event = "ready", pid = daemon.pid, installed_versions = daemon.installed.Select(a => a.Major).Distinct().ToArray(),
+                    installed_version_keys = daemon.installed.Select(a => a.Release.Key).ToArray() }));
                 string line;
                 while ((line = input.ReadLine()) != null)
                 {
@@ -192,7 +193,8 @@ namespace TiaOpennessCollector
         private static string Failure(Exception ex, string command)
         {
             string code = Program.Report(ex, out string message);
-            return Json.Codec.Serialize(new { ok = false, schema = Json.Schema, command, error_code = code, error = message });
+            return Json.Codec.Serialize(new { ok = false, schema = Json.Schema, command, error_code = code, error = message,
+                open_projects = (ex as CollectorException)?.OpenProjects });
         }
 
         private string Capture(object id, string command, Dictionary<string, object> fields)
@@ -206,7 +208,7 @@ namespace TiaOpennessCollector
             {
                 var options = ParseOptions(command, fields);
                 watch.Start();
-                result = pool.Run(options.Major, options.Project, () =>
+                result = pool.Run(options.Release.Key, options.Project, () =>
                     {
                         reused = false;
                         return Program.Connect(installed, options, true);

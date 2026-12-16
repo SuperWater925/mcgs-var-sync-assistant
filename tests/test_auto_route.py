@@ -8,7 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from engine.adapters.hmi import auto_route as route, readonly_inventory as inventory
 from engine.adapters.hmi.mcgs_pro_bridge import ProBridge
@@ -27,6 +27,7 @@ class RouteTests(unittest.TestCase):
         self.processes = self.enterContext(patch.object(route, "_stu_processes", return_value={}))
         self.transport, self.owner_query = route._ps, route._peer_has_handle
         self.cli = self.enterContext(patch.object(route, "_ps", side_effect=self.receipt))
+        self.pro_processes = self.enterContext(patch.object(route, "_pro_processes", return_value={}))
         self.pro = self.enterContext(patch.object(ProBridge, "from_binding"))
         self.release = self.enterContext(patch.object(route, "_released", return_value=True))
         self.peer = self.enterContext(patch.object(route, "_peer_has_handle", return_value=False))
@@ -234,6 +235,7 @@ class RouteTests(unittest.TestCase):
         conn.write_text(json.dumps(dict(family="pro", status="connected", target=target,
                                         scope_config=str(scope), scope_sha256="a" * 64)))
         opts = {"connection": str(conn)}
+        self.pro.return_value.project = project
         self.pro.return_value.editor = dict(process_id=33, creation_filetime=555)
         self.assertEqual(self.resolve(hmi_options=opts).hmi_mode, "online_pro")
         self.pro.return_value.catalog.assert_called_once()
@@ -278,6 +280,158 @@ for module, argv in [(turnkey, sys.argv[2:8]), (stu_native_client, sys.argv[8:])
         subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(scripts),
                         *prepare.args[2:], *inspect.args[4:]], cwd=self.root, check=True, timeout=10,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+class ProDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.target = self.work / "selected.MCP"
+        self.target.write_bytes(b"Pro")
+        self.lock = self.target.with_suffix(".ldb")
+        self.lock.write_bytes(b"busy")
+        self.binding = BindingConfig(hmi_platform="mcgs_pro", hmi_project_path=str(self.target))
+        self.running = {41: 1234}
+        self.opened = {41: self.target}
+        self.discover_pro = route._pro_processes
+        self.enumerate = self.enterContext(patch.object(route, "_pro_processes", return_value=self.running))
+        self.prepare = self.enterContext(patch.object(route, "_ps", side_effect=self.receipt))
+        self.catalog = self.enterContext(patch.object(ProBridge, "_run", autospec=True, side_effect=self.report))
+        self.enterContext(patch.object(route, "_stu_processes", side_effect=AssertionError("no Stu")))
+        self.enterContext(patch("subprocess.Popen", side_effect=AssertionError("no native tools")))
+
+    def receipt(self, work, *args):
+        self.assertEqual(work, self.work / "connections")
+        pid = int(args[-2])
+        self.assertEqual(args, ("turnkey", "prepare-online", "--family", "pro", "--pid", str(pid), "--no-download"))
+        scope = self.work / f"{pid}.json"
+        scope.write_text(json.dumps({"pid": pid}))
+        return dict(family="pro", status="connected", scope_config=str(scope),
+                    scope_sha256=sha256(scope.read_bytes()).hexdigest(), project_written=False,
+                    target=dict(pid=pid, creation_filetime=self.running[pid], editor=str(self.work / "McgsSetPro.exe")))
+
+    def report(self, client, command):
+        self.assertEqual(command, "catalog")
+        pid = json.loads(client.scope.read_bytes())["pid"]
+        editor = dict(process_id=pid, creation_filetime=self.running[pid], native_thread_id=1,
+                      engine_sha256="a"*64, editor_image_sha256="b"*64, bridge_bootstrap_scope_sha256="c"*64)
+        return dict(ok=True, scope_sha256=client.pin, project=str(self.opened[pid]), editor=editor,
+                    project_sha256_before=client.expected_sha, project_sha256_after=client.expected_sha,
+                    channels={}, variables={}, cpu="CPU",
+                    target=dict(path=[client.device], uid="Siemens_S7plus_1200_1500_Tag.ui"))
+
+    def resolve(self, mode="auto", **opts):
+        return route.resolve_route(replace(self.binding, hmi_mode=mode, hmi_options=opts), self.work)
+
+    def test_single_process_reuses_receipt_but_always_checks_current_document(self):
+        cfg = self.resolve()
+        self.assertEqual(cfg.hmi_mode, "online_pro")
+        self.assertEqual(self.binding.hmi_options, {})
+        self.assertEqual(self.resolve("online_pro"), cfg)
+        self.prepare.assert_called_once()
+        self.assertEqual(self.catalog.call_count, 2)
+        self.opened[41] = self.target.parent / "other" / self.target.name
+        with self.assertRaisesRegex(ValueError, "占用.*McgsPro"):
+            self.resolve()
+        self.assertEqual(self.lock.read_bytes(), b"busy")
+
+    def test_explicit_adapter_without_scope_discovers_before_reading(self):
+        from engine.adapters.hmi.mcgs_pro import McgsProAdapter
+        client = McgsProAdapter(self.work)
+        self.assertEqual(client.snapshot(replace(self.binding, hmi_mode="online_pro")), [])
+        self.prepare.assert_called_once()
+        self.assertEqual(self.catalog.call_count, 2)
+
+    def test_multiple_instances_select_only_matching_document_and_block_duplicates(self):
+        self.running[42] = 4321
+        self.opened.update({41: self.target.parent / "other" / self.target.name, 42: self.target})
+        selected = self.resolve()
+        conn = Path(selected.hmi_options["connection"])
+        self.assertEqual(json.loads(conn.read_bytes())["target"]["pid"], 42)
+        self.opened[41] = self.target
+        for mode in ("online_pro", "auto"):
+            with self.assertRaisesRegex(route._AmbiguousProject, "多个 McgsPro"):
+                self.resolve(mode)
+        self.assertEqual(self.prepare.call_count, 2)
+
+    def test_explicit_scope_or_connection_does_not_discover(self):
+        opts = self.resolve().hmi_options
+        self.enumerate.reset_mock()
+        self.prepare.reset_mock()
+        self.assertEqual(self.resolve("online_pro", connection=opts["connection"]).hmi_options, opts)
+        scope = {k: opts[k] for k in ("scope_config", "scope_sha256")}
+        self.assertEqual(self.resolve(**scope).hmi_mode, "online_pro")
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            self.resolve("online_pro", connection=opts["connection"], scope_sha256="f"*64)
+        self.enumerate.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_denial_or_broken_bridge_does_not_offer_mode_loop(self):
+        for exc, hint in ((PermissionError("Access is denied"), "权限不足"), (RuntimeError("服务不可用"), "服务不可用")):
+            self.prepare.side_effect = exc
+            for mode in ("online_pro", "auto"):
+                with self.assertRaisesRegex(ValueError, "McgsPro.*" + hint) as caught:
+                    self.resolve(mode)
+                self.assertNotIn("自动选择", str(caught.exception))
+        self.enumerate.side_effect = PermissionError("denied")
+        with self.assertRaisesRegex(ValueError, "权限不足"):
+            self.resolve("online_pro")
+        self.catalog.assert_not_called()
+
+    def test_changed_receipt_identity_or_scope_is_never_admitted(self):
+        data = self.receipt(self.work / "connections", "turnkey", "prepare-online", "--family", "pro",
+                            "--pid", "41", "--no-download")
+        for changes in (dict(target=dict(data["target"], pid=42)), dict(scope_sha256="0"*64),
+                        dict(scope_config=None), dict(project_written=True), dict(family="stu")):
+            self.prepare.side_effect = None
+            self.prepare.return_value = dict(data, **changes)
+            with self.assertRaisesRegex(ValueError, "McgsPro"):
+                self.resolve("online_pro")
+        self.catalog.assert_not_called()
+
+    def test_pid_reuse_after_catalog_is_rejected(self):
+        self.enumerate.side_effect = [dict(self.running), {41: 9999}]
+        with self.assertRaisesRegex(ValueError, "进程已变化"):
+            self.resolve("online_pro")
+
+    def test_closed_and_offline_only_routes(self):
+        self.running.clear()
+        self.lock.unlink()
+        with patch.object(route, "_released", return_value=True):
+            self.assertEqual(self.resolve("offline_mcp").hmi_mode, "offline_mcp")
+            self.enumerate.assert_not_called()
+            self.assertEqual(self.resolve().hmi_mode, "offline_mcp")
+            with self.assertRaisesRegex(ValueError, "未检测到 McgsPro"):
+                self.resolve("online_pro")
+        self.prepare.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Win32 Toolhelp mock")
+    def test_process_names_limited_rights_filetime_and_handle_release(self):
+        import ctypes as ct
+        from engine.core.orchestrator import _stu_processes
+        # Patch the API factory itself. No Windows process snapshot is taken.
+        for discover, pid in ((self.discover_pro, 41), (_stu_processes, 42)):
+            api = Mock()
+            api.CreateToolhelp32Snapshot.return_value = 40
+            api.OpenProcess.return_value = 52
+            rows = iter(((41, "MCGSSetPRO.exe"), (42, "McgsSetStu.exe"), (43, "other.exe")))
+
+            def advance(handle, pointer):
+                row = next(rows, None)
+                if row is None:
+                    return False
+                pointer._obj.pid, pointer._obj.name = row
+                return True
+
+            def times(handle, created, *unused):
+                created._obj.dwLowDateTime, created._obj.dwHighDateTime = 17, 9
+                return True
+
+            api.Process32FirstW.side_effect = api.Process32NextW.side_effect = advance
+            api.GetProcessTimes.side_effect = times
+            with patch.object(ct, "WinDLL", return_value=api), patch.object(ct, "get_last_error", return_value=18):
+                self.assertEqual(discover(), {pid: (9 << 32) | 17})
+            api.OpenProcess.assert_called_once_with(0x1000, False, pid)
+            self.assertEqual([c.args for c in api.CloseHandle.call_args_list], [(52,), (40,)])
 
 
 class InventoryTests(unittest.TestCase):

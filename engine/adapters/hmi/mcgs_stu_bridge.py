@@ -455,7 +455,11 @@ def _manifest(binding, raw_root, items=()):
     attested = rules.load_manifest(Path(path).resolve(), tia_plc=cpu)
     origin = attested["project"]
     plc = Path(binding.plc_project_path).resolve()
-    hashes = attested["provenance"]["snapshot_files_sha256"]
+    from .s7_cache import snapshot_key
+    key = snapshot_key(plc)
+    hashes = attested["provenance"].get(key)
+    _check(isinstance(hashes, dict) and (key == "snapshot_files_sha256"
+           or "scan_manifest_sha256" in attested["provenance"]), "缺少同源 TIA 快照指纹")
     _check(Path(origin["path"]).resolve() == plc and hashes.get(plc.name) == _sha(plc)
            and all(project.get(k) is not None and project[k] == origin[k]
                    for k in ("saved_last_modified_utc", "tia_major_version")),

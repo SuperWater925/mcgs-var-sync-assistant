@@ -11,7 +11,7 @@ namespace TiaOpennessCollector
     {
         internal string Command, Project, OutDir, Cpu, CacheIndex;
         internal bool AllowHeadless, ForceFull;
-        internal int Major;
+        internal TiaRelease Release;
 
         private static CollectorException Invalid(string message) => new CollectorException("INVALID_ARGUMENT", message);
 
@@ -44,10 +44,9 @@ namespace TiaOpennessCollector
             if (result.Command == "list-sessions") return result;
             if (result.Project == null) throw Invalid("Missing --project.");
             if (result.Command == "export" && result.OutDir == null) throw Invalid("Missing --out-dir.");
-            string ext = Path.GetExtension(result.Project);
-            if (ext.Length != 5 || !ext.StartsWith(".ap", StringComparison.OrdinalIgnoreCase)
-                || !int.TryParse(ext.Substring(3), out result.Major) || result.Major < 18 || result.Major > 21)
-                throw Invalid("Expected a TIA .ap18 through .ap21 project.");
+            result.Release = TiaRelease.ForProject(result.Project);
+            if (result.Release == null)
+                throw Invalid("Expected a V14 SP1 to V21 TIA project (.ap14, .ap15, .ap15_1 or .ap16 through .ap21).");
             if (!File.Exists(result.Project)) throw new CollectorException("PROJECT_NOT_FOUND", result.Project);
             if (result.OutDir != null)
             {
@@ -90,7 +89,8 @@ namespace TiaOpennessCollector
             catch (Exception error)
             {
                 string code = Report(error, out string message);
-                Console.WriteLine(Json.Codec.Serialize(new { ok = false, error_code = code, error = message }));
+                Console.WriteLine(Json.Codec.Serialize(new { ok = false, error_code = code, error = message,
+                    open_projects = (error as CollectorException)?.OpenProjects }));
                 return code == "INVALID_ARGUMENT" ? 2 : 1;
             }
         }
@@ -115,8 +115,8 @@ namespace TiaOpennessCollector
 
         internal static TiaSessionClient Connect(List<AssemblyLoader> installed, Options options, bool trackIdentity)
         {
-            var api = installed.SingleOrDefault(a => a.Major == options.Major);
-            if (api == null) throw new CollectorException("OPENNESS_NOT_FOUND", "No .NET Framework PublicAPI for V" + options.Major);
+            var api = installed.SingleOrDefault(a => a.Release.Key == options.Release.Key);
+            if (api == null) throw new CollectorException("OPENNESS_NOT_FOUND", "No .NET Framework PublicAPI for " + options.Release.ApiFolder);
             api.Load();
             var session = new TiaSessionClient(api, options);
             try
@@ -139,7 +139,7 @@ namespace TiaOpennessCollector
                 foreach (var cpu in cpus) session.ReadInventory(cpu);
                 Console.Error.WriteLine("connect_ms={0} inventory_ms={1}", connected, watch.ElapsedMilliseconds - connected);
                 return Json.Codec.Serialize(new { ok = true, schema = Json.Schema, command = options.Command,
-                    access_mode = session.AccessMode, project = session.Snapshot(),
+                    access_mode = session.AccessMode, project = session.InspectSnapshot(),
                     cpus = cpus.Select(c => c.Describe()).ToArray(), elapsed_ms = watch.ElapsedMilliseconds });
             }
             var matches = cpus.Where(c => options.Cpu == null ||

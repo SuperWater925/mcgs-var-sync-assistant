@@ -2,7 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.IO;
 using System.Linq;
 
@@ -31,16 +32,60 @@ namespace TiaOpennessCollector
             allowHeadless = options.AllowHeadless;
         }
 
-        private static DateTime? ProcessStart(int processId)
+        internal const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr handle, out long creation, out long exit,
+            out long kernel, out long user);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        internal static DateTime? ProcessStart(int processId)
         {
+            var handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+            if (handle == IntPtr.Zero) return ProcessFailure(Marshal.GetLastWin32Error());
             try
             {
-                using (var process = Process.GetProcessById(processId))
-                    return process.HasExited ? (DateTime?)null : process.StartTime.ToUniversalTime();
+                if (!GetProcessTimes(handle, out long created, out long exited, out _, out _))
+                    return ProcessFailure(Marshal.GetLastWin32Error());
+                return exited == 0 ? DateTime.FromFileTimeUtc(created) : (DateTime?)null;
             }
-            catch (ArgumentException) { return null; }
-            catch (InvalidOperationException) { return null; }
-            catch (Win32Exception) { return null; }
+            finally { CloseHandle(handle); }
+        }
+
+        internal static DateTime? ProcessFailure(int error)
+        {
+            if (error == 87 || error == 6) return null; // PID or handle disappeared
+            var cause = new Win32Exception(error);
+            throw new CollectorException(error == 5 ? "TIA_ACCESS_DENIED" : "OPENNESS_ERROR", cause.Message, cause);
+        }
+
+        private static bool AccessDenied(Exception error)
+        {
+            for (var ex = error; ex != null; ex = ex.InnerException)
+            {
+                if (ex is UnauthorizedAccessException || ex is System.Security.SecurityException ||
+                    ex.HResult == unchecked((int)0x80070005) || (ex is Win32Exception win && win.NativeErrorCode == 5))
+                    return true;
+                var message = (ex.GetType().Name + " " + ex.Message).ToLowerInvariant();
+                if (new[] { "access denied", "access is denied", "access was denied", "permission denied",
+                    "insufficient permission", "insufficient rights", "not authorized", "not authorised",
+                    "accessdenied", "0x80070005", "拒绝访问", "访问被拒", "权限不足", "没有权限",
+                    "无权访问", "无权限", "未授权", "zugriff verweigert" }
+                    .Any(message.Contains)) return true;
+            }
+            return false;
+        }
+
+        private static object Attach(dynamic process)
+        {
+            try { return process.Attach(); }
+            catch (Exception ex) when (AccessDenied(ex))
+            {
+                throw new CollectorException("TIA_ACCESS_DENIED", "Access to the TIA process was denied.", ex);
+            }
         }
 
         public bool IsAlive => IsAttached && startTimeUtc.HasValue && ProcessStart(pid) == startTimeUtc;
@@ -87,27 +132,29 @@ namespace TiaOpennessCollector
                     {
                         try
                         {
-                            var state = pool?.TrySnapshot(api.Major, path.FullName, id, s => s.Snapshot());
+                            var state = pool?.TrySnapshot(api.Release.Key, path.FullName, id, s => s.Snapshot());
                             if (state != null)
                             {
                                 modified = state.is_modified;
                                 last = state.saved_last_modified_utc;
                             }
                             // The process record has no IsModified. Only release the client connection.
-                            else using (var connection = (IDisposable)process.Attach())
+                            else using (var connection = (IDisposable)Attach((object)process))
                             {
                                 foreach (dynamic p in (IEnumerable)((dynamic)connection).Projects)
                                 {
                                     if (!SamePath(p.Path, path.FullName)) continue;
-                                    modified = p.IsModified;
-                                    last = Json.Utc(p.LastModified);
+                                    modified = Optional((object)p, "IsModified") as bool?;
+                                    last = Json.Utc(Date((object)p, "LastModified"));
                                     break;
                                 }
                             }
                         }
+                        catch (CollectorException ex) when (ex.Code == "TIA_ACCESS_DENIED") { throw; }
                         catch (Exception ex) { Console.Error.WriteLine("PID " + id + ": " + ex.GetBaseException().Message); }
                     }
-                    result.Add(new { process_id = id, tia_major_version = api.Major, project_path = path?.FullName,
+                    result.Add(new { process_id = id, tia_major_version = api.Major, tia_version_key = api.Release.Key,
+                        project_path = path?.FullName,
                         is_modified = modified, project_last_modified_utc = last });
                 }
             }
@@ -118,8 +165,15 @@ namespace TiaOpennessCollector
 
         internal void Connect(bool trackIdentity = false)
         {
+            Connect(api.Processes(), trackIdentity);
+        }
+
+        internal void Connect(IEnumerable<object> processes, bool trackIdentity)
+        {
             revision = Isolation.Revision(ProjectPath);
-            var candidates = api.Processes().Where(p => SamePath((FileInfo)((dynamic)p).ProjectPath, ProjectPath))
+            var open = processes.Select(p => new { Process = p, Path = (FileInfo)((dynamic)p).ProjectPath })
+                .Where(p => p.Path != null).ToArray();
+            var candidates = open.Where(p => SamePath(p.Path, ProjectPath)).Select(p => p.Process)
                 .OrderByDescending(p => (string)((dynamic)p).Mode.ToString() == "WithUserInterface").ToArray();
             if (candidates.Length != 0)
             {
@@ -131,7 +185,7 @@ namespace TiaOpennessCollector
                     if (!startTimeUtc.HasValue)
                         throw new CollectorException("PROJECT_CHANGED", "Cannot identify the target process.");
                 }
-                portal = process.Attach();
+                portal = Attach((object)process);
                 foreach (dynamic current in (IEnumerable)portal.Projects)
                     if (SamePath(current.Path, ProjectPath)) { project = current; break; }
                 if (project == null) throw new CollectorException("PROJECT_CHANGED", "The attached project changed.");
@@ -141,7 +195,12 @@ namespace TiaOpennessCollector
             }
 
             if (!allowHeadless)
-                throw new CollectorException("PROJECT_NOT_OPEN", "No open TIA project matches " + ProjectPath);
+            {
+                var paths = open.Select(p => p.Path.FullName).Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+                throw new CollectorException("PROJECT_NOT_OPEN", "No open TIA project matches " + ProjectPath)
+                    { OpenProjects = paths };
+            }
             copy = new Isolation(ProjectPath);
             CheckRevision();
             Console.Error.WriteLine("Opening isolated copy: " + copy.Project.FullName);
@@ -158,13 +217,45 @@ namespace TiaOpennessCollector
                 throw new CollectorException("PROJECT_CHANGED", "The saved project changed during capture.");
         }
 
+        // The daemon can alternate inspect and export on a single attachment.
+        // Only an attached inventory can ignore background PEData writes.
+        internal ProjectInfo InspectSnapshot() => IsAttached ? ReadProject() : Snapshot();
+
         internal ProjectInfo Snapshot()
         {
             CheckRevision();
-            if (startTimeUtc.HasValue && !SamePath((FileInfo)project.Path, ProjectPath))
-                throw new InvalidOperationException("The attached portal switched projects.");
-            return new ProjectInfo { path = ProjectPath, tia_major_version = api.Major, process_id = pid,
-                is_modified = project.IsModified, saved_last_modified_utc = Json.Utc(project.LastModified) };
+            return ReadProject();
+        }
+
+        private ProjectInfo ReadProject()
+        {
+            if (!SamePath((FileInfo)project.Path, copy?.Project.FullName ?? ProjectPath))
+                throw new CollectorException("PROJECT_CHANGED", "The attached portal switched projects.");
+            return new ProjectInfo { path = ProjectPath, tia_major_version = api.Major, tia_version_key = api.Release.Key,
+                // Missing save state must never authorize a stable export.
+                process_id = pid, is_modified = !(Optional((object)project, "IsModified") is false),
+                saved_last_modified_utc = Json.Utc(Date((object)project, "LastModified")) };
+        }
+
+        // Older versions expose some attributes only on the explicit IEngineeringObject contract.
+        internal static object Optional(object item, string name)
+        {
+            if (item == null) return null;
+            var type = item.GetType();
+            try
+            {
+                var property = type.GetProperty(name);
+                if (property != null) return property.GetValue(item);
+                var contract = type.GetInterface("Siemens.Engineering.IEngineeringObject");
+                var method = (contract ?? type).GetMethod("GetAttribute", new[] { typeof(string) });
+                return method?.Invoke(item, new object[] { name });
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is NotSupportedException ||
+                ex.InnerException is ArgumentException || ex.InnerException is MissingMemberException ||
+                ex.InnerException?.GetType().Namespace?.StartsWith("Siemens.Engineering", StringComparison.Ordinal) == true)
+            {
+                return null;
+            }
         }
 
         internal List<Cpu> FindCpus()
@@ -188,25 +279,28 @@ namespace TiaOpennessCollector
                 foreach (dynamic group in groups)
                 {
                     ReadDevices((IEnumerable)group.Devices);
-                    ReadGroups((IEnumerable)group.Groups);
+                    if (Optional((object)group, "Groups") is IEnumerable children) ReadGroups(children);
                 }
             }
             ReadDevices((IEnumerable)project.Devices);
-            ReadGroups((IEnumerable)project.DeviceGroups);
-            ReadDevices((IEnumerable)project.UngroupedDevicesGroup.Devices);
+            if (Optional((object)project, "DeviceGroups") is IEnumerable groups) ReadGroups(groups);
+            if (Optional(Optional((object)project, "UngroupedDevicesGroup"), "Devices") is IEnumerable ungrouped)
+                ReadDevices(ungrouped);
             return result;
         }
 
         private static IEnumerable<dynamic> Groups(object root)
         {
+            if (root == null) yield break;
             yield return root;
-            foreach (object child in (IEnumerable)((dynamic)root).Groups)
+            if (!(Optional(root, "Groups") is IEnumerable children)) yield break;
+            foreach (object child in children)
                 foreach (object group in Groups(child)) yield return group;
         }
 
         private static DateTime Date(object item, string property)
         {
-            object value = item.GetType().GetProperty(property)?.GetValue(item);
+            object value = Optional(item, property);
             return value is DateTime date ? date : DateTime.MinValue;
         }
 
@@ -241,7 +335,7 @@ namespace TiaOpennessCollector
                     cpu.Tables.Add(table);
                     Add(table, "tag_tables", "PlcTagTable");
                 }
-            foreach (dynamic group in Groups((object)software.TypeGroup))
+            foreach (dynamic group in Groups(Optional((object)software, "TypeGroup")))
                 foreach (object type in (IEnumerable)group.Types) Add(type, "types", "PlcType");
         }
 
@@ -253,8 +347,9 @@ namespace TiaOpennessCollector
                 var tags = new Dictionary<string, object>();
                 data.Add(table.Name, tags);
                 foreach (dynamic tag in (IEnumerable)table.Tags)
-                    tags.Add(tag.Name, new { ExternalAccessible = (bool)tag.ExternalAccessible,
-                        ExternalVisible = (bool)tag.ExternalVisible, ExternalWritable = (bool)tag.ExternalWritable });
+                    tags.Add(tag.Name, new { ExternalAccessible = Optional((object)tag, "ExternalAccessible") is true,
+                        ExternalVisible = Optional((object)tag, "ExternalVisible") is true,
+                        ExternalWritable = Optional((object)tag, "ExternalWritable") is true });
             }
             return data;
         }
@@ -262,11 +357,14 @@ namespace TiaOpennessCollector
         internal static object ReadTechnology(Cpu cpu)
         {
             var objects = new List<object>();
-            dynamic software = cpu.Software;
-            foreach (dynamic group in Groups((object)software.TechnologicalObjectGroup))
-                foreach (dynamic item in (IEnumerable)group.TechnologicalObjects)
+            foreach (object group in Groups(Optional(cpu.Software, "TechnologicalObjectGroup")))
+            {
+                if (!(Optional(group, "TechnologicalObjects") is IEnumerable items)) continue;
+                foreach (dynamic item in items)
                     objects.Add(new { name = (string)item.Name, number = (int)item.Number, block_class = item.GetType().Name,
-                        of_system_lib_element = Convert.ToString(item.OfSystemLibElement), is_consistent = (bool)item.IsConsistent });
+                        of_system_lib_element = Convert.ToString(Optional((object)item, "OfSystemLibElement")),
+                        is_consistent = Optional((object)item, "IsConsistent") is true });
+            }
             return objects;
         }
 

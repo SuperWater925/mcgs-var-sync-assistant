@@ -66,7 +66,7 @@ def _export(plc, config, force_full):
 
 
 def acquire(engine, config, plc, force_full):
-    project = s7_cache._local(Path(config.plc_project_path))
+    project = s7_cache._local(Path(config.plc_project_path)).resolve(strict=True)
     trace = current_scan()
     trace.fast = True
     for attempt in range(2):

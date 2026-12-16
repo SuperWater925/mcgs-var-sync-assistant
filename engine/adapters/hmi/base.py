@@ -52,8 +52,10 @@ class IHmiTargetAdapter(ABC):
         """Resolve only direct auto calls. Orchestrated calls have an explicit route."""
         self._check_platform(binding)
         writable(binding, required=True)
-        if binding.hmi_mode == "auto" or (binding.hmi_mode == "online_stu"
-                                          and not binding.hmi_options.get("connection")):
+        if (binding.hmi_mode == "auto"
+                or binding.hmi_mode == "online_stu" and not binding.hmi_options.get("connection")
+                or binding.hmi_mode == "online_pro" and not all(
+                    binding.hmi_options.get(k) for k in ("scope_config", "scope_sha256"))):
             from .auto_route import resolve_route
             binding = resolve_route(binding, self.state_dir)
         if binding.hmi_mode not in ("offline_mcs", "offline_mcp", "online_stu", "online_pro"):

@@ -40,9 +40,10 @@ print(json.dumps([sys.flags.isolated, portable_sibling.trusted, sys.argv[1:],
 """
         for name in ("turnkey.py", "sync_plc_to_hmi_online.py"):
             (self.scripts / name).write_text(stub)
-        args = ["prepare-online", "--family", "stu", "--pid", "38", "--no-download"]
-        receipt = auto_route._ps(self.work, "turnkey", *args)
-        self.assertEqual(receipt, [1, True, args, str(self.bundle), sys.executable])
+        for family in ("stu", "pro"):
+            args = ["prepare-online", "--family", family, "--pid", "38", "--no-download"]
+            receipt = auto_route._ps(self.work, "turnkey", *args)
+            self.assertEqual(receipt, [1, True, args, str(self.bundle), sys.executable])
         pro = ["sync", "--family", "pro", "--tags-file", "中文 清单.json", "--dry-run"]
         env = dict(os.environ)
         argv, action = tool_runner.bridge_transport(

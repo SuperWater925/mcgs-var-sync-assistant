@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $collectorDir = Join-Path $root 'collectors\TiaOpennessCollector'
 $collector = Join-Path $collectorDir 'bin\Release\net48\TiaOpennessCollector.exe'
-$collectorHash = 'DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A'
+$collectorHash = '7CED8714A4FA5D84D2463917631C480A457409B6DF5302C1CD2C2EEEF73F2CCF'
 $selfTest = Join-Path $root 'app\PlcMcgsSync.SelfTest\bin\Release\net8.0-windows\PlcMcgsSync.SelfTest.exe'
 $uiCheck = Join-Path $root 'app\PlcMcgsSync.UiCheck\bin\Release\net8.0-windows\PlcMcgsSync.UiCheck.exe'
 $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
@@ -498,7 +498,7 @@ Invoke-Check 'B 引擎单测' {
     $evidence.tests = [int]$run.Groups[1].Value
     $evidence.skipped = [int]$ok.Groups[1].Value
     $evidence.passed = $evidence.tests - $evidence.skipped
-    if ($evidence.tests -lt 803 -or $evidence.passed -lt 762) {
+    if ($evidence.tests -lt 819 -or $evidence.passed -lt 778) {
         throw "测试发现不完整，共 $($evidence.tests) 项，实际通过 $($evidence.passed) 项。"
     }
     if ($evidence.skipped) {

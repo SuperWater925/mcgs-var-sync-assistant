@@ -114,6 +114,76 @@ class CacheGenerationTests(unittest.TestCase):
         self.assertEqual(s7_cache._fingerprints(self.project), self.before)
         self.assertFalse(self.project.with_suffix(".ap20").exists())
 
+    def test_all_native_extensions_and_saved_snapshot_manifest_round_trip(self):
+        raw = self.work / "raw"
+        shutil.copytree(Path(__file__).parent / "fixtures", raw)
+        index = {path.relative_to(raw).as_posix(): dict(collection=path.parent.name, name=path.stem, sha256=stu._sha(path))
+                 for path in raw.glob("*/*.xml") if path.parent.name in ("db", "types", "tag_tables", "technology")}
+        for suffix, key in s7_cache.TIA_VERSIONS.items():
+            with self.subTest(key=key), patch.object(s7_cache, "_process", side_effect=self.probe), \
+                    patch.object(s7_cache, "_cached_paths", return_value=({}, self.work / "map.json")):
+                self.project = self.project.with_suffix(suffix.upper())
+                self.project.write_bytes(b"metadata")
+                self.before = s7_cache._fingerprints(self.project)
+                self.calls.clear()
+                cfg = BindingConfig(plc_project_path=str(self.project))
+                project = dict(path=str(self.project), tia_major_version=int(suffix[3:5]), tia_version_key=key,
+                               saved_last_modified_utc="2026-01-01T00:00:00Z", is_modified=False)
+                receipt = dict(ok=True, schema="tia-openness-collector/v1", command="export", project=project,
+                               capture=dict(saved_revision_stable=True), cpu_name="CPU", raw_root=str(raw), cache_index=index)
+                (raw / "collector_receipt.json").write_text(json.dumps(receipt))
+                result = s7_cache.prepare_s7(cfg, raw, self.work / "cache")
+                opts = result.hmi_options
+                rules = s7_cache._skill()[1]
+                manifest = rules.load_manifest(opts["tia_tags_manifest"], tia_plc="CPU")
+                proof = manifest["provenance"]
+                self.assertEqual(proof[s7_cache.snapshot_key(self.project)], s7_cache._fingerprints(self.project.resolve()))
+                self.assertEqual(proof["aglink_cache_sha256"], stu._sha(opts["aglink_cache"]))
+                tags, *_ = SimaticML().read(raw, receipt, {})
+                tag = next(tag for tag in tags if tag.eligibility == "eligible")
+                item = DiffItem(canonical_key=tag.canonical_key, symbolic_path=tag.symbolic_path, new_tag=tag)
+                self.assertEqual(stu._manifest(result, raw, [item])["manifest_sha256"], manifest["manifest_sha256"])
+                self.assertEqual(s7_cache.prepare_s7(cfg, raw, self.work / "cache", reuse_only=True), result)
+                expected = ["S7PlusInput" + suffix]
+                if suffix == ".ap21":
+                    expected.append("S7PlusInput.ap20")
+                self.assertEqual(self.calls, expected)
+                (self.project.parent / s7_cache._COMPONENTS[0]).write_bytes(key.encode())
+                with self.assertRaisesRegex(ValueError, "指纹"):
+                    s7_cache.prepare_s7(cfg, raw, self.work / "cache", reuse_only=True)
+
+    @unittest.skipUnless(os.name == "nt", "Requires the .NET Framework compiler")
+    def test_compiled_g2_extension_filter_without_loading_the_driver(self):
+        # A different entry point exercises just the predicate, never the native worker.
+        csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework/v4.0.30319/csc.exe"
+        harness = self.work / "Check.cs"
+        harness.write_text("""
+using System.Collections.Generic;
+static class G2Pins { internal static Dictionary<string,string> Files = new Dictionary<string,string>(); }
+static class Check {
+    static void Main(string[] args) {
+        foreach (string path in args) System.Console.Write(G2SymbolProbe.IsTiaProject(path) ? '1' : '0');
+    }
+}
+""")
+        exe = self.work / "Check.exe"
+        subprocess.run([csc, "/nologo", "/noconfig", "/reference:System.dll", "/reference:System.Web.Extensions.dll",
+                        "/platform:x86", "/main:Check", "/out:" + str(exe), harness, s7_cache._PROBE_SOURCE],
+                       cwd=self.work, check=True, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        names = ["x.AP" + s for s in ("14", "15", "15_1", "16", "17", "18", "19", "20", "21",
+                                     "13", "15_0", "15_2", "22", "21.zip", "16_1")]
+        self.assertEqual(subprocess.check_output([exe, *names], cwd=self.work, timeout=10,
+                                                creationflags=subprocess.CREATE_NO_WINDOW), b"111111111000000")
+
+    def test_old_project_rejection_never_gets_an_ap20_alias(self):
+        project = self.project.with_suffix(".AP15_1")
+        project.write_bytes(b"older")
+        report = dict(activation=1, module_verified=True, load="0xFFFA0075")
+        with patch.object(s7_cache, "_process", return_value=json.dumps(report)) as run, self.assertRaises(ValueError):
+            s7_cache._generate(project, s7_cache._fingerprints(project), "mcgs_pro", self.output)
+        run.assert_called_once()
+        self.assertFalse(self.output.exists())
+
     def test_probe_digest_reuse_and_tamper_rejection(self):
         root = self.work / "cache"
         exe, digest = s7_cache._probe(root)

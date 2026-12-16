@@ -18,6 +18,18 @@ from .base import IPlcSourceAdapter, PlcCapabilities
 from .simaticml import SimaticML
 from .tia_daemon import SCHEMA, TiaDaemonClient, _default_collector
 
+TIA_VERSIONS = {".ap14": "14sp1", ".ap15": "15", ".ap15_1": "15.1",
+                **{f".ap{major}": str(major) for major in range(16, 22)}}
+
+
+def check_tia_version(path, project, *, require_major=False):
+    key = TIA_VERSIONS.get(Path(path).suffix.casefold())
+    if (key is None or project.get("tia_version_key", key) != key
+            or ((require_major or "tia_major_version" in project)
+                and str(project.get("tia_major_version")) != key[:2])):
+        raise ValueError("TIA 工程扩展名与采集版本不符，请重新扫描")
+
+
 _INCONSISTENT = re.compile(
     r"Inconsistent\s+blocks\s+and\s+PLC\s+data\s+types\s*\(UDT\)\s+cannot\s+be\s+exported\b", re.I)
 
@@ -107,7 +119,7 @@ def _validate(receipt: dict, command: str):
 
 class TiaPortalAdapter(IPlcSourceAdapter):
     capabilities = PlcCapabilities(
-        platform="tia_portal", project_extensions=(".ap18", ".ap19", ".ap20", ".ap21"),
+        platform="tia_portal", project_extensions=tuple(TIA_VERSIONS),
         addressing_modes=("symbolic",), live_source="TiaOpennessCollector.exe",
         offline_source="SimaticML raw_root", incremental=True,
     )
@@ -162,7 +174,7 @@ class TiaPortalAdapter(IPlcSourceAdapter):
             detail = data.get("error") or stderr
             if command == "export" and isinstance(detail, str) and _INCONSISTENT.search(detail):
                 raise RuntimeError(_compile_hint(detail, data.get("block_name")))
-            raise RuntimeError(report_tia_error(command, code, detail, exit_code))
+            raise RuntimeError(report_tia_error(command, code, detail, exit_code, open_projects=data.get("open_projects")))
         _validate(data, command)
         return data
 
@@ -183,6 +195,7 @@ class TiaPortalAdapter(IPlcSourceAdapter):
             if (not isinstance(observed, dict) or not isinstance(observed.get("path"), str)
                     or Path(observed["path"]).resolve() != source):
                 raise ValueError("TIA 探测回执的工程与请求不符")
+            check_tia_version(source, observed)
         allowed = ("attach", "headless") if allow_headless_open else ("attach",)
         if "access_mode" in data and data["access_mode"] not in allowed:
             raise ValueError("TIA 探测回执的访问模式与请求不符")
@@ -213,6 +226,7 @@ class TiaPortalAdapter(IPlcSourceAdapter):
             # and XML digest from its own previous native receipt.
             args.extend(["--cache-index", str(previous)])
         data = self._invoke("export", *args)
+        check_tia_version(project, data["project"])
         if Path(data["raw_root"]).resolve() != root or Path(data["project"]["path"]).resolve() != project:
             raise ValueError("采集回执的工程或缓存目录与请求不符")
         # The JSONL envelope adds transport fields without modifying the v1

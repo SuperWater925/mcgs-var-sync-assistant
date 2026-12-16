@@ -19,8 +19,8 @@ namespace TiaOpennessCollector
     // a request. PLC software, blocks, tag tables and export delegates are request-local.
     internal sealed class SessionPool<T> : IDisposable where T : class, IPooledSession
     {
-        private readonly Dictionary<(int Major, string Path), T> sessions =
-            new Dictionary<(int, string), T>();
+        private readonly Dictionary<(string VersionKey, string Path), T> sessions =
+            new Dictionary<(string, string), T>();
 
         private static string Normalized(string path) => Path.GetFullPath(path).ToLowerInvariant();
         internal int Count => sessions.Count;
@@ -31,7 +31,7 @@ namespace TiaOpennessCollector
             catch (Exception ex) { Console.Error.WriteLine("Release: " + ex.GetBaseException().Message); }
         }
 
-        private void Remove((int Major, string Path) key)
+        private void Remove((string VersionKey, string Path) key)
         {
             var session = sessions[key];
             sessions.Remove(key);
@@ -54,25 +54,27 @@ namespace TiaOpennessCollector
                 if (!sessions[key].IsAlive) Remove(key);
             return sessions.Select(entry => new
             {
-                project = projectPath(entry.Value), tia_major_version = entry.Key.Major, process_id = entry.Value.ProcessId
+                project = projectPath(entry.Value), tia_major_version = TiaRelease.All.Single(r => r.Key == entry.Key.VersionKey).Major,
+                tia_version_key = entry.Key.VersionKey, process_id = entry.Value.ProcessId
             }).ToArray();
         }
 
-        private bool Current((int Major, string Path) key, T session)
+        private bool Current((string VersionKey, string Path) key, T session)
         {
             try
             {
                 if (session.IsAlive && session.RefreshForReuse()) return true;
             }
+            catch (CollectorException ex) when (ex.Code == "TIA_ACCESS_DENIED") { throw; }
             catch (Exception ex) { Console.Error.WriteLine("Stale attachment: " + ex.GetBaseException().Message); }
             Remove(key);
             return false;
         }
 
         // list-sessions can read an already-attached process without creating a second client.
-        internal ProjectInfo TrySnapshot(int major, string path, int pid, Func<T, ProjectInfo> read)
+        internal ProjectInfo TrySnapshot(string versionKey, string path, int pid, Func<T, ProjectInfo> read)
         {
-            var key = (major, Normalized(path));
+            var key = (versionKey, Normalized(path));
             if (!sessions.TryGetValue(key, out var session) || session.ProcessId != pid || !Current(key, session))
                 return null;
             try { return read(session); }
@@ -84,9 +86,9 @@ namespace TiaOpennessCollector
             }
         }
 
-        internal string Run(int major, string project, Func<T> connect, Func<T, bool, string> capture)
+        internal string Run(string versionKey, string project, Func<T> connect, Func<T, bool, string> capture)
         {
-            var key = (major, Normalized(project));
+            var key = (versionKey, Normalized(project));
             bool cached = sessions.TryGetValue(key, out var session);
             bool reuse = cached && Current(key, session);
             bool retried = cached && !reuse;

@@ -1,7 +1,7 @@
 # 昆仑通态变量同步助手
 
 [![GNU AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](../LICENSE)
-[GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [v0.1.0 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) · [使用手册](../README.md)
+[GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [v0.1.1 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.1) · [使用手册](../README.md)
 
 ## Windows x64 开箱即用绿色版
 
@@ -9,8 +9,8 @@
 
 | 发布文件 | 用途 |
 | --- | --- |
-| `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` | 绿色版。含自包含桌面端、采集器、嵌入式 Python 3.14.7、同步引擎、Stu v2 和 Pro 长名桥接、运行资料及校验工具 |
-| `mcgs-var-sync-assistant-v0.1.0-source.zip` | 给开发者的源码、测试和构建工具。含自研桥接源码，需另备发布资产 |
+| `mcgs-var-sync-assistant-v0.1.1-win-x64-portable.zip` | 绿色版。含自包含桌面端、采集器、嵌入式 Python 3.14.7、同步引擎、Stu v2 和 Pro 长名桥接、运行资料及校验工具 |
+| `mcgs-var-sync-assistant-v0.1.1-source.zip` | 给开发者的源码、测试和构建工具。含自研桥接源码，需另备发布资产 |
 | `SHA256SUMS.txt` | 两个 ZIP 的 SHA-256。请从可信发布渠道获取 |
 
 本项目与 `bridges/mcgs-engineering/` 的自研代码采用 [GNU AGPL-3.0](../LICENSE)。运行时许可见[第三方说明](../THIRD_PARTY_NOTICES.md)。包中无用户工程、台账或西门子、昆仑通态的原厂安装介质、DLL、CHM、驱动或运行时。采集博图、读写组态工程和连接设备仍需[相应厂商软件、授权和本机组件](../README.md#运行环境与桥接组件)。
@@ -21,7 +21,7 @@
 
 ```powershell
 Get-Content -LiteralPath .\SHA256SUMS.txt
-Get-FileHash -Path .\mcgs-var-sync-assistant-v0.1.0-*.zip -Algorithm SHA256 |
+Get-FileHash -Path .\mcgs-var-sync-assistant-v0.1.1-*.zip -Algorithm SHA256 |
     Select-Object Hash, Path | Format-List
 ```
 
@@ -76,7 +76,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 ### 第一次绑定真实工程
 
 1. **选工作副本。** 在「同步工程」点「＋ 添加工程」，用「查找 CPU」和「查找设备」核对 PLC、触摸屏、设备名称与驱动。单 CPU 可留空，多台时请明确选择。工程已有变量时，保存设置后可点「识别已有变量」。
-2. **区分两种设置。** 「写入方式」默认「自动模式」（`auto`）。Stu 自动发现已打开的目标工程，Pro 使用已配置的匹配连接。工程未打开且能独占访问时，可离线备份、写入并回读 12 张表。「同步方式」设为「自动同步」时，「立即同步」和自动监控都可能执行符合条件的零引用删除。首次使用建议选「手动确认」。
+2. **区分两种设置。** 「写入方式」默认「自动模式」（`auto`）。Stu 和 Pro 均可自动发现已打开的目标工程。工程未打开且能独占访问时，可离线备份、写入并回读 12 张表。「同步方式」设为「自动同步」时，「立即同步」和自动监控都可能执行符合条件的零引用删除。首次使用建议选「手动确认」。
 3. **先对比再写入。** 点「仅对比查看」，在「变量对比」核对名称、类型、注释和画面使用情况。确认所选行后依次点「写入前检查」「同步已选变量」。任务在后台处理，进度见「最近活动」。如遇超时，请先核对「同步记录与恢复」和「诊断信息」，不要连续提交。只读驱动可对比并导出结果。
 
 ### 本版同步范围
@@ -87,9 +87,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 
 ### 如何复用连接和缓存
 
+**博图工程选择。** 支持 V14 SP1 / V15 / V15.1 / V16–V21，对应 `.ap14` / `.ap15` / `.ap15_1` / `.ap16`–`.ap21`。版本路由已做离线验证，实际采集需安装相应的 Openness。查找 CPU 遇到权限不足时，请以普通权限打开博图，或以管理员身份启动助手。若博图打开了其他工程，按提示中的完整路径核对同名副本。只读查找允许刚打开工程时的时间戳更新，导出仍检查工程版本。
+
+**McgsPro 在线自动发现。** 当 `.MCP` 已被编辑器锁定，「查找设备」可在线只读查询设备目录。助手优先使用预设连接，否则按路径、进程号和启动时间匹配实例。多个实例同时打开同一工程时，请先保留一个再重试。
+
 首次博图查找或导出会按需启动常驻采集器 `daemon`，同一工程可复用连接。请保留定版采集器和配置文件，首次连接仍须核对 Openness 授权。Stu 客户端和 S7Plus G2 符号转换复用各自的常驻 Worker，减少重复启动开销。Stu 请求串行执行，工作进程超时或通信失败后不自动重放写入。Jet 直读在校验后的副本中读取设备与实时库，按需扩展到引用检查。写入前仍核对完整前像。XML、解析结果与 S7Plus 符号缓存按来源和指纹复用，缓存与台账不随包分发。
 
-源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 803 项 Python 测试，常规隔离环境下 762 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,352 项断言，含内置 Python 选择、启动参数、重连与诊断。UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
+源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging` 时，采集器检查只对独立子进程执行 `ready → ping → shutdown`，核对零附着和退出码 0。本版包含 819 项 Python 测试，常规隔离环境下 778 项通过、41 项因外部条件跳过。Release SelfTest 覆盖 1,352 项断言，含内置 Python 选择、启动参数、重连与诊断。UiCheck 静态检查 167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属及非模态操作要求。整体验收不连接真实编辑器，不执行现场热删或实机 F4。
 
 ### 如何读体检结果
 
@@ -103,12 +107,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1
 
 - **运行时。** 绿色版应识别到 `runtime\python\python.exe`、内存 SQLite 查询、自包含 .NET 8 桌面运行时和内置 Stu / Pro 业务组件。轻量包则需本机 Python 3.11+、.NET 8 Windows Desktop Runtime 和配套桥接目录。WindowsApps 商店别名不能代替 Python 解释器。
 - **找不到解析脚本。** 显式配置与 `MCGS_ENGINEERING_ROOT` 优先于内置桥接。默认使用包内 `bridges/mcgs-engineering/`，`turnkey-location.json` 通过相对路径指向 `bundle/`。若内置文件缺失或损坏，请完整重新解压。仅在无内置包时才查找本机安装和源码目录。解析脚本就绪不能证明在线写入可用。
-- **原厂条件。** 体检另查 .NET Framework 4.8、采集器、V18 至 V21 PublicAPI、Openness 本地组、McgsStu / McgsPro / iFA Evolution 目录与 18765 端口的监听表，不连接博图或已运行的服务。使用前请核对相应授权、驱动和数据库访问组件。
-- **Pro ABI 和模板。** 绿色版提供匹配的 ABI 参考资料和运行文件。源码包独立构建时，须按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)另备资料。新建工程和部分离线测试需要的 `blank-project*.json` 模板不随包分发。
+- **原厂条件。** 体检另查 .NET Framework 4.8、采集器、V14 SP1 至 V21 PublicAPI、Openness 本地组、McgsStu / McgsPro / iFA Evolution 目录与 18765 端口的监听表，不连接博图或已运行的服务。使用前请核对相应授权、驱动和数据库访问组件。
+- **Pro ABI 和模板。** 绿色版提供匹配的 ABI 参考资料和运行文件。源码包独立构建时，须按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/bridges/mcgs-engineering/README.md)另备资料。新建工程和部分离线测试需要的 `blank-project*.json` 模板不随包分发。
 
 | 本版配套文件 | SHA-256 |
 | --- | --- |
-| 两种包 `TiaOpennessCollector.exe` | `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A` |
+| 两种包 `TiaOpennessCollector.exe` | `7CED8714A4FA5D84D2463917631C480A457409B6DF5302C1CD2C2EEEF73F2CCF` |
 | 两种包 `PlcMcgsSync.App.exe` | `FDEB2A6BBD24B2E63A3C66AF5589195513810EC68F40EC1B9B25F3FA79CD6BF6` |
 | 标准 Release 与轻量包 `PlcMcgsSync.App.dll` | `65DAA9CB73BEB0935A684D2612834C3FB58669570B605DA8D7ADF9AD9C159E3F` |
 | 自包含绿色版 `PlcMcgsSync.App.dll` | `51E2CBB43D793B07CE8C8FEFDB6EEAA37BD40FF81DDE5C3E28E0A56D3350C277` |
@@ -157,7 +161,7 @@ $testDir = Join-Path $env:TEMP ('PlcMcgsSync-links-' + [guid]::NewGuid().ToStrin
 
 ```powershell
 $assets = Join-Path $env:TEMP 'PlcMcgsSync-OOB'
-$out = '.\dist\mcgs-var-sync-assistant-v0.1.0-win-x64-portable'
+$out = '.\dist\mcgs-var-sync-assistant-v0.1.1-win-x64-portable'
 .\packaging\Build-PortableBundle.ps1 -Standalone -BridgeStagingDir $assets -OutDir $out -Zip
 .\packaging\Verify-Bundle.ps1 -BundleRoot $out
 pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
@@ -171,7 +175,9 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 
 绿色版在独立目录中离线发布 `win-x64` 自包含桌面端，不覆盖工作区的 `bin/Release/`。包内桌面目录共 465 个文件，含 4 个应用文件、459 个运行时文件和 2 份许可说明。构建器合并仓内 485 个桥接文件与配套资产，生成 `bundle/bundle.json` 和 `turnkey-location.json`。仓内已有的两份 Pro 清单与资产目录中的配套版本须一致。外部发布资产和生成的 ZIP 不进入源码仓库。
 
-**Pro 校验内包。** 构建器按 `source-and-dependency-manifest.json` 将仓内 178 份 `sources/` 源码与外部 161 份 `artifacts/` 资料原样写入 `bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-pack.zip`。共 339 个条目，路径使用正斜杠，以 `sources/` 或 `artifacts/` 开头。内包采用 STORE，固定顺序和时间，不含目录条目。外层保留同级清单和两份 ABI 目录文件，省去这两棵深层文件树。
+**Pro 校验内包。** 构建器按 `source-and-dependency-manifest.json` 将仓内 178 份 `sources/` 源码与外部 161 份 `artifacts/` 资料写入 `bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-pack.zip`。共 339 个条目，路径使用正斜杠，以 `sources/` 或 `artifacts/` 开头。内包采用 STORE，固定顺序和时间，不含目录条目。外层保留同级清单和两份 ABI 目录文件，省去这两棵深层文件树。
+
+构建器先按原始清单验证全部输入。绿色包清空一份静态说明中的本机帮助文件路径，其他 338 份内容保留原字节。原始清单及预编译 DLL 保持不变。生成的便携校验器按文件名和固定的公开 SHA-256 校验这份说明，并保留原始摘要供依赖关系解析。内包和校验器一同纳入桥接目录的定版摘要。
 
 **路径与隔离验收。** 构建器和 `Verify-Bundle.ps1` 均拒绝外层相对路径超过 120 个字符的文件。`Test-StandaloneBundle.ps1` 用 Windows 自带工具将绿色包解压至含中文和空格的深目录，逐项检查完整路径不超过 230 个字符。测试隔离用户目录，从 `PATH` 移除系统 Python、PowerShell 7 和 .NET，用 Windows PowerShell 5.1 体检、核对内置组件，并用内置 Python 验证 Pro 内包和 ABI 资料。随后在临时端口启动引擎，核对健康、驱动与只读扫描结果，再停止该实例并清理目录。该测试不启动桌面应用，不验证真实编辑器的在线写入。
 

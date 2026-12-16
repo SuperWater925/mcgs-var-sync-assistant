@@ -42,7 +42,7 @@ class TiaErrorTranslation(unittest.TestCase):
     def test_known_collector_codes_hide_raw_paths_and_have_actionable_hints(self):
         for code, hint in (
             ("PROJECT_CHANGED", "重新扫描"), ("PROJECT_MISMATCH", "工程路径"),
-            ("PROJECT_NOT_OPEN", "无头只读探测"), ("PROJECT_NOT_FOUND", "工程文件"),
+            ("PROJECT_NOT_OPEN", "后台只读打开"), ("TIA_ACCESS_DENIED", "权限不足"), ("PROJECT_NOT_FOUND", "工程文件"),
             ("PROJECT_INCOMPLETE", "PEData.plf"), ("CPU_NOT_FOUND", "探测 CPU"),
             ("CPU_AMBIGUOUS", "选择"), ("OPENNESS_NOT_FOUND", "博图版本"),
             ("OPENNESS_UNAVAILABLE", "访问权限"), ("API_VERSION_MISMATCH", "接口版本"),

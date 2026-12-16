@@ -265,7 +265,7 @@ class TiaSourceTests(unittest.TestCase):
     def test_collector_failure_propagates_diagnostic_without_retry(self):
         failed = CompletedProcess([], 1, '{"ok":false,"error_code":"PROJECT_NOT_OPEN","error":"请打开工程"}', "")
         with patch("subprocess.run", return_value=failed) as execute:
-            with self.assertRaisesRegex(RuntimeError, "PROJECT_NOT_OPEN.*请打开工程"):
+            with self.assertRaisesRegex(RuntimeError, "未检测到博图已打开该工程.*后台只读打开"):
                 self.adapter.collect(self.binding)
             execute.assert_called_once()
         self.assertEqual(self.db.list_blocks(self.binding.binding_id), [])

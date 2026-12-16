@@ -429,6 +429,10 @@ def _read_copy(path, hmi_platform, plc_platform, skill_root, *, inventory=False)
 
 def _inspect(path, hmi_platform, plc_platform, skill_root):
     path, expected, before, raw = _read_copy(path, hmi_platform, plc_platform, skill_root)
+    return _device_report(path, expected, before, raw, plc_platform)
+
+
+def _device_report(path, expected, before, raw, plc_platform):
     devices, windows = [], {}
     for number, dev in enumerate(raw["rows"], 1):
         ui = dev["ui_path"]
@@ -436,7 +440,7 @@ def _inspect(path, hmi_platform, plc_platform, skill_root):
         selected = plc_platform or next(iter(spec.compatible_plc_platforms), "tia_portal")
         result = evaluate_driver_compatibility(selected, expected, spec.driver_id)
         display = str(number)
-        windows[display] = dev["window"]
+        windows[display] = display if raw.get("online") else dev["window"]
         devices.append(dict(device_row=display, device_name=dev["name"], driver_id=spec.driver_id,
                             driver_display_name=spec.display_name, ui_module=PureWindowsPath(ui).name,
                             ui_path=ui, addressing_mode=spec.addressing_mode, channel_count=dev["count"],
@@ -447,8 +451,34 @@ def _inspect(path, hmi_platform, plc_platform, skill_root):
                 project_sha256=before, device_count=len(devices), devices=devices), windows
 
 
-def inspect_hmi_devices(hmi_project_path, *, hmi_platform=None, plc_platform=None, skill_root=None) -> dict:
-    return _inspect(hmi_project_path, hmi_platform, plc_platform, skill_root)[0]
+def _pro_device_report(binding, path, plc_platform, work_root):
+    from .auto_route import _online_pro
+    if work_root is None:
+        with tempfile.TemporaryDirectory(prefix="PlcMcgsSync-Pro-") as temp:
+            result = _online_pro(binding, path, Path(temp) / "connections", devices=True)
+    else:
+        result = _online_pro(binding, path, Path(work_root).resolve() / "connections", devices=True)
+    if result is not None:
+        digest, rows = result
+        return _device_report(path, "mcgs_pro", digest, dict(family="Pro", online=True, rows=rows), plc_platform)
+
+
+def inspect_hmi_devices(hmi_project_path, *, hmi_platform=None, plc_platform=None, skill_root=None,
+                        work_root=None) -> dict:
+    from .mcgs_stu_bridge import _released
+    from engine.ir.models import BindingConfig
+
+    path = local_project_path(hmi_project_path)
+    if (path.suffix.casefold() == ".mcp" and hmi_platform in (None, "mcgs_pro")
+            and (plc_platform is None or plc_platform in _PREFERRED)
+            and (os.path.lexists(path.with_suffix(".ldb")) or os.name == "nt" and not _released(path))):
+        # The user is still choosing a device. Request the device tree alone,
+        # then apply the same driver classification as for a detached copy.
+        binding = BindingConfig(hmi_project_path=str(path), hmi_platform="mcgs_pro")
+        live = _pro_device_report(binding, path, plc_platform, work_root)
+        if live is not None:
+            return live[0]
+    return _inspect(path, hmi_platform, plc_platform, skill_root)[0]
 
 
 def verify_project_driver(binding, *, expected_sha256=None):
@@ -467,6 +497,11 @@ def verify_project_driver(binding, *, expected_sha256=None):
         # compare all bytes and re-evaluate the requested driver and device.
         if _sha(local_project_path(binding.hmi_project_path)) != report["project_sha256"]:
             raise ValueError("驱动核验期间工程已变化，请重新扫描")
+    elif binding.hmi_mode == "online_pro" and binding.hmi_options.get("scope_config"):
+        # A resolved online binding must address the same live leaf that
+        # the picker returned. Only offline writes use Jet window keys.
+        path = local_project_path(binding.hmi_project_path)
+        report, windows = _pro_device_report(binding, path, binding.plc_platform, None)
     else:
         report, windows = _inspect(binding.hmi_project_path, binding.hmi_platform, binding.plc_platform, None)
         if trace:

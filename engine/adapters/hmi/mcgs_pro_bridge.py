@@ -484,6 +484,30 @@ def rollback_offline(binding, backup, *, expected_sha256, expected_bak_sha256=No
     return result
 
 
+def _device_rows(catalog):
+    """Project only selectable Pro leaves, never expose raw device buffers."""
+    devices = catalog.get("devices")
+    _check(catalog.get("ok") is True and catalog.get("write_attempted") is False
+           and catalog.get("module_id") == 1 and isinstance(devices, list)
+           and catalog.get("node_count", len(devices)) == len(devices), "McgsPro 设备目录不完整")
+    rows, seen = [], set()
+    for node in devices:
+        fields = node["native_fields"]
+        name, ui, records = fields["name"], fields["uid"], fields["records"]
+        path = node.get("path", [name])
+        _check(isinstance(name, str) and name.strip() and isinstance(ui, str) and "\0" not in name + ui
+               and isinstance(path, list) and path and all(isinstance(part, str) and part for part in path)
+               and path[-1] == name == node.get("native_name", node.get("name")) and isinstance(records, list),
+               "McgsPro 设备路径或通道记录无效")
+        key = tuple(part.casefold() for part in path)
+        _check(key not in seen, "McgsPro 设备路径重复")
+        seen.add(key)
+        if node.get("owned_child_completes"):
+            continue
+        rows.append(dict(name=name, ui_path=ui, count=len(records)))
+    return rows
+
+
 def _online_worker(request):
     """Use the installed native catalog join or cross-check one saved Root85 receipt without resubmitting."""
     from pro_s7plus_bridge import ProBridge as NativeBridge
@@ -526,6 +550,13 @@ def _online_worker(request):
                            connection=None, timeout=180)
     report = dict(stages={}, ok=True, project=str(project), scope_sha256=request["pin"])
     bridge = NativeBridge(args, project, Path.cwd(), report)
+    if request["op"] == "device-catalog":
+        from sync_plc_to_hmi_pro_s7plus import selector
+        # Device discovery needs neither a device selection nor a configured
+        # S7Plus tree. NativeBridge checks the actual document and write flags.
+        catalog_row, = bridge.inspect("devices", [selector("device-catalog", module_id=1)], clean=False)
+        report.update(rows=_device_rows(catalog_row), project_sha256_after=_sha(project))
+        return report
     bridge.capabilities(request.get("dry_run", True))
     if request["op"] == "comments":
         return notes.run_online(bridge, request, report)
@@ -633,6 +664,7 @@ class ProBridge:
 
     SYNC = "sync-plc-online sync"
     CATALOG = "catalog"
+    DEVICES = "device-catalog"
     COMMENTS = "data-edit"
     DRIVER = "siemens-s7plus"
 
@@ -774,6 +806,8 @@ class ProBridge:
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         folder = Path(tempfile.mkdtemp(dir=self.evidence_dir, prefix="pro-online-")).resolve()
         self.last_evidence = folder
+        if command == self.DEVICES:
+            return _worker(folder, dict(op=command, project=str(self.project), scope=str(self.scope), pin=self.pin))
         if command == self.CATALOG:
             return _worker(folder, dict(op="catalog", project=str(self.project), device=self.device,
                                         identity=self.identity, scope=str(self.scope), pin=self.pin))
@@ -832,6 +866,13 @@ class ProBridge:
         self.editor = dict(editor)
         self.expected_sha = report["project_sha256_after"]
         return report
+
+    def device_catalog(self):
+        r = self._call(self.DEVICES)
+        _check(r["project_sha256_before"] == r["project_sha256_after"] and isinstance(r.get("rows"), list),
+               "读取 McgsPro 设备目录时工程已变化")
+        self.uncertain = False
+        return r["project_sha256_after"], r["rows"]
 
     def catalog(self):
         from engine.adapters.hmi.driver_registry import verify_ui_driver
@@ -1217,7 +1258,7 @@ def _dispatch(request):
     op = request.get("op", "offline")
     if op == "offline":
         return _offline_worker(request)
-    if op in ("catalog", "verify_root85", "comments"):
+    if op in ("catalog", "device-catalog", "verify_root85", "comments"):
         return _online_worker(request)
     import native_tool as native
     import mcs_device_s7plus as codec

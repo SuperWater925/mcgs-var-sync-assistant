@@ -186,12 +186,24 @@ internal static class G2SymbolProbe
         return new Report {{"module_verified",true}, {"activation",activation}};
     }
 
+    internal static bool IsTiaProject(string path)
+    {
+        switch (Path.GetExtension(path).ToLowerInvariant())
+        {
+            case ".ap14": case ".ap15": case ".ap15_1": case ".ap16": case ".ap17":
+            case ".ap18": case ".ap19": case ".ap20": case ".ap21":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     static Report Generate(string input, string output, bool tree)
     {
         input = Path.GetFullPath(input);
         output = Path.GetFullPath(output);
         Check(File.Exists(input) && !File.Exists(output) &&
-              (input.EndsWith(".ap20") || input.EndsWith(".ap21")) && output.EndsWith(".aglink"),
+              IsTiaProject(input) && output.EndsWith(".aglink"),
               "input_or_output");
         foreach (var value in new[] {input, output})
             Check(Encoding.Default.GetString(Encoding.Default.GetBytes(value)) == value, "ansi_path");
@@ -202,7 +214,7 @@ internal static class G2SymbolProbe
             var watch = System.Diagnostics.Stopwatch.StartNew();
             uint status = load(input,out root,0);
             report["load"] = "0x" + status.ToString("X8");
-            if (status == 0xFFFA0075 && root == IntPtr.Zero && input.EndsWith(".ap21"))
+            if (status == 0xFFFA0075 && root == IntPtr.Zero && input.EndsWith(".ap21", StringComparison.OrdinalIgnoreCase))
                 return report;
             Check(status == 0 && root != IntPtr.Zero, "project_load_0x" + status.ToString("X8"));
             uint count;

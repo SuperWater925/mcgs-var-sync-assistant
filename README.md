@@ -1,7 +1,7 @@
 # 昆仑通态变量同步助手
 
 [![GNU AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [下载 v0.1.0](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) · [便携包说明](packaging/README.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
+[GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [下载 v0.1.1](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.1) · [便携包说明](packaging/README.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
 
 在 Windows 上将 PLC 标签与触摸屏工程的设备通道和实时库逐项对照。先查看差异、画面引用和写入条件，再按目标工程提交可写项。WPF 桌面端、Python 引擎和 SQLite 台账都在本机运行，代码中的 `PlcMcgsSync` 是内部标识。
 
@@ -9,11 +9,11 @@
 
 **解压即用，双击 `启动-昆仑通态变量同步助手.cmd`。免装 Python，免装 .NET 8，内置 McgsStu 和 McgsPro 自研桥接。**
 
-1. 从 [v0.1.0 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.0) 下载 `mcgs-var-sync-assistant-v0.1.0-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
+1. 从 [v0.1.1 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.1) 下载 `mcgs-var-sync-assistant-v0.1.1-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
 2. [核对 SHA-256](packaging/README.md#收到-zip-后)，在 Windows 文件资源管理器中右键单击绿色版 ZIP，选择「全部解压缩」，解压到可写的新目录。**只解压外层 ZIP，保留内置的 `pro-source-pack.zip` 原样。** 首次启动前可在解压目录运行 `.\Verify-Bundle.ps1` 检查文件完整性。
 3. 双击启动器，也可以直接双击包内的 `PlcMcgsSync.App.exe`。请保留完整目录结构。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查[原厂软件、驱动和访问权限](#运行环境与桥接组件)。需要桌面入口时双击 `安装桌面快捷方式.cmd`。
 
-绿色版可使用 Windows PowerShell 5.1。包内附带 Python 3.14.7、.NET 8.0.21 Windows Desktop Runtime 和自研桥接组件，无需另装 PowerShell 7 或下载源码包。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
+绿色版可使用 Windows PowerShell 5.1。包内附带 Python 3.14.7、.NET 8.0.21 Windows Desktop Runtime 和自研桥接组件，无需另装 PowerShell 7 或下载源码包。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.1)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
 
 ## 核心能力
 
@@ -78,7 +78,7 @@
 
 | PLC 来源 | 设备驱动 | McgsStu · MCS | McgsPro · MCP |
 | --- | --- | --- | --- |
-| 西门子博图 V21，符号寻址 | S7Plus | 可写 | 可写 |
+| 西门子博图 V14 SP1 / V15 / V15.1 / V16–V21，符号寻址 | S7Plus | 可写 | 可写 |
 | 汇川 iFA Evolution，`.inoapp`、`.fasln` 或工程目录，可配置本机 OpenApi 9000 | FreeTag | 可写 | 自动匹配只读 |
 | 通用 CSV、TSV、XLSX | 西门子 S7 TCP / S7-200 SMART、三菱 MC、信捷、Modbus TCP | 只读比对 | 只读比对 |
 | CODESYS / PLCopen XML | CODESYS / OPC UA | 只读比对 | 只读比对 |
@@ -153,7 +153,7 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 ### 如何确认写入结果
 
-默认 `auto` 优先选择已打开且身份匹配的编辑器。Stu 自动发现目标工程，Pro 需要已配置的匹配连接。工程未打开且可独占访问时走离线写入。遇到占用或无法核实工程身份时请停止提交并检查。桌面端在「写入方式 / 检查结果」中显示实际路径，接口回执可查看 `execution_mode`。
+默认 `auto` 优先选择已打开且身份匹配的编辑器。Stu 和 Pro 都支持在线自动发现。McgsPro 优先使用已配置的连接，否则按工程完整路径、进程号和启动时间核对实例。即使 `.MCP` 被编辑器锁定，「查找设备」也可通过匹配实例的在线只读目录列出设备。如果多个实例打开同一工程，请先保留一个。工程未打开且可独占访问时走离线写入。遇到占用或无法核实工程身份时请停止提交并检查。桌面端在「写入方式 / 检查结果」中显示实际路径，接口回执可查看 `execution_mode`。
 
 | 实际路径 | 应看到的证据 |
 | --- | --- |
@@ -178,6 +178,11 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 | 汇川工程 | 准备 iFA Evolution、相应的符号导出条件和 FreeTag 驱动。使用在线 OpenApi 时核对本机地址与端口。 |
 | 触摸屏工程 | 对应的 McgsStu 或 McgsPro、工程实际使用的驱动、本机数据库访问组件（如 ACE）。在线操作还需已验证的桥接产物及与工程匹配的编辑器会话。 |
 
+博图工程按扩展名选择对应的 Openness 版本。V14 SP1 使用 `.ap14`，V15 使用 `.ap15`，V15.1 使用 `.ap15_1`，V16–V21 依次使用 `.ap16`–`.ap21`。版本路由已通过离线测试，现场采集仍需匹配的原厂组件和授权。
+
+- 查找 CPU 时，如博图打开了其他工程，提示会列出实际打开的完整路径。请核对同名副本，或勾选「未打开工程时，允许在后台只读打开」。
+- 跨权限访问被拒绝时，请以普通权限打开博图，或右键选择「以管理员身份运行」启动助手。只读查找 CPU 时允许工程刚打开时的后台时间戳更新，导出仍会检查工程是否发生变化。
+
 首次出现博图访问提示时，请确认采集器路径和来源。按[西门子 Openness 防火墙说明](https://docs.tia.siemens.cloud/r/en-us/v20/tia-portal-openness-api-for-automation-of-engineering-workflows/tia-portal-openness-api/general-functions/tia-portal-openness-firewall)，单次授权可选“是”，需要长期授权且权限允许时可手动选择一次“全部为是”。更换路径或重编可能要求重新授权。
 
 **桥接目录。** 绿色版默认使用包内 `bridges/mcgs-engineering/`，其中 `turnkey-location.json` 按相对路径指向同目录下的 `bundle/`。整包可以一起移动，勿单独拷贝启动器、脚本或 DLL。内置 Stu v2 支持在线删除与替换，Pro 支持 512 字节长名。在线写入仍需核验业务引擎、清单、驱动和编辑器会话。
@@ -186,7 +191,7 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 **McgsPro 运行资料。** 绿色版附带 ABI 参考资料。桥接程序从 `pro-source-pack.zip` 直接在内存中校验 178 份源码和 161 份配套文件，避免在磁盘创建过深的目录。绿色版外层文件的相对路径最长 109 个字符。若 Windows 提示 `0x80010135`，请按[解压说明](packaging/README.md#收到-zip-后)检查下载版本和目标路径。
 
-从源码单独构建绿色版时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/bridges/mcgs-engineering/README.md)另备 ABI 参考资料和 161 份配套文件。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
+从源码单独构建绿色版时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/bridges/mcgs-engineering/README.md)另备 ABI 参考资料和 161 份配套文件。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
 
 ## 连续扫描与缓存
 
@@ -209,7 +214,7 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 ## 从源码构建
 
-在独立源码目录操作，避免覆盖本机已授权的采集器或正在使用的桌面端。从仓库根目录执行，先准备 Python 3.11+（含 SQLite）、.NET 10 SDK、.NET 8 Windows 桌面目标包、.NET Framework 4.8 Targeting Pack 和 TIA Portal V21 的 net48 PublicAPI。直接运行标准 Release 或轻量包需要本机安装 .NET 8 Windows Desktop Runtime。
+在独立源码目录操作，避免覆盖本机已授权的采集器或正在使用的桌面端。从仓库根目录执行，先准备 Python 3.11+（含 SQLite）、.NET 10 SDK、.NET 8 Windows 桌面目标包和 .NET Framework 4.8 Targeting Pack。采集器在运行时查找对应的 Openness PublicAPI。直接运行标准 Release 或轻量包需要本机安装 .NET 8 Windows Desktop Runtime。
 
 ```powershell
 # 桌面端、SelfTest、UiCheck
@@ -224,9 +229,9 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 若 PublicAPI 安装位置不同，给采集器构建命令追加 `"-p:OpennessDir=$env:TIA_OPENNESS_DIR"`，变量须指向包含 `Siemens.Engineering.Base.dll` 和 `Siemens.Engineering.Step7.dll` 的本机目录。两个程序集均不应复制到 Release 输出。
 
-产品版本含构建时的 Git 修订号。复现 v0.1.0 定版元数据时，在桌面端构建命令末尾追加 `-p:SourceRevisionId=f994e59eba53d5672319af026131fcde8143d690`，在采集器构建命令末尾追加 `-p:SourceRevisionId=0d2dd48aaf1ae59362dfe298d82679be8364d593`。还需匹配源码、编译工具链和依赖，最终以 SHA-256 校验结果为准。
+桌面端产品版本含构建时的 Git 修订号。复现 v0.1.1 定版元数据时，在桌面端构建命令末尾追加 `-p:SourceRevisionId=f994e59eba53d5672319af026131fcde8143d690`。采集器不嵌入 Git 修订号。还需匹配源码、编译工具链和依赖，最终以 SHA-256 校验结果为准。
 
-自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.0/bridges/mcgs-engineering)。
+自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.1/bridges/mcgs-engineering)。
 
 ## 发行与无头验收
 
@@ -240,12 +245,12 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 总验收也可单独运行 `.\scripts\Verify-All.ps1`。默认不编译。`-IncludePackaging` 加入只读体检、隔离打包和快捷方式回读。`-ReportOut` 可保存各检查项、跳过原因和清理证据。任一检查失败返回非零退出码。
 
-- **采集器**核对定版 SHA-256 `DFD18EB10510BB24E46E3618E1F384CE05ED04BE17698FF5EEA021AE223E697A`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
-- **引擎与桌面契约。** 本版包含 803 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 762 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,352 项断言，含内置解释器选择、启动与重连、超时及提前退出诊断。UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
+- **采集器**核对定版 SHA-256 `7CED8714A4FA5D84D2463917631C480A457409B6DF5302C1CD2C2EEEF73F2CCF`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
+- **引擎与桌面契约。** 本版包含 819 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 778 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,352 项断言，含内置解释器选择、启动与重连、超时及提前退出诊断。UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
 - **真实 HTTP 链路**用独立临时端口和台账启动引擎，检查健康状态、驱动、CPU 和设备探测。使用仓库 `siemens.csv` 和临时生成的最小只读 MCS 数据建绑定，核对默认 `auto`、差异计划与历史回读，再停机清理。该流程不打开桌面端，不提交工程写入。
 
 **现场验证。** 无头验收不连接真实编辑器，也不执行现场 PLC 通信。投用前请在授权副本上验证设备寻址、原厂 F4、保存和重开后的读数，以及独立备份恢复。引用扫描不完整时，不能仅凭“未找到引用”判断某变量可删除。
 
 ## 开源协议与参与
 
-本项目与 `bridges/mcgs-engineering/` 自研桥接代码均以 **GNU AGPL-3.0**（SPDX `AGPL-3.0-only`）开源。参见[协议全文](LICENSE)、[第三方说明](THIRD_PARTY_NOTICES.md)、[贡献指南](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/CONTRIBUTING.md)与[安全问题反馈](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.0/SECURITY.md)。
+本项目与 `bridges/mcgs-engineering/` 自研桥接代码均以 **GNU AGPL-3.0**（SPDX `AGPL-3.0-only`）开源。参见[协议全文](LICENSE)、[第三方说明](THIRD_PARTY_NOTICES.md)、[贡献指南](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/CONTRIBUTING.md)与[安全问题反馈](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/SECURITY.md)。

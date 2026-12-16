@@ -20,7 +20,7 @@ from engine.ir.models import BindingConfig
 from engine.server import dispatch
 
 
-_PIN = "9705BD959DE63CD783867ED2876080482764450B8A424AD67C3A993C9C74D09E"
+_PIN = "7CED8714A4FA5D84D2463917631C480A457409B6DF5302C1CD2C2EEEF73F2CCF"
 _POPEN = subprocess.Popen
 _STUB = r'''
 import json, os, sys
@@ -78,6 +78,15 @@ class PipeTests(unittest.TestCase):
     @property
     def requests(self):
         return [json.loads(line) for line in self.log.read_text("utf-8").splitlines()]
+
+    def test_versioned_project_names_reach_the_same_pipe_without_rewriting(self):
+        adapter = TiaPortalAdapter(collector_path=self.collector, daemon=self.client)
+        for suffix in ("14", "15", "15_1", "16", "17", "18", "19", "20", "21"):
+            path = self.project.with_name("Case.AP" + suffix)
+            path.touch()
+            self.assertEqual(adapter.inspect(path)["project"]["path"], str(path))
+            self.assertEqual(self.requests[-1]["project"], str(path))
+        self.assertEqual(len(self.children), 1)
 
     def test_lazily_started_shared_pipe_and_shutdown(self):
         self.assertIsNone(self.client.pid)

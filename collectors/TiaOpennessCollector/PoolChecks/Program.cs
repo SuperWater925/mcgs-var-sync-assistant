@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using System.Reflection;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Remoting;
 
@@ -48,10 +51,10 @@ namespace TiaOpennessCollector
             internal readonly List<FakeSession> Sessions = new List<FakeSession>();
             internal int Captures;
 
-            internal string Run(int major = 21, string project = First, bool attached = true,
+            internal string Run(string versionKey = "21", string project = First, bool attached = true,
                 Func<string> capture = null)
             {
-                return Pool.Run(major, project, () =>
+                return Pool.Run(versionKey, project, () =>
                 {
                     var session = new FakeSession(80001 + Sessions.Count, attached);
                     Sessions.Add(session);
@@ -109,11 +112,11 @@ namespace TiaOpennessCollector
                 Check(f.Sessions.Count == 1 && f.Sessions[0].Saw(false, true) && f.Sessions[0].Refreshes > 0,
                     "Case changes should reuse and refresh the original session.");
 
-                f.Run(20, First);
-                f.Run(21, Second);
-                f.Run(21, First);
-                f.Run(20, FirstLower);
-                f.Run(21, Second);
+                f.Run("20", First);
+                f.Run("21", Second);
+                f.Run("21", First);
+                f.Run("20", FirstLower);
+                f.Run("21", Second);
                 Check(f.Pool.Count == 3 && f.Sessions.Count == 3 && f.Captures == 7 &&
                       f.Sessions[0].Saw(false, true, true) && f.Sessions[1].Saw(false, true) &&
                       f.Sessions[2].Saw(false, true), "Major versions and full project paths must isolate sessions.");
@@ -122,7 +125,7 @@ namespace TiaOpennessCollector
                       f.Sessions[0].Disposals == 1 && f.Sessions[1].Disposals == 1 && f.Sessions[2].Disposals == 0,
                     "Targeted disconnect must release only matching projects across versions.");
                 Check(f.Pool.Disconnect(First) == 0, "Disconnecting an absent project must be a no-op.");
-                f.Run(21, Second);
+                f.Run("21", Second);
                 Check(f.Sessions[2].Saw(false, true, true), "The remaining session must still be reusable.");
                 f.Run();
                 Check(f.Pool.Disconnect() == 2 && f.Pool.Count == 0 && f.Pool.Disconnect() == 0 &&
@@ -136,11 +139,11 @@ namespace TiaOpennessCollector
             {
                 f.Run();
                 var first = f.Sessions.Single();
-                var read = f.Pool.TrySnapshot(21, FirstLower, first.ProcessId,
+                var read = f.Pool.TrySnapshot("21", FirstLower, first.ProcessId,
                     s => new ProjectInfo { path = First, process_id = s.ProcessId, is_modified = true });
                 Check(read != null && read.is_modified && read.process_id == first.ProcessId && first.Refreshes == 1,
                     "A matching list request must refresh the attached project.");
-                Check(f.Pool.TrySnapshot(21, First, first.ProcessId + 1, s => read) == null,
+                Check(f.Pool.TrySnapshot("21", First, first.ProcessId + 1, s => read) == null,
                     "Never serve another process from the cached session.");
                 string ping = Json.Codec.Serialize(f.Pool.AttachedSessions(s => First));
                 Check(ping.Contains("80001") && ping.Contains("Furnace.ap21") && ping.Contains("tia_major_version"),
@@ -294,12 +297,158 @@ namespace TiaOpennessCollector
                 "Disposing the pool must release every attached session exactly once.");
         }
 
+        private enum Legacy { WithDefaults = 1 }
+        [Flags] private enum Current { WithDefaults = 1, WithReadOnly = 2 }
+
+        private static void ReleaseRouting()
+        {
+            string[] extensions = { "ap14", "ap15", "AP15_1", "ap16", "ap17", "ap18", "ap19", "ap20", "ap21" };
+            string[] keys = { "14sp1", "15", "15.1", "16", "17", "18", "19", "20", "21" };
+            var folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+            try
+            {
+                using (var f = new Fixture())
+                {
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        string path = Path.Combine(folder.FullName, "unit." + extensions[i]);
+                        File.WriteAllText(path, "");
+                        var release = Options.Parse(new[] { "inspect", "--project", path }).Release;
+                        string expected = i == 0 ? "14.0.1.0" : i == 2 ? "15.1.0.0" : keys[i] + ".0.0.0";
+                        Check(release.Key == keys[i] && release.Api.ToString() == expected && release.Matches(new Version(expected))
+                            && TiaRelease.All.Count(r => r.Matches(release.Api)) == 1, "Wrong API for " + extensions[i]);
+                        var locations = AssemblyLoader.ApiLocations(@"X:\Portal V21\PublicAPI\V21\net48", release);
+                        Check(locations.Contains(@"X:\Portal V21\PublicAPI\" + release.ApiFolder),
+                            "Missing side-by-side API directory.");
+                        // Simulate PE metadata only. No vendor DLL is built, copied or loaded.
+                        const string core = "Siemens.Engineering";
+                        AssemblyName Part(string name) => new AssemblyName { Name = name, Version = release.Api };
+                        var single = AssemblyLoader.Probe(release, folder.FullName,
+                            file => Path.GetFileName(file) == core + ".dll" ? Part(core) : null);
+                        Check(single?.Release == release, "Monolithic assembly was not selected.");
+                        AssemblyName Split(string path) => Part(Path.GetFileNameWithoutExtension(path));
+                        var pair = AssemblyLoader.Probe(release, folder.FullName,
+                            path => Path.GetFileName(path) == core + ".dll" ? null : Split(path));
+                        Check(pair?.Release == release, "Module pair was not selected.");
+                        var mixed = AssemblyLoader.Probe(release, folder.FullName, path =>
+                        {
+                            if (Path.GetFileName(path) == core + ".dll") return null;
+                            var id = Split(path);
+                            if (id.Name.EndsWith(".Step7"))
+                                id.Version = new Version(release.Major, 0, release.Api.Build == 0 ? 1 : 0, 0);
+                            return id;
+                        });
+                        Check(mixed == null, "Mismatched Step7 module accepted.");
+                        f.Run(keys[i]);
+                        f.Run(keys[i]);
+                    }
+                    Check(!TiaRelease.All.Any(r => r.Matches(new Version("14.0.0.0"))), "V14 RTM must not match SP1.");
+                    Check(f.Pool.Count == keys.Length && f.Sessions.All(x => x.Saw(false, true)), "Minor version collision.");
+                    string ping = Json.Codec.Serialize(f.Pool.AttachedSessions(x => First));
+                    Check(ping.Contains("\"tia_version_key\":\"15.1\"") && ping.Contains("\"tia_major_version\":15"),
+                        "Missing minor version or integer major.");
+                }
+            }
+            finally { folder.Delete(true); }
+            Check((Legacy)AssemblyLoader.ExportFlags(typeof(Legacy)) == Legacy.WithDefaults &&
+                (Current)AssemblyLoader.ExportFlags(typeof(Current)) == (Current.WithDefaults | Current.WithReadOnly),
+                "Release-specific export flags failed.");
+            Check(TiaSessionClient.Optional(new AttributeSource(), "ModifiedTimeStamp") is DateTime &&
+                  TiaSessionClient.Optional(new AttributeSource(), "OfSystemLibElement") == null,
+                "Explicit GetAttribute is unavailable.");
+            Check(Json.Codec.Serialize(TiaSessionClient.ReadTechnology(new Cpu { Software = new object() })) == "[]",
+                "A missing technology group must be optional.");
+        }
+
+        internal sealed class AttributeSource : Siemens.Engineering.IEngineeringObject
+        {
+            object Siemens.Engineering.IEngineeringObject.GetAttribute(string name)
+            {
+                if (name == "ModifiedTimeStamp") return DateTime.UtcNow;
+                throw new ArgumentException(name);
+            }
+        }
+
+        internal sealed class FakeProcess : IDisposable
+        {
+            public FileInfo ProjectPath { get; set; }
+            public FileInfo Path { get; set; }
+            public string Mode => "WithUserInterface";
+            public int Id { get { using (var self = Process.GetCurrentProcess()) return self.Id; } }
+            public bool IsModified => false;
+            public DateTime LastModified => new DateTime(2000, 1, 1);
+            public object[] Projects => new object[] { this };
+            public object[] Devices => Array.Empty<object>();
+            public object[] DeviceGroups => Array.Empty<object>();
+            internal Exception Denial;
+            public object Attach()
+            {
+                if (Denial != null) throw Denial;
+                return this;
+            }
+            public void Dispose() { }
+        }
+
+        private static CollectorException Expect(string code, Action action)
+        {
+            try { action(); }
+            catch (CollectorException ex) when (ex.Code == code) { return ex; }
+            throw new InvalidOperationException("Missing error: " + code);
+        }
+
+        private static void AttachmentChecks()
+        {
+            using (var self = Process.GetCurrentProcess())
+                Check(TiaSessionClient.PROCESS_QUERY_LIMITED_INFORMATION == 0x1000 &&
+                    TiaSessionClient.ProcessStart(self.Id) == self.StartTime.ToUniversalTime(), "Wrong process identity.");
+            Expect("TIA_ACCESS_DENIED", () => TiaSessionClient.ProcessFailure(5));
+            var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+            try
+            {
+                var project = new FileInfo(Path.Combine(root.FullName, "test.ap15_1"));
+                File.WriteAllText(project.FullName, "test");
+                var options = Options.Parse(new[] { "inspect", "--project", project.FullName });
+                var api = new AssemblyLoader(options.Release, root.FullName, false);
+                using (var client = new TiaSessionClient(api, options))
+                {
+                    var fake = new FakeProcess { ProjectPath = project, Path = project };
+                    var error = Expect("PROJECT_NOT_OPEN", () => client.Connect(new[] {
+                        new FakeProcess(), new FakeProcess { ProjectPath = new FileInfo(Second) },
+                        new FakeProcess { ProjectPath = new FileInfo(First) },
+                        new FakeProcess { ProjectPath = new FileInfo(FirstLower) } }, true));
+                    var empty = Expect("PROJECT_NOT_OPEN", () => client.Connect(Array.Empty<object>(), true));
+                    Check(empty.OpenProjects.Length == 0, "Unexpected open path.");
+                    Check(error.OpenProjects.SequenceEqual(new[] { First, Second }), "Sorted unique project paths.");
+                    foreach (var denied in new Exception[] { new UnauthorizedAccessException(),
+                        new System.Reflection.TargetInvocationException(new System.ComponentModel.Win32Exception(5)),
+                        new Exception("Access is denied"), new Exception("拒绝访问") })
+                    {
+                        fake.Denial = denied;
+                        Expect("TIA_ACCESS_DENIED", () => client.Connect(new[] { fake }, true));
+                    }
+                    fake.Denial = null;
+                    client.Connect(new[] { fake }, true);
+                    var pe = Path.Combine(Directory.CreateDirectory(Path.Combine(root.FullName, "System")).FullName, "PEData.plf");
+                    File.WriteAllText(pe, "changed");
+                    Check(Program.Capture(client, options, Stopwatch.StartNew(), 0).Contains("\"tia_version_key\":\"15.1\""),
+                        "Attached inspect must tolerate background PEData changes.");
+                    Expect("PROJECT_CHANGED", () => client.Snapshot());
+                    Check(client.RefreshForReuse(), "Warm attachment check failed.");
+                    File.AppendAllText(pe, "saved");
+                    Expect("PROJECT_CHANGED", () => client.Snapshot());
+                    fake.Path = new FileInfo(Second);
+                    Expect("PROJECT_CHANGED", () => client.InspectSnapshot());
+                }
+            }
+            finally { root.Delete(true); }
+        }
+
         private static int Main()
         {
             try
             {
                 RunChecks();
-                Console.WriteLine("PASS  16 in-memory session pool scenarios");
+                Console.WriteLine("PASS  offline V14 SP1-V21, process identity, diagnostics, inspect/export and session pool");
                 return 0;
             }
             catch (Exception ex)
@@ -311,6 +460,8 @@ namespace TiaOpennessCollector
 
         private static void RunChecks()
         {
+            ReleaseRouting();
+            AttachmentChecks();
             KeysAndDisconnect();
             FreshInventory();
             SnapshotAndPing();
@@ -318,7 +469,7 @@ namespace TiaOpennessCollector
             OpaqueExportFailure();
             InvalidSession(deadPid: false);
             InvalidSession(deadPid: true);
-            foreach (var code in new[] { "PROJECT_UNSAVED", "CPU_NOT_FOUND", "EXPORT_FAILED" })
+            foreach (var code in new[] { "PROJECT_UNSAVED", "CPU_NOT_FOUND", "TIA_ACCESS_DENIED", "EXPORT_FAILED" })
                 BusinessFailure(code);
             foreach (var persistent in new[] { false, true })
             {
@@ -330,4 +481,10 @@ namespace TiaOpennessCollector
             DisposePool();
         }
     }
+}
+
+// Offline stand-in for a non-public implementation of the vendor contract.
+namespace Siemens.Engineering
+{
+    internal interface IEngineeringObject { object GetAttribute(string name); }
 }

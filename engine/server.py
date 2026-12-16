@@ -133,7 +133,8 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
             raise ValueError("未知的 PLC 或 HMI 平台")
         # Do not resolve links here. The read-only inspector must verify the original path.
         from engine.adapters.hmi import driver_registry
-        return driver_registry.inspect_hmi_devices(project, hmi_platform=hmi, plc_platform=plc)
+        return driver_registry.inspect_hmi_devices(project, hmi_platform=hmi, plc_platform=plc,
+                                                   work_root=engine.root)
     db = engine.db
     if path == "/api/health" and method == "GET":
         return dict(service="PlcMcgsSync.Engine", version=__version__, active_watchers=engine.active_watchers)

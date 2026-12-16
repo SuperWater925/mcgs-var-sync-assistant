@@ -77,6 +77,11 @@ def _stu_processes():
     return processes()
 
 
+def _pro_processes():
+    from engine.core.orchestrator import _editor_processes
+    return _editor_processes("McgsSetPro.exe")
+
+
 def _connection_file(value):
     if (not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts
             or value.replace("/", "\\").startswith("\\\\") or ":" in os.path.splitdrive(value)[1]):
@@ -120,6 +125,10 @@ def _prepare(work, project, pid, created):
     receipt = _ps(work, "turnkey", "prepare-online", "--family", "stu", "--pid", str(pid), "--no-download")
     if _identity(receipt, "stu") != (pid, created):
         raise ValueError("Stu 挂载目标与发现的进程不符")
+    return _save_connection(work, path, receipt)
+
+
+def _save_connection(work, path, receipt):
     temp = work / (uuid4().hex + ".tmp")
     try:
         with temp.open("x", encoding="utf-8") as stream:
@@ -306,29 +315,110 @@ def verify_stu_reuse(binding: BindingConfig, work_root, expected_connection_sha2
     return binding
 
 
-def _online_pro(binding):
+def _pro_scope(receipt, expected):
+    if _identity(receipt, "pro") != expected:
+        raise ValueError("McgsPro 连接的 PID 或创建时间不符")
+    scope = _connection_file(receipt.get("scope_config"))
+    if sha256(scope.read_bytes()).hexdigest() != receipt.get("scope_sha256"):
+        raise ValueError("McgsPro 桥接配置摘要不符")
+
+
+def _prepare_pro(work, pid, created):
+    # A Pro scope belongs to a process incarnation. A reused scope never
+    # establishes which document is currently open in that process.
+    path = work / f"pro-{pid}-{created}.json"
+    if os.path.lexists(path):
+        cached = _connection_file(str(path))
+        try:
+            _pro_scope(json.loads(cached.read_bytes()), (pid, created))
+            return cached
+        except (FileNotFoundError, ValueError):
+            pass  # Expired automatic receipt. Explicit pins are never replaced.
+    receipt = _ps(work, "turnkey", "prepare-online", "--family", "pro", "--pid", str(pid), "--no-download")
+    _pro_scope(receipt, (pid, created))
+    return _save_connection(work, path, receipt)
+
+
+def _verify_pro(binding, project, *, expected=None, devices=False):
     from .mcgs_pro_bridge import ProBridge
 
     opts = dict(binding.hmi_options)
-    identity = None
     if opts.get("connection"):
-        receipt = json.loads(_connection_file(opts["connection"]).read_bytes())
+        connection = _connection_file(opts["connection"])
+        raw = connection.read_bytes()
+        receipt = json.loads(raw)
         identity = _identity(receipt, "pro")
+        if expected and identity != expected:
+            raise ValueError("McgsPro 连接的 PID 或创建时间已变化")
+        expected = identity
         for key in ("scope_config", "scope_sha256"):
             if key in opts and opts[key] != receipt.get(key):
                 raise ValueError("Pro 连接与指定 scope 不一致")
             opts[key] = receipt.get(key)
     if not opts.get("scope_config") or not opts.get("scope_sha256"):
-        return None
+        raise ValueError("缺少 McgsPro 桥接配置或校验摘要")
     _connection_file(opts["scope_config"])
     route = replace(binding, hmi_mode="online_pro", hmi_options=opts)
-    # The native catalogue validates the scope pin, project path and SHA,
-    # editor identity, device UID and actual driver without issuing an edit.
+    # ProBridge verifies the live actual_project, the saved SHA and scope
+    # on every read. Only the device picker lacks a selected device/CPU.
     bridge = ProBridge.from_binding(route)
-    bridge.catalog()
-    if identity and (bridge.editor["process_id"], bridge.editor["creation_filetime"]) != identity:
+    if devices:
+        result = bridge.device_catalog()
+    else:
+        bridge.catalog()
+        result = route
+    editor = bridge.editor
+    if (not isinstance(editor, dict)
+            or expected and (editor.get("process_id"), editor.get("creation_filetime")) != expected):
         raise ValueError("Pro 连接的 PID 或创建时间已变化")
-    return route
+    if bridge.project != project or ("project_path" in editor and local_project_path(editor["project_path"]) != project):
+        raise ValueError("McgsPro 当前打开的工程路径与所选工程不一致")
+    if opts.get("connection") and _connection_file(str(connection)).read_bytes() != raw:
+        raise ValueError("核验期间 McgsPro 连接回执已变化")
+    return result
+
+
+def _pro_reason(error):
+    from engine.core.errors import user_message
+    message = user_message(error)
+    if isinstance(error, PermissionError) or any(token in message.casefold() for token in
+            ("winerror 5", "access denied", "access is denied", "permission denied", "拒绝访问", "权限不足")):
+        return "访问 McgsPro 权限不足，请以相同权限运行同步助手与 McgsPro"
+    if "unsaved" in message.casefold():
+        return "McgsPro 工程有未保存的更改，请先保存后重试"
+    if ("incorrect pro editor/project identity" in message.casefold()
+            or "scope 或工程身份不符" in message):
+        return "McgsPro 打开的工程与所选路径不一致，请核对同名副本"
+    return "McgsPro 桥接连接失败，" + message
+
+
+def _online_pro(binding, project, work, *, devices=False):
+    with _ATTACH:
+        if any(binding.hmi_options.get(k) for k in ("connection", "scope_config", "scope_sha256")):
+            return _verify_pro(binding, project, devices=devices)
+        try:
+            running = dict(_pro_processes())
+        except OSError as exc:
+            raise ValueError(_pro_reason(exc)) from exc
+        if not running:
+            return None
+        work.mkdir(parents=True, exist_ok=True)
+        matches, failures = [], []
+        for pid, created in sorted(running.items()):
+            try:
+                connection = _prepare_pro(work, pid, created)
+                candidate = replace(binding, hmi_options=dict(binding.hmi_options, connection=str(connection)))
+                result = _verify_pro(candidate, project, expected=(pid, created), devices=devices)
+                matches.append(result)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                failures.append(f"PID {pid}，{_pro_reason(exc)}")
+        if len(matches) > 1:
+            raise _AmbiguousProject("多个 McgsPro 实例打开了同一工程，请指定唯一连接或先关闭重复实例")
+        if not matches:
+            raise ValueError("已检测到 McgsPro，但无法核实所选工程。" + "；".join(failures))
+        if _pro_processes() != running:
+            raise ValueError("McgsPro 进程已变化，请重新连接")
+        return matches[0]
 
 
 def resolve_route(binding: BindingConfig, work_root) -> BindingConfig:
@@ -343,13 +433,19 @@ def resolve_route(binding: BindingConfig, work_root) -> BindingConfig:
     offline = "offline_mcs" if stu else "offline_mcp"
     if mode != offline:
         try:
-            online = (_online_stu(binding, project, Path(work_root).resolve() / "connections")
-                      if stu else _online_pro(binding))
+            discover = _online_stu if stu else _online_pro
+            online = discover(binding, project, Path(work_root).resolve() / "connections")
         except _AmbiguousProject:
             raise
         except (RuntimeError, OSError, ValueError) as exc:
             if mode != "auto":
                 raise ValueError(f"无法核实在线工程，请确认目标工程已在 MCGS 中打开。{exc}") from exc
+            if not stu:
+                try:
+                    assert_offline_available(binding)
+                except ValueError:
+                    raise ValueError(f"工程被占用，无法核实 McgsPro 在线连接。{exc}") from exc
+                return replace(binding, hmi_mode=offline)
             online = None
         if online:
             return online

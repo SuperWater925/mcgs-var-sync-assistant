@@ -51,6 +51,48 @@ function Copy-Tree([string]$From, [string]$To) {
     }
 }
 
+# 发布副本仅移除一份静态说明中的本机帮助路径。先验原始清单，再验公开字节。
+$proofFile = 'coverage-20261101/usable-edit-0001/strategy-prep/node-edit-prep/product-capability-prep/strategy-product-capability-static-proof-0001.json'
+$proofOriginal = 'd2aae10764194f5779d6e6bb995decb78bd42696521172b8d846e101068fa00f'
+$proofPublic = 'ff54775b197a2367cf53281c3465f3b0951bf40803ac81134f7d42baa94c2716'
+
+function New-PublicProof([byte[]]$Bytes) {
+    $json = $utf8.GetString($Bytes)
+    $clean = [regex]::Replace($json, '("local_official_help": \{\s+"path": )"[^"]+"', '$1""')
+    $result = $utf8.GetBytes($clean)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($sha.ComputeHash($result)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($actual -ne $proofPublic) { throw 'Pro 静态说明脱敏结果与发布摘要不符。' }
+    return ,$result
+}
+
+# 原始清单由预编译 DLL 固定，不能重写。仅在生成的绿色包中给校验器加入
+# 一个确切的发布摘要，保留原摘要供引用解析。其余条目和校验逻辑保持原样。
+function New-PublicProofVerifier {
+    $target = Join-Path $output "$assets/portable-engine/portable_support.py"
+    if ((Get-FileHash -LiteralPath $target).Hash -ne '3B8E4F123C2C8B2B16AB86319B29F7178CC291604F782EC87D1888E076027534') {
+        throw 'Pro 校验器源文件与定版不符。'
+    }
+    $source = [IO.File]::ReadAllText($target)
+    $anchor = '    expected = _source_inventory(manifest, sources_only)'
+    $insert = @"
+    # Portable distribution: the static proof omits the publisher's local help path.
+    if not sources_only:
+        for row in manifest["owned_artifacts"]:
+            if row["task_relative_file"] == "$proofFile":
+                original = "$proofOriginal"
+                public = "$proofPublic"
+                if row["sha256"] == original:
+                    row.setdefault("origin_sha256_aliases", []).append(original)
+                    row["sha256"] = public
+                need(row["sha256"] == public, "Unexpected public evidence digest")
+"@
+    $newline = [char]10
+    $insert = $insert.Replace([string][char]13, '') + $newline
+    [IO.File]::WriteAllText($target, $source.Replace($anchor, $insert + $anchor), $utf8)
+}
+
 # 以随源码发布的固定清单为唯一索引。不遍历外部资料中的额外文件，也不把深路径写入发行目录。
 function New-ProSourcePack([string]$Delivery) {
     $manifestPath = Join-Path $Delivery 'source-and-dependency-manifest.json'
@@ -70,6 +112,7 @@ function New-ProSourcePack([string]$Delivery) {
     foreach ($row in $manifest.owned_artifacts) {
         $entries.Add("artifacts/$($row.task_relative_file)", $row.sha256)
     }
+    if ($entries["artifacts/$proofFile"] -ne $proofOriginal) { throw 'Pro 静态说明版本不匹配。' }
     [string[]]$keys = $entries.Keys
     [Array]::Sort($keys, [StringComparer]::Ordinal)
     $archive = [IO.Compression.ZipFile]::Open((Join-Path $Delivery 'pro-source-pack.zip'), [IO.Compression.ZipArchiveMode]::Create)
@@ -93,6 +136,7 @@ function New-ProSourcePack([string]$Delivery) {
             finally { $hash.Dispose() }
             if ($actual -ne $entries[$key]) { throw "Pro 校验资料摘要不符 $key" }
 
+            if ($key -ceq "artifacts/$proofFile") { $bytes = New-PublicProof $bytes }
             # 外层 ZIP 负责压缩。内层固定顺序、时间及属性，保证不同检出时间的包摘要一致。
             $entry = $archive.CreateEntry($key, [IO.Compression.CompressionLevel]::NoCompression)
             $entry.LastWriteTime = [DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
@@ -120,6 +164,7 @@ foreach ($name in 'abi-adapter/catalogs/reference.json.gz','abi-adapter/catalogs
 }
 
 New-ProSourcePack "$output/$assets/delivery/source"
+New-PublicProofVerifier
 
 # Python 嵌入版逐行解析相对路径。根路径须保留末尾的斜杠，不启用用户 site。
 $paths = @('python314.zip','.','Lib/site-packages','../../','../../bridges/mcgs-engineering/scripts')

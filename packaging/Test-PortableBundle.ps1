@@ -284,7 +284,7 @@ try {
 
     $built = & "$PSScriptRoot\Build-PortableBundle.ps1" -OutDir $out -Zip
     $direct = (& "$out\Verify-Bundle.ps1" -Json) | ConvertFrom-Json
-    if (-not $direct.ok -or -not $direct.appNotificationMarkersVerified -or
+    if (-not $direct.ok -or $direct.collectorSha256 -cne $fixedHash -or -not $direct.appNotificationMarkersVerified -or
         -not $direct.appAlwaysOnTopMarkersVerified -or $direct.verified -ne $built.fileCount -or
         $built.pythonSources -ne $pythonCount -or $direct.verifiedPython -ne $pythonCount) { throw '输出目录校验未通过。' }
     # 防止把用户新增文件当作打包残余清除。
@@ -304,7 +304,7 @@ try {
     $manifestFile = Join-Path $unpacked 'bundle-manifest.json'
     $manifest = [IO.File]::ReadAllText($manifestFile) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $checked.ok -or $checked.verified -ne $built.fileCount -or
-        $checked.verifiedPython -ne $pythonCount -or
+        $checked.collectorSha256 -cne $fixedHash -or $checked.verifiedPython -ne $pythonCount -or
         (Get-FileHash -LiteralPath $manifestFile).Hash -ne $built.manifestSha256 -or
         ($manifest.files.path -match '(^|/)(__pycache__|state|\.smoke|\.tmp|\.snapshots|\.venv|logs|.*\.state)/|\.pyc$|\.pdb$|\.sqlite3|/Siemens\..*\.dll$')) {
         throw '解压校验、清单校验或排除规则检查失败。'

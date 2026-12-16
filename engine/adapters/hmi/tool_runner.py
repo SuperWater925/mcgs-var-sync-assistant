@@ -46,7 +46,9 @@ def bridge_transport(argv, env):
     env.update(MCGS_BUNDLE_ROOT=str(bundle), MCGS_PYTHON=sys.executable, MCGS_PWSH=argv[0])
     if action:
         entry = "stu_project.ps1"
-    elif args[:4] == ["turnkey", "prepare-online", "--family", "stu"] and "--no-download" in args:
+    elif (len(args) >= 4 and args[:3] == ["turnkey", "prepare-online", "--family"]
+          and args[3] in ("stu", "pro")
+          and "--no-download" in args):
         entry = "turnkey.py"
     elif args[:4] == ["sync-plc-online", "sync", "--family", "pro"]:
         entry = "sync_plc_to_hmi_online.py"

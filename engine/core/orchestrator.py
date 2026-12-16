@@ -33,9 +33,13 @@ from .sync_trace import current_scan, scan_trace, stage
 
 
 def _stu_processes() -> dict[int, int]:
-    """Return Stu PID and creation FILETIME, including instances with no visible window."""
+    return _editor_processes("McgsSetStu.exe")
+
+
+def _editor_processes(executable: str) -> dict[int, int]:
+    """Return PID and creation FILETIME, including instances with no visible window."""
     if os.name != "nt":
-        raise OSError("无法在非 Windows 主机核实 Stu 退出状态")
+        raise OSError(f"无法在非 Windows 主机核实 {executable} 运行状态")
     import ctypes as ct
     from ctypes import wintypes as wt
 
@@ -62,7 +66,7 @@ def _stu_processes() -> dict[int, int]:
         if not api.Process32FirstW(snapshot, ct.byref(row)):
             raise ct.WinError(ct.get_last_error())
         while True:
-            if row.name.casefold() == "mcgssetstu.exe":
+            if row.name.casefold() == executable.casefold():
                 handle = api.OpenProcess(0x1000, False, row.pid)  # PROCESS_QUERY_LIMITED_INFORMATION
                 if not handle:
                     raise ct.WinError(ct.get_last_error())
@@ -931,7 +935,7 @@ class Orchestrator:
                 and binding.hmi_mode in ("auto", "online_stu") and writable(binding)
                 and not binding.plc_filter.get("raw_root") and type(self.hmi) is McgsStuAdapter
                 and binding.hmi_driver in ("auto", "siemens_s7plus")
-                and Path(binding.plc_project_path).suffix.lower() in (".ap20", ".ap21")
+                and Path(binding.plc_project_path).suffix.lower() in TiaPortalAdapter.capabilities.project_extensions
                 and not any(binding.hmi_options.get(k) for k in
                             ("tia_tags_manifest", "cache_receipt", "aglink_cache")))
 

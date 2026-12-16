@@ -93,7 +93,7 @@ function Invoke-CollectorCase([string]$Case) {
             Assert-CollectorProtocol ($ready['ok'] -and $ready['command'] -ceq 'daemon' -and
                 $ready['schema'] -ceq $schema -and $ready['event'] -ceq 'ready') 'ready 握手'
             Assert-CollectorProtocol ($ready['pid'] -is [long] -and $ready['pid'] -eq $child.Id -and
-                $ready['installed_versions'] -is [array]) 'ready 进程和版本列表'
+                $ready['installed_versions'] -is [array] -and $ready['installed_version_keys'] -is [array]) 'ready 进程和版本列表'
         }
         if ($Case -eq 'shutdown') {
             Invoke-CollectorRequest $child @{ id = '温区一·回读'; command = 'ping' }
@@ -107,7 +107,17 @@ function Invoke-CollectorCase([string]$Case) {
             Invoke-CollectorRequest $child @{ id = '缺工程'; command = 'inspect' } 'INVALID_ARGUMENT'
             Invoke-CollectorRequest $child @{ id = '缺导出目录'; command = 'export'; project = $missing } 'INVALID_ARGUMENT'
             Invoke-CollectorRequest $child @{ id = '错误扩展名'; command = 'inspect'; project = "$missing.invalid" } 'INVALID_ARGUMENT'
-            Invoke-CollectorRequest $child @{ id = '工程不存在'; command = 'inspect'; project = $missing } 'PROJECT_NOT_FOUND'
+            foreach ($ext in 'ap14','ap15','AP15_1','ap16','ap17','ap18','ap19','ap20','AP21') {
+                $project = [IO.Path]::ChangeExtension($missing, $ext)
+                Assert-CollectorProtocol (-not (Test-Path -LiteralPath $project)) "不存在的测试工程 $ext"
+                Invoke-CollectorRequest $child @{ id = "工程不存在-$ext"; command = 'inspect'; project = $project } 'PROJECT_NOT_FOUND'
+                Invoke-CollectorRequest $child @{ id = "禁止导出-$ext"; command = 'export'; project = $project;
+                    out_dir = "$missing.out" } 'PROJECT_NOT_FOUND'
+            }
+            foreach ($ext in 'ap13','ap14_1','ap15_0','ap15_2','ap16_1','ap22','ap+15') {
+                Invoke-CollectorRequest $child @{ id = "无效-$ext"; command = 'inspect';
+                    project = [IO.Path]::ChangeExtension($missing, $ext) } 'INVALID_ARGUMENT'
+            }
             Invoke-CollectorRequest $child @{ id = '导出参数'; command = 'export'; project = $missing;
                 cpu = 'CPU_一'; out_dir = "$missing.out"; cache_index = "$missing.json";
                 force_full = $false; allow_headless_open = $false } 'PROJECT_NOT_FOUND'
