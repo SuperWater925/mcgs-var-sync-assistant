@@ -165,6 +165,8 @@ class PublisherAssetsTests(unittest.TestCase):
     def test_stu_complete_bundle_and_reused_publisher_assets_supply_old_base(self):
         base, _ = self.complete('base-old-pro', with_stu=False)
         current, current_zip = self.complete('base-with-stu', with_stu=True)
+        launcher = (current / 'McgsRun.cmd').read_text(encoding='ascii')
+        self.assertIn(r'"%MCGS_PWSH%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0skill\run.ps1" %*', launcher)
         self.assertFalse((current / 'engine/bridge/source').exists())
         record = self.small_update(current_zip, 'reuse-stu')
         self.assert_precompiled_update(record, base, 'reuse-stu')

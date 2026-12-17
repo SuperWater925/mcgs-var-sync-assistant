@@ -22,7 +22,7 @@ _WORKERS = {"mcgs_stu_cleanup.py": "Stu 离线设备与实时库核验",
 def bridge_command(skill):
     """Keep the dispatcher's public argv for legacy installations and CLI review."""
     return [powershell_executable(), "-NoLogo", "-NonInteractive", "-NoProfile",
-            "-File", str(skill / "run.ps1")]
+            "-ExecutionPolicy", "Bypass", "-File", str(skill / "run.ps1")]
 
 
 def bridge_transport(argv, env):
@@ -58,9 +58,8 @@ def bridge_transport(argv, env):
     if not script.is_file() or not script.resolve().is_relative_to(skill.resolve()):
         raise ValueError(f"便携版缺少独立桥接脚本或路径超出桥接目录：{entry}")
     if action:
-        # Stock Windows PowerShell 5.1 otherwise defaults to Restricted. Keep
-        # signature checks for downloaded files and leave machine policy intact.
-        return [*argv[:i - 1], "-ExecutionPolicy", "RemoteSigned", "-File", str(script), *args], action
+        # Keep the dispatcher's process-only options when substituting the verified worker.
+        return [*argv[:i], str(script), *args], action
     # Both -I and the embedded Python ._pth file exclude script siblings.
     return [sys.executable, "-I", "-B", "-X", "utf8", "-c",
             "import runpy,sys,pathlib;sys.argv=sys.argv[1:];"

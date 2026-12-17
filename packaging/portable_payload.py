@@ -15,6 +15,7 @@ import zipfile
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+RELEASE = "v0.1.4"
 BRIDGE_CONTRACT = "assets/pro-native-bridge/portable-bridge/contract.json"
 BRIDGE_MATERIALIZER = "assets/pro-native-bridge/portable-bridge/materialize.py"
 PACKAGE_INDEX = "references/package-files.sha256.json"
@@ -190,7 +191,7 @@ def _release_bundle(repository: Path, skill: Path, release: str | None):
             or ("size" in hook and (type(hook["size"]) is not int or hook["size"] != artifact["bytes"]))
             or hook["bytes"] != artifact["bytes"] or hook.get("sha256") != artifact["sha256"]):
         raise ValueError("Native hook differs from its bridge artifact")
-    release = release or inventory.get("release") or inventory["contract"]
+    release = release or RELEASE
     business = root / "engine/business"
     pro = _manifest(business / "portable-engine-manifest.json")
     stu = _manifest(business / "stu/stu-engine-manifest.json")
@@ -261,8 +262,10 @@ def verify_delivery(repository: Path, skill: Path):
     verifier = _delivery_verifier(repository, skill)
     root = skill / "bundle"
     metadata = _manifest(root / "bundle.json")
-    _manifest(skill / "turnkey-location.json")
-    expected, _, _ = _release_bundle(repository, skill, metadata.get("release"))
+    pointer = _manifest(skill / "turnkey-location.json")
+    if metadata.get("release") != RELEASE or pointer.get("release") != RELEASE:
+        raise ValueError("Portable bundle and pointer must target " + RELEASE)
+    expected, _, _ = _release_bundle(repository, skill, RELEASE)
     if metadata != expected:
         raise ValueError("Portable bundle does not select the verified components")
     verified = verifier.verify_complete(root, strict_release=True)
@@ -292,10 +295,9 @@ def main(output: Path, repository: Path, staging: Path):
     pro = Path("assets/pro-native-bridge/delivery/source")
     prepare_pro_sources(skill / pro, repository / "bridges/mcgs-engineering" / pro, staging / "pro-assets/delivery/source")
     template = staging / "bundle/bundle.json"
-    release = "v0.1.3"
-    if template.is_file() and _manifest(template).get("release") != release:
-        raise ValueError("Bridge staging release must match " + release)
-    write_pointer(skill, release)
+    if template.is_file() and _manifest(template).get("release") != RELEASE:
+        raise ValueError("Bridge staging release must match " + RELEASE)
+    write_pointer(skill, RELEASE)
     verify_delivery(repository, skill)
 
 

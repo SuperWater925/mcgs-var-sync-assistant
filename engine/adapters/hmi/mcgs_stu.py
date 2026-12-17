@@ -492,7 +492,8 @@ $code = if ($exited) { $p.ExitCode } else { $null }
 @{pid=$p.Id; exited=$exited; exit_code=$code} | ConvertTo-Json -Compress
 """
         payload = dict(pid=stu_pid, created=str(creation_filetime), editor=str(editor), wait=timeout * 1000)
-        proc = subprocess.run([powershell_executable(), "-NoProfile", "-NonInteractive", "-Command", script],
+        proc = subprocess.run([powershell_executable(), "-NonInteractive", "-NoProfile",
+                               "-ExecutionPolicy", "Bypass", "-Command", script],
                               input=json.dumps(payload), encoding="utf-8", errors="replace", capture_output=True,
                               timeout=timeout + 10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if proc.returncode:

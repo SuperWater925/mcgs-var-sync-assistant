@@ -241,11 +241,31 @@ class PortableTurnkey(unittest.TestCase):
     def test_portable_ace_probe_uses_the_same_local_policy_as_data_worker(self):
         probe = load("ace_probe")
         response = subprocess.CompletedProcess([], 0, '{"ready": true}')
-        with patch.object(subprocess, "run", return_value=response) as child:
-            self.assertTrue(probe.offline_status(portable=True)["offline_ready"])
-            self.assertIn("RemoteSigned", child.call_args.args[0])
-            probe.offline_status()
-            self.assertNotIn("-ExecutionPolicy", child.call_args.args[0])
+        for portable in (True, False):
+            with self.subTest(portable=portable), patch.object(subprocess, "run", return_value=response) as child:
+                self.assertTrue(probe.offline_status(portable=portable)["offline_ready"])
+                argv = child.call_args.args[0]
+                self.assertEqual(argv[:-1], [os.environ["MCGS_PWSH"], "-NonInteractive", "-NoProfile",
+                                            "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell command probes")
+    def test_command_probes_keep_process_policy_before_command(self):
+        installation = load("turnkey_installation")
+        doctor = load("pro_native_doctor")
+        shell = Path(os.environ["MCGS_PWSH"])
+        shell.touch()
+        options = SimpleNamespace(powershell_executable=str(shell), install_root=None, editor_executable=None)
+        results = [subprocess.CompletedProcess([], 0, "[]"), subprocess.CompletedProcess([], 0, "7.4.1")]
+        with (patch.object(doctor, "_distribution", return_value=None),
+              patch.object(doctor, "locator_dependency_check", return_value={"status": "passed"}),
+              patch.object(subprocess, "run", side_effect=results) as child):
+            self.assertEqual(installation._powershell_processes(), [])
+            report, _ = doctor.preflight(options)
+        self.assertEqual(report["checks"]["powershell"]["status"], "passed")
+        self.assertEqual(child.call_count, 2)
+        for call in child.call_args_list:
+            self.assertEqual(call.args[0][1:-1], ["-NonInteractive", "-NoProfile",
+                                                  "-ExecutionPolicy", "Bypass", "-Command"])
 
     def test_doctor_verifies_portable_payload_without_vendor_file_index(self):
         self.fixture()

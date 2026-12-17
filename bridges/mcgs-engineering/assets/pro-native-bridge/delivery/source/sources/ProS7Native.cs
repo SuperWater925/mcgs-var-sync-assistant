@@ -168,7 +168,7 @@ namespace McgsInternalBridge {
                 result.InnerBytes = BuildInner(roles, root, freeEntry, mode, out result.NativeParserRecords);
                 var raw = ProS7TypeTree.Read(result.InnerBytes, null);
                 var tree = baseline == null ? raw :
-                    ProS7TypeTree.Read(result.InnerBytes, baseline.RootAliases).AlignTo(baseline);
+                    ProS7TypeTree.Read(result.InnerBytes, baseline.RootAliases).AlignDecoded(baseline,cache);
                 List<Channel> original;
                 using (var controller = OpenDetached(roles, raw.Inner))
                     original = ReadChannels(roles, controller, raw.Paths);
@@ -452,6 +452,7 @@ namespace McgsInternalBridge {
         }
         private sealed class Member {
             internal string Name, Type;
+            internal uint Auxiliary;
             internal int NameStart, NameEnd, End;
         }
         private sealed class Axis {
@@ -459,7 +460,8 @@ namespace McgsInternalBridge {
         }
         private sealed class Definition {
             internal byte Kind;
-            internal string Name, Element, Signature;
+            internal uint Code, Size, Access;
+            internal string Name, Element, Signature, Layout;
             internal int Start, End;
             internal List<Member> Members;
             internal List<Axis> Dimensions;
@@ -469,7 +471,7 @@ namespace McgsInternalBridge {
         internal string Cpu;
         private byte[] typeBytes;
         private sealed class Scalar {
-            internal string ProjectKey, Group, Container, Signature;
+            internal string ProjectKey, Group, Container, Signature, Ancestors;
             internal bool DirectTableMember;
         }
         private readonly Dictionary<string,Scalar> scalars = new Dictionary<string,Scalar>(StringComparer.Ordinal);
@@ -548,9 +550,12 @@ namespace McgsInternalBridge {
                 for (int i = 0; i < count; i++) {
                     byte kind = reader.ReadByte();
                     uint code = reader.ReadUInt32();
-                    var item = new Definition { Kind = kind, Name = Text(reader) };
+                    var item = new Definition { Kind = kind, Code = code, Name = Text(reader) };
                     Text(reader);
-                    item.Signature = item.Name + "\0" + code + "/" + reader.ReadUInt32() + "/" + reader.ReadUInt32();
+                    item.Size = reader.ReadUInt32();
+                    item.Access = reader.ReadUInt32();
+                    item.Layout = "/" + kind + ":" + code + ":" + item.Size + ":" + item.Access;
+                    item.Signature = item.Name + "\0" + code + "/" + item.Size + "/" + item.Access;
                     if (kind == 1 && code == 19) {
                         item.Element = Text(reader);
                         int rank = Count(reader, 8);
@@ -573,7 +578,7 @@ namespace McgsInternalBridge {
                             row.NameEnd = (int)stream.Position;
                             row.Type = Text(reader);
                             Text(reader);
-                            reader.ReadUInt32();
+                            row.Auxiliary = reader.ReadUInt32();
                             row.End = (int)stream.Position;
                             item.Members.Add(row);
                         }
@@ -614,7 +619,7 @@ namespace McgsInternalBridge {
                         at = project.NameEnd;
                         project.Name = alias;
                     }
-                    Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0, "");
+                    Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0, "", "");
                     if (at == 0) return bytes;
                     writer.Write(bytes, at, bytes.Length - at);
                     return rewritten.ToArray();
@@ -635,14 +640,286 @@ namespace McgsInternalBridge {
             return null;
         }
 
+        private Definition Section(string cpu, string group) {
+            var row = Group(cpu,group);
+            return row == null || row.Type.Length == 0 ? null : definitions[row.Type];
+        }
+
+        // G2 uses the same record kind for folders, DBs and structures. Prove a
+        // complete relocation of the two declaration graphs before moving a DB.
+        // A separate, inverse representation occurs in a pruned saved cache:
+        // a declared UDT is materialized at its exact instance path instead.
+        private sealed class LayoutProof {
+            private readonly ProS7TypeTree prior, source;
+            private readonly Dictionary<string,int> uses = new Dictionary<string,int>(StringComparer.Ordinal);
+            private readonly Dictionary<string,string> relocated = new Dictionary<string,string>(StringComparer.Ordinal);
+            private readonly HashSet<string> movedUdts = new HashSet<string>(StringComparer.Ordinal);
+            private readonly Dictionary<Tuple<string,string>,bool> links = new Dictionary<Tuple<string,string>,bool>();
+            private readonly HashSet<string> declared = new HashSet<string>(StringComparer.Ordinal);
+            private readonly HashSet<string> instances = new HashSet<string>(StringComparer.Ordinal);
+
+            internal LayoutProof(ProS7TypeTree prior, ProS7TypeTree source) {
+                this.prior = prior;
+                this.source = source;
+                foreach (var def in source.definitions.Values) {
+                    if (def.Element != null) Use(def.Element);
+                    if (def.Members != null) foreach (var row in def.Members) Use(row.Type);
+                }
+            }
+
+            private void Use(string name) {
+                int count;
+                uses.TryGetValue(name,out count);
+                uses[name] = count + 1;
+            }
+
+            private void Collect(Definition node) {
+                // Follow declaration edges only. A UDT field can also refer to
+                // an unrelated DB type; reachability does not declare that type.
+                foreach (var row in node.Members) {
+                    if (row.Type != node.Name + "." + row.Name) continue;
+                    var child = prior.definitions[row.Type];
+                    if (child.Kind == 2 && declared.Add(row.Type)) Collect(child);
+                }
+            }
+
+            internal void RequireCompact(string cpu, string db) {
+                var old = prior.Section(cpu,"blocks");
+                var next = source.Section(cpu,"blocks");
+                var udts = prior.Section(cpu,"udts");
+                var remaining = source.Section(cpu,"udts");
+                Check(old != null && old.Kind == 2 && next != null && next.Kind == 2 &&
+                      udts != null && udts.Kind == 2 && udts.Name == cpu + "." + prior.Group(cpu,"udts").Name &&
+                      (remaining == null ||
+                      (remaining.Kind == 2 && remaining.Members.Count == 0)), "Not a compact Pro G2 tree.");
+                var a = old.Members.Find(m => m.Name == db);
+                var b = next.Members.Find(m => m.Name == db);
+                Check(a != null && b != null && a.Type == b.Type && a.Auxiliary == b.Auxiliary &&
+                      a.Type == old.Name + "." + db && old.Name == next.Name, "Compact Pro DB identity changed.");
+                Collect(udts);
+                Compare(a.Type,b.Type,a.Type);
+                Check(instances.Count > 0, "No inlined Pro UDT in bound DB.");
+            }
+
+            private void RequireFolder(Definition parent, Member edge) {
+                var folder = source.definitions[edge.Type];
+                Check(folder.Kind == 2 && folder.Code == 20 && folder.Layout == parent.Layout &&
+                      edge.Auxiliary == 0 && uses[edge.Type] == 1, "Invalid or shared Pro folder: " + edge.Name);
+            }
+
+            private void MapBranch(Definition node, Dictionary<string,Member> wanted,
+                                   HashSet<string> folded, bool udts) {
+                foreach (var row in node.Members) {
+                    if (row.Type.Length == 0) continue;
+                    var child = source.definitions[row.Type];
+                    Check(child.Kind == 2 && row.Type == node.Name + "." + row.Name &&
+                          (udts || uses[row.Type] == 1), "Invalid or shared Pro namespace entry: " + row.Name);
+                    Member saved;
+                    if (wanted.TryGetValue(row.Name,out saved)) {
+                        Check(saved.Auxiliary == row.Auxiliary && !relocated.ContainsKey(saved.Type),
+                              "Ambiguous Pro DB or UDT: " + row.Name);
+                        relocated.Add(saved.Type,row.Type);
+                        if (udts && saved.Type != row.Type) movedUdts.Add(saved.Type);
+                    } else {
+                        Check(!folded.Contains(StuS7PlusCaseFold.Fold(row.Name)),
+                              "Ambiguous Pro namespace folder: " + row.Name);
+                        RequireFolder(node,row);
+                        MapBranch(child,wanted,folded,udts);
+                    }
+                }
+            }
+
+            internal void RequireNamespace(string cpu) {
+                foreach (var group in new[]{"blocks","udts"}) {
+                    var old = prior.Section(cpu,group);
+                    var next = source.Section(cpu,group);
+                    Check(old != null && next != null && old.Kind == 2 && next.Kind == 2 &&
+                          old.Members.Count != 0 && old.Name == next.Name && old.Layout == next.Layout &&
+                          uses[next.Name] == 1 &&
+                          old.Name == cpu + "." + prior.Group(cpu,group).Name,
+                          "Missing independent Pro DB and UDT namespaces.");
+                    var wanted = new Dictionary<string,Member>(StringComparer.Ordinal);
+                    var folded = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var row in old.Members) {
+                        Check(row.Type == old.Name + "." + row.Name, "Not a flat Pro declaration: " + row.Name);
+                        wanted.Add(row.Name,row);
+                        folded.Add(StuS7PlusCaseFold.Fold(row.Name));
+                    }
+                    MapBranch(next,wanted,folded,group == "udts");
+                    foreach (var row in old.Members)
+                        Check(relocated.ContainsKey(row.Type), "Missing Pro declaration: " + row.Name);
+                }
+                Check(movedUdts.Count > 0 && new HashSet<string>(relocated.Values,StringComparer.Ordinal).Count ==
+                      relocated.Count, "No bijective Pro DB and UDT relocation.");
+                foreach (var pair in relocated) Compare(pair.Key,pair.Value,null);
+            }
+
+            internal string MovedType(string name) {
+                string target;
+                Check(relocated.TryGetValue(name,out target) && Compare(name,target,null),
+                      "Missing relocated UDT reference in Pro DB: " + name);
+                return target;
+            }
+
+            private string RelocatedType(string name) {
+                string target;
+                if (relocated.TryGetValue(name,out target)) return target;
+                string match = null;
+                foreach (var pair in relocated) {
+                    if (!name.StartsWith(pair.Key + ".",StringComparison.Ordinal)) continue;
+                    Check(match == null, "Ambiguous Pro declaration prefix: " + name);
+                    match = pair.Value + name.Substring(pair.Key.Length);
+                }
+                return match ?? name;
+            }
+
+            // A non-null location means compact comparison. Only full catalog
+            // comparisons can be memoized: compact identities depend on the path.
+            private bool Compare(string left, string right, string location) {
+                if (left.Length == 0 || right.Length == 0) {
+                    Check(left == right, "Pro placeholder changed.");
+                    return false;
+                }
+                var key = Tuple.Create(left,right);
+                bool linked;
+                if (location == null && links.TryGetValue(key,out linked)) return linked;
+                var a = prior.definitions[left];
+                var b = source.definitions[right];
+                Check(a.Kind == b.Kind && a.Code == b.Code && a.Size == b.Size && a.Access == b.Access,
+                      "Pro type or access changed: " + left);
+                if (a.Kind == 0) {
+                    Check(left == right, "Pro scalar reference changed: " + left);
+                    return false;
+                }
+                if (a.Kind == 1) {
+                    Check(a.Dimensions.Count == b.Dimensions.Count &&
+                          left.EndsWith(a.Element,StringComparison.Ordinal) &&
+                          right == left.Substring(0,left.Length-a.Element.Length) + b.Element,
+                          "Pro array type changed: " + left);
+                    for (int i = 0; i < a.Dimensions.Count; ++i) {
+                        var axis = a.Dimensions[i];
+                        Check(axis.First == b.Dimensions[i].First && axis.Last == b.Dimensions[i].Last,
+                              "Pro array bounds changed: " + left);
+                        if (location != null) location += "[" + axis.First.ToString(CultureInfo.InvariantCulture) + "]";
+                    }
+                    return Compare(a.Element,b.Element,location);
+                }
+                if (location == null)
+                    Check(RelocatedType(left) == right, "Pro type relocation mismatch: " + left);
+                else if (left != right)
+                    Check(declared.Contains(left) && right == location && instances.Add(right),
+                          "Unproven compact Pro UDT reference: " + left);
+                Check(a.Members.Count == b.Members.Count, "Pro member count changed: " + left);
+                linked = movedUdts.Contains(left);
+                for (int i = 0; i < a.Members.Count; i++) {
+                    var x = a.Members[i];
+                    var y = b.Members[i];
+                    Check(x.Name == y.Name && x.Auxiliary == y.Auxiliary, "Pro member changed: " + x.Name);
+                    linked |= Compare(x.Type,y.Type,location == null ? null : location + "." + x.Name);
+                }
+                if (location == null) links.Add(key,linked);
+                return linked;
+            }
+
+            internal Lift Locate(Definition top, Member saved, string target) {
+                var move = new Lift { Top = top };
+                var node = top;
+                while (true) {
+                    Member step = null;
+                    foreach (var row in node.Members) {
+                        if (row.Type.Length == 0) continue;
+                        Check(source.definitions[row.Type].Kind == 2, "Not a Pro DB folder: " + node.Name);
+                        if (row.Type != target && !target.StartsWith(row.Type + ".",StringComparison.Ordinal)) continue;
+                        Check(step == null && uses[row.Type] == 1 && row.Type == node.Name + "." + row.Name,
+                              "Ambiguous or shared Pro DB folder: " + row.Name);
+                        step = row;
+                    }
+                    Check(step != null, "Missing original Pro DB: " + target);
+                    if (node == top) move.First = step.Name;
+                    move.Prefix = AppendMember(move.Prefix,step);
+                    if (step.Type == target) {
+                        Check(node != top && step.Name == saved.Name && step.Auxiliary == saved.Auxiliary,
+                              "Pro DB path changed: " + target);
+                        move.Parent = node;
+                        move.Entry = step;
+                        return move;
+                    }
+                    RequireFolder(node,step);
+                    node = source.definitions[step.Type];
+                }
+            }
+        }
+
+        private sealed class Lift {
+            internal string First, Prefix = "";
+            internal Definition Parent, Top;
+            internal Member Entry;
+        }
+        private readonly Dictionary<string,Lift> lifts = new Dictionary<string,Lift>(StringComparer.Ordinal);
+        internal string SavedCacheSha256;
+
+        private static string AppendMember(string shape, Member member) {
+            return shape.Length == 0 ? "\0C" + member.Type : shape + "\0M" + member.Name + "\0" + member.Type;
+        }
+
+        private void RestoreBlocks(ProS7TypeTree prior, string cpu, HashSet<Definition> edited,
+                                   Dictionary<string,Lift> moves, HashSet<string> verified) {
+            var top = Section(cpu,"blocks");
+            var old = prior.Section(cpu,"blocks");
+            if (old == null || top == null || old.Kind != 2 || top.Kind != 2) return;
+            var bound = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var tag in prior.Bound) {
+                var leaf = prior.scalars[tag];
+                if (leaf.ProjectKey == cpu && leaf.Group == "blocks" && leaf.Container != null)
+                    bound.Add(leaf.Container);
+            }
+            LayoutProof proof = null;
+            bool mapped = false;
+            foreach (var db in bound) {
+                if (top.Members.Exists(m => m.Name == db)) continue;
+                var saved = old.Members.Find(m => m.Name == db);
+                Check(saved != null && top.Name == old.Name, "Pro DB namespace changed: " + db);
+                if (proof == null) proof = new LayoutProof(prior,this);
+                string target = saved.Type;
+                string key = cpu + "\0" + db;
+                if (target == old.Name + "." + db) {
+                    if (!mapped) {
+                        proof.RequireNamespace(cpu);
+                        mapped = true;
+                    }
+                    target = proof.MovedType(target);
+                    verified.Add(key);
+                } else {
+                    // Previously projected member: its fully qualified type
+                    // still records the original folders. Keep strict signatures.
+                    Check(target.StartsWith(old.Name + ".",StringComparison.Ordinal) &&
+                          target.EndsWith("." + db,StringComparison.Ordinal), "Missing original Pro DB path.");
+                }
+                var move = proof.Locate(top,saved,target);
+                moves.Add(key,move);
+                edited.Add(move.Parent);
+                edited.Add(top);
+            }
+        }
+
         private string Identity(Scalar leaf) {
             string container = leaf.Container;
+            string signature = leaf.Signature;
+            Lift moved;
+            if (leaf.Group == "blocks" && lifts.TryGetValue(leaf.ProjectKey + "\0" + container,out moved)) {
+                // Reconstruct the *original* typed edges for native DTO checks,
+                // including unbound leaves. Display paths and ordinals can change.
+                string direct = AppendMember("",moved.Entry);
+                Check(signature.StartsWith(direct + "\0",StringComparison.Ordinal), "Pro DB type lost in projection.");
+                signature = moved.Prefix + signature.Substring(direct.Length);
+                container = moved.First;
+            }
             if (leaf.Group == "tags" && container != null) {
                 var group = Group(leaf.ProjectKey,leaf.Group);
                 Check(group != null && definitions[group.Type].Kind == 2, "Invalid Pro tag group.");
                 if (definitions[group.Type].Members.Count == 1) container = null;
             }
-            return leaf.ProjectKey + "\0" + leaf.Group + "\0" + container + "\0" + leaf.Signature;
+            return leaf.ProjectKey + "\0" + leaf.Group + "\0" + container + "\0" + signature;
         }
 
         // Both detached reads are indexed by member and array identities. Neither
@@ -675,17 +952,44 @@ namespace McgsInternalBridge {
         }
 
         internal ProS7TypeTree AlignTo(ProS7TypeTree prior) {
+            return Align(prior,false,false);
+        }
+
+        // Called immediately after BuildInner decoded these exact bytes. Do not
+        // infer compact equivalence for a replacement supplied by another cache.
+        internal ProS7TypeTree AlignDecoded(ProS7TypeTree prior, byte[] cache) {
+            Check(cache != null && cache.Length > 8 && Encoding.ASCII.GetString(cache,0,8) == "AGLINK\0\0",
+                  "Missing original Pro G2 cache.");
+            return Align(prior,true,prior.SavedCacheSha256 == ProS7Source.Sha256(cache));
+        }
+
+        private ProS7TypeTree Align(ProS7TypeTree prior, bool decoded, bool savedCache) {
             // Even a zero-channel device retains its CPU directory and group
             // spelling. A localized table name needs an actual bound member.
             var current = new Dictionary<string,string>(StringComparer.Ordinal);
             foreach (string key in RootAliases.Keys) current.Add(StuS7PlusCaseFold.Fold(key),key);
             foreach (string key in prior.RootAliases.Keys)
                 Check(current.ContainsKey(StuS7PlusCaseFold.Fold(key)), "PLC identity changed.");
-            // Re-read member spans after root aliases changed length. A kind-2
-            // member alone cannot distinguish a folder from a DB or a UDT.
-            // The cache has no independent PLC inventory, so never lift it.
+            // Re-read member spans after root aliases changed length.
             var source = Read(Inner,null);
             var edited = new HashSet<Definition>();
+            var moves = new Dictionary<string,Lift>(StringComparer.Ordinal);
+            var verified = new HashSet<string>(StringComparer.Ordinal);
+            bool replay = false;
+            if (decoded) {
+                foreach (var cpu in prior.RootAliases.Keys)
+                    if (current[StuS7PlusCaseFold.Fold(cpu)] == cpu)
+                        source.RestoreBlocks(prior,cpu,edited,moves,verified);
+                // The first projection has a two-namespace proof. On subsequent
+                // reads, a retained type name alone cannot prove segment boundaries.
+                foreach (var key in moves.Keys)
+                    if (!verified.Contains(key)) replay = true;
+                Check(!replay || savedCache, "Projected Pro DB requires the original saved cache.");
+                foreach (var move in moves.Values) {
+                    Check(move.Parent.Members.Remove(move.Entry), "Repeated Pro DB projection.");
+                    move.Top.Members.Add(move.Entry);
+                }
+            }
             foreach (string cpu in prior.RootAliases.Keys)
             foreach (string group in new[]{"blocks","tags","udts"}) {
                 var old = prior.Group(cpu,group);
@@ -751,21 +1055,41 @@ namespace McgsInternalBridge {
                     writer.Write(source.typeBytes,at,source.typeBytes.Length-at);
                     var projected = Read(source.Inner,null,stream.ToArray());
                     Check(source.Paths.Count == projected.Paths.Count, "Pro projection changed scalar count.");
+                    foreach (var pair in moves) projected.lifts.Add(pair.Key,pair.Value);
+                    if (moves.Count != 0) {
+                        var raw = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var leaf in source.scalars.Values)
+                            Check(raw.Add(source.Identity(leaf)), "Ambiguous original Pro scalar.");
+                        foreach (var leaf in projected.scalars.Values)
+                            Check(raw.Remove(projected.Identity(leaf)), "Pro projection changed a raw scalar.");
+                    }
                     source = projected;
                 }
             }
+            if (replay)
+                Check(System.Linq.Enumerable.SequenceEqual(source.typeBytes,prior.typeBytes),
+                      "Replayed Pro DB has different declaration paths or layout.");
             foreach (string tag in prior.Bound) {
                 Scalar next;
                 var old = prior.scalars[tag];
-                Check(source.scalars.TryGetValue(tag,out next) && next.Signature == old.Signature &&
+                Check(source.scalars.TryGetValue(tag,out next) &&
                     next.Group == old.Group && next.Container == old.Container &&
+                    next.Ancestors == old.Ancestors &&
                     StuS7PlusCaseFold.Fold(next.ProjectKey) == StuS7PlusCaseFold.Fold(old.ProjectKey),
                     "Missing or changed Pro scalar: " + tag);
+                if (next.Signature == old.Signature) continue;
+                Check(next.ProjectKey == old.ProjectKey && next.Group == "blocks" && next.Container != null,
+                      "Missing or changed Pro scalar: " + tag);
+                string key = next.ProjectKey + "\0" + next.Container;
+                if (verified.Contains(key)) continue;
+                Check(savedCache, "Missing or changed Pro scalar: " + tag);
+                new LayoutProof(prior,source).RequireCompact(next.ProjectKey,next.Container);
+                verified.Add(key);
             }
             return source;
         }
 
-        private void Walk(string type, string path, HashSet<string> active, int depth, string shape) {
+        private void Walk(string type, string path, HashSet<string> active, int depth, string shape, string ancestors) {
             Check(depth <= 256 && ++nodes <= MaxNodes && path.Length <= 32768, "Oversized S7Plus symbol tree.");
             if (type.Length == 0) {
                 EmptySkipped++;
@@ -781,6 +1105,7 @@ namespace McgsInternalBridge {
                     ProjectKey = chain[0].Type, Group = StuS7PlusCaseFold.Fold(chain[1].Name),
                     DirectTableMember = chain.Count == 4,
                     Container = chain.Count > 2 ? chain[2].Name : null,
+                    Ancestors = ancestors,
                     Signature = shape + "\0S" + definition.Signature
                 });
             } else if (definition.Kind == 2) {
@@ -788,11 +1113,11 @@ namespace McgsInternalBridge {
                     Check(member.Name.Length > 0, "Empty S7Plus symbol name.");
                     string next = shape;
                     if (chain.Count == 2 && StuS7PlusCaseFold.Fold(chain[1].Name) != "tags")
-                        next += "\0C" + member.Type;
+                        next += AppendMember("",member);
                     if (chain.Count > 2) next += "\0M" + member.Name + "\0" + member.Type;
                     chain.Add(member);
                     Walk(member.Type, path.Length == 0 ? member.Name : path + "." + member.Name,
-                         active, depth + 1, next);
+                         active, depth + 1, next, ancestors + definition.Layout + ":" + member.Auxiliary);
                     chain.RemoveAt(chain.Count - 1);
                 }
             } else {
@@ -803,20 +1128,22 @@ namespace McgsInternalBridge {
                     combinations *= width;
                 }
                 Check(definition.Element.Length > 0, "Unresolved S7Plus array element type.");
-                Expand(definition, 0, path, active, depth, shape + "\0A" + type + "\0" + definition.Element);
+                Expand(definition, 0, path, active, depth, shape + "\0A" + type + "\0" + definition.Element,
+                       ancestors + definition.Layout);
             }
             active.Remove(type);
         }
 
-        private void Expand(Definition definition, int rank, string path, HashSet<string> active, int depth, string shape) {
+        private void Expand(Definition definition, int rank, string path, HashSet<string> active, int depth,
+                            string shape, string ancestors) {
             if (rank == definition.Dimensions.Count) {
-                Walk(definition.Element, path, active, depth + 1, shape);
+                Walk(definition.Element, path, active, depth + 1, shape, ancestors);
                 return;
             }
             Axis axis = definition.Dimensions[rank];
             for (long i = axis.First; i <= axis.Last; i++)
                 Expand(definition, rank + 1, path + "[" + i.ToString(CultureInfo.InvariantCulture) + "]",
-                       active, depth, shape + "\0I" + axis.First + "/" + axis.Last + "/" + i);
+                       active, depth, shape + "\0I" + axis.First + "/" + axis.Last + "/" + i, ancestors);
         }
 
         private static int Count(BinaryReader reader, int minimumSize) {

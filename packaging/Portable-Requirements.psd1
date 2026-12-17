@@ -83,7 +83,7 @@
         'THIRD_PARTY_NOTICES.md' = '3575fcf1ecaafc2f2e369f838a859cdba7b1ff3cbb3b9b80c80f971b82512112'
     }
 
-    # 以下为绿色版 v0.1.3 独立基线。更换运行时须复核二进制、许可证和版本声明。
+    # 以下为绿色版 v0.1.4 独立基线。更换运行时须复核二进制、许可证和版本声明。
     # 相对于桌面端目录，含 .NET Windows Desktop Runtime 8.0.21 与 .NET Core Runtime 8.0.22。
     DesktopRuntime = @{
         'PlcMcgsSync.App.runtimeconfig.json' = 'c3e833bb62a31f1b031c92bcb4040d653fbe2bc405e9cdfb79a625f98cd38d31'
@@ -166,28 +166,28 @@
         'runtime/python/Lib/site-packages/capstone/x86.py' = '08cbb0a02ff152bcf1fbd7c4f8850b3ade38c25b9f0a6a9b900a55ee75e87c67'
         'runtime/python/Lib/site-packages/capstone/x86_const.py' = '83cf4550d9256f5f9b8e218b9b732e46d83ef602b463a01d6eeb778deb28e040'
         'runtime/python/Lib/site-packages/pillow-13.0.0.dist-info/METADATA' = '140f39cb31ec9b46109828a6286f034a4848621263d6aab38d2f142083dd06c5'
-        'bridges/mcgs-engineering/assets/pro-native-bridge/abi-adapter/catalogs/build-modules.json' = '1c6fe0712b85988d1930910f0d95a7b449fbbbe481b090edf3889e52770aaaeb'
+        'bridges/mcgs-engineering/assets/pro-native-bridge/abi-adapter/catalogs/build-modules.json' = '715bb391e266f514c43b6c4f2d2052f48dfca248255bb12096f33eb4f12de786'
         'bridges/mcgs-engineering/assets/pro-native-bridge/abi-adapter/catalogs/reference.json.gz' = '6272ddc5f3634def952f7ef6436803103f123a0de97f66091dd81b0985db527f'
         'bridges/mcgs-engineering/assets/pro-native-bridge/abi-adapter/catalogs/source-addresses.json' = '6ddf2322850c2bc816b019bb3f949038f036bf02e054b7379e83f0173173f9eb'
         'bridges/mcgs-engineering/bundle/engine/bridge/McgsPortableAttach_v6.exe' = 'ad3ef582ea1bedfa82fe8766acb2ba03c2ccf1616cf76bbc269b53157fc6201d'
         'bridges/mcgs-engineering/bundle/engine/bridge/McgsPortableBridge_v6.dll' = 'ad5e3b6f10e2738dea813d7f68cf6146066d8fefb9202d3c416cc69bac151418'
         'bridges/mcgs-engineering/bundle/engine/bridge/McgsPortableHook_v6.dll' = 'd2936201b9af976d2b9679f5dd1d2f8ea9c34dc63a6a135c91483da9f787c08b'
-        'bridges/mcgs-engineering/bundle/engine/business/McgsEngineering.Portable.dll' = 'e18be6bba20477dac2ab2181d43786ed92f16df39371c624210c73164ba31e60'
-        'bridges/mcgs-engineering/bundle/engine/business/portable-engine-manifest.json' = '42189018452f52af6ef368088456f142a0df4be8a45de53f3fb12a8b1f643c6f'
+        'bridges/mcgs-engineering/bundle/engine/business/McgsEngineering.Portable.dll' = '1b31aedffa375c89215a4d429f3d11a6af3676a9765478182f701615b3bc32af'
+        'bridges/mcgs-engineering/bundle/engine/business/portable-engine-manifest.json' = '07db777cfed522618bc58f41fc72dff5cf3dc3c6177b82c4c86f8e53821e47cd'
         'bridges/mcgs-engineering/bundle/engine/business/stu/McgsStuBusinessEngine.dll' = '981820cf75dc5aa92ffb3f3ff9118069eb5da2a56a6d90416ad7c75fec55dc28'
         'bridges/mcgs-engineering/bundle/engine/business/stu/stu-engine-manifest.json' = '35fbbe39dde2c05bb7c0abe23e22fa7917a89062db06fc26178a941139841080'
-        'bridges/mcgs-engineering/bundle/bundle.json' = '2fc43e72205c7c18d6cd529f1032d96bffd5cf7a6df5dcdb894a3549f7f754ef'
-        'bridges/mcgs-engineering/turnkey-location.json' = '0f13f8d4ea4de18d7f4432affb197994c1fb7c24404f9dc342b7c0833f98dfad'
-        'bridges/mcgs-engineering/references/package-files.sha256.json' = '8e84b0d6de00d1196f6c58acb5844f09790c4376334eab4ed235831948dd4778'
+        'bridges/mcgs-engineering/bundle/bundle.json' = 'feade9e970e73c8e54fe9577fb389e527b8091edacb333a04cf0f0149f06a2f2'
+        'bridges/mcgs-engineering/turnkey-location.json' = '3f169a47ceea91930450026b083fee5b71f999ad257ed23b0094ff9c7935d0d2'
+        'bridges/mcgs-engineering/references/package-files.sha256.json' = '1dd25bc83ac8ab1f417063ca5c07fff4c67f98c879bb8a6b4426a8c23de934c2'
         'bridges/mcgs-engineering/assets/pro-native-bridge/portable-bridge/contract.json' = '78a08cb8b7a718d8a51392899f029bb74a0fc7a582aeb0f2062041a01a377f9b'
         'bridges/mcgs-engineering/assets/pro-native-bridge/portable-bridge/materialize.py' = '47740fbbfc3f44a6775ca7736209ad803fc4e8331f881dd81f52d0f389d7f6f6'
 
         # 与 turnkey_bundle._release_sources 的八个发布必需模块对齐，拒绝用空白或占位代码重写外层清单。
-        'bridges/mcgs-engineering/scripts/native/s7plus_aglink.py' = '2031d1636ba6d04ff49dca446dde6c70a46a431ac5e151de9db131c612ae3c17'
-        'bridges/mcgs-engineering/scripts/native/s7plus_native_source.py' = '568b88ae6ff75f6a3f75329b79a6ee4a0bf146d02994f125aa3d0ab2909072a9'
+        'bridges/mcgs-engineering/scripts/native/s7plus_aglink.py' = '75b4298a8768f10d878ce43b7404052745a449b401cfb630cc4fac46d514c123'
+        'bridges/mcgs-engineering/scripts/native/s7plus_native_source.py' = '8ea1ba5baa41bb13ada3112ab57bd45158adaa58bc7e02d987814a6644616974'
         'bridges/mcgs-engineering/scripts/native/mcs_device_s7plus.py' = 'ad35d584a944fdc9cbd213627f40feb43bfaaeccd59adc28d5d72f853cd64c12'
-        'bridges/mcgs-engineering/scripts/native_tool.py' = 'a2be0c5dffcd6863bf2d8d8f9ce07ac3a596afb3a1bebb99cb9b237045e4d77c'
-        'bridges/mcgs-engineering/scripts/sync_plc_to_hmi_offline.py' = '68c67e32d0a075fcff8717e125a887cf4016a7b989450f1ec755260feebbfb64'
+        'bridges/mcgs-engineering/scripts/native_tool.py' = 'b07ac3db7157647d5491393538f11c736a94d0fb3524856769a4137d0613b9d4'
+        'bridges/mcgs-engineering/scripts/sync_plc_to_hmi_offline.py' = '5fe37ea2b3eef596da045656d64cb4beb951be4033e802f2c262c8ea968a9a32'
         'bridges/mcgs-engineering/scripts/sync_plc_to_hmi_online.py' = '0d22e4a424afc9fab306471f5e04627e123c57f30a09cd33e84b5dd873e929f0'
         'bridges/mcgs-engineering/scripts/sync_plc_to_hmi_pro_s7plus.py' = 'd2967675abacc88eb179f3f9f0a46686c6d1078bb974834f817900153725d7b7'
         'bridges/mcgs-engineering/scripts/turnkey_bundle.py' = 'b7f4375bbad2e7815a54112d44098606a915ae658ca84934d19686d25ab915ec'
@@ -236,8 +236,8 @@
     # 原始清单固定 178 份源码和 161 份资料，发布记录绑定脱敏后的摘要。
     # 校验器还会按两份 JSON 在内存中检查 ZIP 全部 339 个成员。
     ProSourceFiles = @{
-        'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/source-and-dependency-manifest.json' = '1a6116c7e56e0a10c333d82e0bab9cd9cbf20ae53176bd8b09e8cc9a2e528d77'
-        'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-public.json' = 'e194b6f887ec23fd75138e8bcfefaaf48c9af557c7dc2b1a7faa6ce534359d7c'
-        'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-pack.zip' = '889cad3d6b00b3c3ff5ac96cf2a6446da780f604c1b9ec4f23f8cefed88c2aa4'
+        'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/source-and-dependency-manifest.json' = '4918e56cf23006985d331ada7a23e2d960949e9003cdca3cd9ba8f65c22fe640'
+        'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-public.json' = 'e8e1486ba11fa3b16cb1615dea5fe12f4137c0af0fe7420fbaea11f984acfb45'
+        'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source/pro-source-pack.zip' = '39438941f410a049f6654c0b8f72ae69e008fcf7e39f5a7fae6a5943d4a8d022'
     }
 }

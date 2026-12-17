@@ -17,10 +17,9 @@ def offline_status(powershell=None, *, portable=False):
     code = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); . '"+script+"'; Get-McgsAceWorker | ConvertTo-Json -Depth 5 -Compress"
     encoded = base64.b64encode(code.encode('utf-16le')).decode('ascii')
     try:
-        # Match the local-script policy of the portable database child. Group
-        # policy stays authoritative and nothing is persisted on the host.
-        policy = ['-ExecutionPolicy', 'RemoteSigned'] if portable else []
-        result = subprocess.run([str(worker), '-NoProfile', '-NonInteractive', *policy, '-EncodedCommand', encoded],
+        # The same local worker is used for both portable and standalone calls.
+        result = subprocess.run([str(worker), '-NonInteractive', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                                 '-EncodedCommand', encoded],
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                 capture_output=True, timeout=45, encoding='utf-8-sig', errors='replace')
         if result.returncode:

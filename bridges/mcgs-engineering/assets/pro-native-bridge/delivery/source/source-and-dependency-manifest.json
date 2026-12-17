@@ -684,7 +684,7 @@
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusPayload.cs",
-      "sha256": "846dcc547476b57c17afb1393ebc80541e5b3dbe8070e050e8e411c8540514ac"
+      "sha256": "573383a665863d46fea93b1c1eeeaa18e1b28ec34c6af48f921d739a83746b8d"
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusPlan.cs",
@@ -700,7 +700,7 @@
     },
     {
       "name": "ProS7Native.cs",
-      "sha256": "909fa23f733ca4884515559c3c0dc7cf0168ca1feebf71490ccce2acef5bf9b9"
+      "sha256": "970a42abf0e77a6d8803615c5d14b894cb5ac5b9a51f0e96a19502e3d4274076"
     },
     {
       "name": "ProS7RoleBinding.cs",

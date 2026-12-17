@@ -425,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("输出路径不可与输入源工程相同")
 
     replacing = bool(args.overwrite and hmi_out and hmi_out.exists())
-    pwsh = resolve_pwsh()
+    dispatcher = [resolve_pwsh(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RUN_PS1)]
     py = sys.executable
     src_sha_before = sha256_file(hmi_src)
 
@@ -459,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             "hmi_output": str(hmi_out) if hmi_out is not None else None,
             "stages": {},
             "source_written": False,
+            "mcs_written": False,
             "native_compile_verified": False,
             "native_runtime_verified": False,
             "physically_tested": False,
@@ -470,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         # Stage 1: Baseline read-only snapshot & export
         base_dir = work_dir / "01_baseline"
         base_res, base_dt = run_json(
-            [pwsh, "-NoProfile", "-File", str(RUN_PS1), "baseline", "-Project", str(hmi_src), "-Out", str(base_dir)],
+            [*dispatcher, "baseline", "-Project", str(hmi_src), "-Out", str(base_dir)],
             "baseline",
         )
         export_dir = Path(base_res["export_directory"])
@@ -600,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
             target = pending / ("candidate" + hmi_out.suffix)
             write_receipt(work_dir / "04_candidate.json", {"candidate": str(target), "requested": str(hmi_out)})
         apply_cmd = [
-            pwsh, "-NoProfile", "-File", str(RUN_PS1), "apply",
+            *dispatcher, "apply",
             "-Project", str(snapshot_mcs),
             "-Manifest", str(patch_res["manifest"]),
             "-Out", str(target),
@@ -625,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             cmp_res, cmp_dt = run_json(
                 [
-                    pwsh, "-NoProfile", "-File", str(RUN_PS1), "compare",
+                    *dispatcher, "compare",
                     "-Left", str(export_dir / "fingerprints.json"),
                     "-Right", str(after_export_dir / "fingerprints.json"),
                 ],
@@ -669,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
 
         report["ok"] = True
         report["status"] = "preflight_only" if args.dry_run else "committed_and_verified"
+        report["mcs_written"] = not args.dry_run and apply_res.get("committed") is True
         report["elapsed_s"] = round(time.perf_counter() - t_total, 3)
         if siemens:
             write_receipt(work_dir / "report.json", report)

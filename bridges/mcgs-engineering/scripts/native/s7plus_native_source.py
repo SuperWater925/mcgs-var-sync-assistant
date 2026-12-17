@@ -48,7 +48,11 @@ def _records(probe: bytes, expected: set[str]) -> tuple[S7PlusChannel, ...]:
                 raise CodecError(f"duplicate or inconsistent native tag metadata for {path!r}")
             metadata[path] = (fields[4] == "1", _unescape(fields[5]))
     if counts != [len(rows)] or set(metadata) != expected:
-        raise CodecError("incomplete native S7Plus DTO/metadata readback")
+        raise CodecError(
+            f"incomplete native S7Plus DTO/metadata readback: expected={len(expected)}, "
+            f"selected={counts}, records={len(rows)}, metadata={len(metadata)}, "
+            f"missing={len(expected.difference(metadata))}, unexpected={len(metadata.keys() - expected)}"
+        )
     built = []
     seen = set()
     for ordinal, row in enumerate(rows):
@@ -79,6 +83,8 @@ def _execute(args: list[str], cwd: Path, log: Path, timeout: float, *, metadata=
     except subprocess.TimeoutExpired as error:
         log.write_bytes(error.stdout or b"")
         log.with_suffix(".stderr.log").write_bytes(error.stderr or b"")
+        if metadata:
+            raise CodecError(f"{Path(args[0]).name} timed out during detached channel readback; see {log}") from error
         raise CodecError(
             f"{Path(args[0]).name} timed out; the isolated AGLink runtime may be waiting for Activation. "
             f"If a same-snapshot cache was already authorized, use --cache-receipt. See {log}"
@@ -86,6 +92,14 @@ def _execute(args: list[str], cwd: Path, log: Path, timeout: float, *, metadata=
     log.write_bytes(result.stdout)
     if result.returncode != 0:
         log.with_suffix(".stderr.log").write_bytes(result.stderr)
+        if metadata:
+            code = result.returncode & 0xffffffff
+            detail = ("native access violation" if code == 0xC0000005 else
+                      result.stderr.decode("utf-8-sig", errors="replace").strip())
+            raise CodecError(
+                f"{Path(args[0]).name} exited {result.returncode} (0x{code:08X}) "
+                f"during detached channel readback: {detail}; see {log}"
+            )
         raise CodecError(f"{Path(args[0]).name} exited {result.returncode}; see {log}")
 
 
@@ -163,10 +177,18 @@ def prepare_selection(
     out = Path(tempfile.mkdtemp(prefix="s7plus-native-", dir=workspace))
     run_dir = out / "driver"
     run_dir.mkdir()
-    vendor = (Path(driver_dir) if driver_dir is not None else Path(device.ui_path.value).parent).resolve(strict=True)
     archived_ui = Path(device.ui_path.value)
+    if driver_dir is not None:
+        vendor = Path(driver_dir).resolve(strict=True)
+    elif archived_ui.is_absolute() and archived_ui.is_file():
+        vendor = archived_ui.parent.resolve(strict=True)
+    else:
+        # The saved path belongs to the originating workstation. Never
+        # interpret a missing or relative UI path against the working dir.
+        from s7plus_aglink import _bundled_g2
+        vendor = _bundled_g2()._vendor("mcgs_pro" if project_family == "Pro" else "mcgs_stu")
     staged_hashes = stage_driver(vendor, run_dir, ui=archived_ui.name)
-    original_ui_digest = sha256(archived_ui) if driver_dir is None and archived_ui.is_file() else None
+    original_ui_digest = sha256(archived_ui) if driver_dir is None and archived_ui.is_absolute() and archived_ui.is_file() else None
     if cache_receipt is not None:
         cache_path, evidence = _read_receipt(cache_receipt, tia_project, aglink_cache)
     elif aglink_cache is not None:
@@ -223,18 +245,23 @@ def prepare_selection(
             raise CodecError("CPU rename saved tree disagrees with the independently decoded cache")
         evidence["approved_cpu_rename"] = dict(approved_cpu_rename)
     if project_family == "Pro":
-        from pro_s7plus_payload import align_tree
+        from pro_s7plus_payload import align_tree, decoded_tree_proof, verify_saved_tree
         if owner.project_list and not owner.project_list[0].name:
             # A blank project entry needs independent evidence from the saved cache.
             prior, inner = out / "saved.aglink", out / "saved.bin"
             prior.write_bytes(owner.cache)
             _execute([str(tree_exe), str(run_dir), str(prior), str(inner), "0"],
                      run_dir, out / "saved_tree.log", timeout)
-            align_tree(owner, SymbolTree.parse(TlvContainer.parse(inner.read_bytes()).get(3).payload))
+            if prior.read_bytes() != owner.cache:
+                raise CodecError("Saved Pro cache changed during CPU verification")
+            verify_saved_tree(owner, SymbolTree.parse(TlvContainer.parse(inner.read_bytes()).get(3).payload))
             owner.verify_channels(device.channels)
         prefixes = {}
         tree = align_tree(owner, tree, prefixes, cpu=plc_name, allow_rename=allow_rename,
-                          retired=set(), manifest=manifest)
+                          retired=set(), manifest=manifest, discovery=True)
+        if staged_cache.read_bytes() != cache:
+            raise CodecError("Pro cache changed during native tree decoding")
+        evidence.update(decoded_tree_proof(cache, tree))
     else:
         prefixes = apply_saved_aliases(owner, tree, plc_name, allow_rename=allow_rename)
     selected = select_root(tree, plc_name)

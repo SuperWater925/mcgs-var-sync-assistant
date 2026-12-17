@@ -147,6 +147,201 @@ def managed_fixture(folder):
         (folder / ("reject-" + name + ".bin")).write_bytes(bad)
 
 
+def grouped_catalog(*, compact=False, nested=False, move_types=None):
+    """A device type declaration, an instance and a bounded array of it."""
+    from mcs_device_s7plus import SymbolType
+
+    nodes = []
+
+    def struct(name, *pairs):
+        nodes.append(SymbolType(2, 20, name, "", 0, 2, members=tuple(
+            TypeMember(k, v, "", 0) for k, v in pairs)))
+        return name
+
+    blocks, udts = CPU + ".Blocks", CPU + ".UDTs"
+    db = blocks + (".Hall.Rack" if nested else "") + ".Drive"
+    if move_types is None:
+        move_types = nested
+    declared = udts + (".Library.Motion" if move_types else "") + ".Motor"
+    nodes.append(SymbolType(0, 0, "Bool", "", 1, 2))
+    if compact:
+        actual = struct(db + ".MotorA", ("Enable", "Bool"))
+        element = struct(db + ".Axes[-1]", ("Enable", "Bool"))
+        struct(udts)
+    else:
+        actual = element = struct(declared, ("Enable", "Bool"))
+        if move_types:
+            struct(udts, ("Library", struct(udts + ".Library", ("Motion", struct(
+                udts + ".Library.Motion", ("Motor", declared))))))
+        else:
+            struct(udts, ("Motor", declared))
+    array = "ARRAY [-1..0] of " + element
+    nodes.append(SymbolType(1, 19, array, "", 0, 2, element, ((-1, 0),)))
+    struct(db, ("MotorA", actual), ("Axes", array))
+    if nested:
+        struct(blocks, ("Hall", struct(blocks + ".Hall", ("Rack", struct(
+            blocks + ".Hall.Rack", ("Drive", db))))))
+    else:
+        struct(blocks, ("Drive", db))
+    struct(CPU, ("Blocks", blocks), ("UDTs", udts))
+    struct("Root", (ALIAS, CPU))
+    return SymbolTree("Root", tuple(nodes))
+
+
+class ProNamespaceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, "path", [str(SCRIPTS), str(SCRIPTS / "native"), *sys.path]))
+        self.owner = ProDriverPayload.parse(payload(indices=(0, 1, 2)))
+        self.owner.tree = grouped_catalog()
+        self.owner = ProDriverPayload.parse(self.owner.encode())
+        self.raw = grouped_catalog(nested=True)
+        self.cache = wire.CACHE + b"-current"
+
+    def align(self, tree, **kwargs):
+        from pro_s7plus_payload import decoded_tree_proof
+        evidence = decoded_tree_proof(self.cache, tree)
+        return align_tree(self.owner, tree, cache=self.cache, provenance=evidence, **kwargs)
+
+    def test_compact_cache_expands_udt_and_array_only_for_exact_saved_instance(self):
+        from pro_s7plus_payload import verify_saved_tree
+        tree = grouped_catalog(compact=True)
+        self.assertEqual(verify_saved_tree(self.owner, tree).encode(), tree.encode())
+        with self.assertRaisesRegex(ValueError, "invalidate"):
+            self.align(tree)
+        for change in ("axis", "access", "field", "different-instance", "alias-collision"):
+            bad = grouped_catalog(compact=True)
+            types = bad.by_name()
+            if change == "axis":
+                next(t for t in bad.types if t.kind == 1).dimensions = ((0, 1),)
+            elif change == "access":
+                types["Bool"].access = 0
+            elif change == "field":
+                types[CPU + ".Blocks.Drive.MotorA"].members[0].name = "Start"
+            elif change == "different-instance":
+                types[CPU + ".Blocks.Drive"].members[0].type_name = CPU + ".Blocks.Drive.Axes[-1]"
+            else:
+                types["Root"].members += (TypeMember(ALIAS.lower(), CPU, "", 0),)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_saved_tree(self.owner, bad)
+
+    def test_g2_namespace_relocation_bound_indices_and_second_read(self):
+        from pro_s7plus_payload import verify_saved_tree
+        moves = {}
+        tree = self.align(self.raw, moves=moves)
+        original = self.owner.scalar_paths()[:3]
+        self.assertEqual([moves[p] for p in moves if ".Hall.Rack." in p], list(original))
+        self.assertEqual(moves[f"{ALIAS}.Blocks.Hall.Rack.Drive.Axes[-1].Enable"],
+                         f"{ALIAS}.Blocks.Drive.Axes[-1].Enable")
+        post = replace(self.owner, tree=tree, cache=self.cache)
+        self.assertEqual(verify_saved_tree(post, self.raw).encode(), tree.encode())
+        self.assertEqual(post.scalar_paths()[:3], original)
+        self.assertNotEqual(post.tree.encode(), self.raw.encode())
+
+    def test_projected_saved_path_is_not_authority_for_another_cache_or_parent(self):
+        from pro_s7plus_payload import decoded_tree_proof, verify_saved_tree
+        post = replace(self.owner, tree=self.align(self.raw), cache=self.cache)
+        swapped = self.cache + b"-unrelated"
+        with self.assertRaisesRegex(ValueError, "Ambiguous Pro DB"):
+            align_tree(post, self.raw, cache=swapped, provenance=decoded_tree_proof(swapped, self.raw))
+        flat = grouped_catalog(nested=True)
+        top = flat.by_name()[CPU + ".Blocks"]
+        top.members = (TypeMember("Hall.Rack", CPU + ".Blocks.Hall.Rack", "", 0),)
+        with self.assertRaises(ValueError):
+            verify_saved_tree(post, flat)
+
+    def test_data_bearing_or_restricted_parents_do_not_prove_an_organization_folder(self):
+        for field, value in (("access", 0), ("byte_size", 64), ("auxiliary", 1)):
+            bad = grouped_catalog(nested=True)
+            parent = bad.by_name()[CPU + ".Blocks.Hall"]
+            setattr(parent.members[0] if field == "auxiliary" else parent, field, value)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.align(bad)
+        altered = grouped_catalog()
+        altered.by_name()[CPU + ".Blocks.Drive"].access = 0
+        with self.assertRaisesRegex(ValueError, "invalidate"):
+            self.align(altered)
+
+    def test_full_group_rename_cannot_grant_from_detached_or_changed_cache(self):
+        from pro_s7plus_payload import decoded_tree_proof
+        good = decoded_tree_proof(self.cache, self.raw)
+        for evidence in ({}, dict(good, cache_sha256="a"*64), dict(good, decoded_tree_sha256="b"*64)):
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(ValueError, "Ambiguous Pro DB"):
+                align_tree(self.owner, self.raw, cache=self.cache, provenance=evidence)
+        with self.assertRaises(ValueError):
+            self.align(self.raw, manifest=dict(folder_inventory(), provenance={}))
+
+    def test_nested_folders_attested_xml_keeps_the_original_cache_requirement(self):
+        from engine.adapters.plc.simaticml import _skill
+        from engine.adapters.hmi import mcgs_pro_bridge as pro
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        xml = folder / "drive.xml"
+        xml.write_text("""<SW.Blocks.GlobalDB Name="Drive" Number="17"><AttributeList><Interface>
+          <Sections><Section Name="Static">
+          <Member Name="MotorA" Datatype="Struct"><Member Name="Enable" Datatype="Bool"/></Member>
+          <Member Name="Axes" Datatype="Array[-1..0] of Struct"><Member Name="Enable" Datatype="Bool"/></Member>
+          </Section></Sections></Interface></AttributeList></SW.Blocks.GlobalDB>""", encoding="utf8")
+        receipt = dict(schema="tia-openness-collector/v1", ok=True, command="export", access_mode="attach",
+                       cpu_name=CPU, project=dict(path=str(folder / "demo.ap21"), is_modified=False),
+                       capture=dict(complete=True, preview_only=False, saved_revision_stable=True,
+                                    save_state_known=True, db_inventory=["Drive"]),
+                       cache_index={xml.name: dict(collection="db", name="Drive", source_name="Drive",
+                                    folder_path=["Hall", "Rack"], sha256=sha256(xml.read_bytes()).hexdigest())})
+        (folder / "collector_receipt.json").write_text(json.dumps(receipt), encoding="utf8")
+        manifest = _skill()[1].build_native_manifest(folder)
+        manifest.pop("manifest_sha256")
+        self.assertEqual(len(manifest["tags"]), 3)
+        with self.assertRaisesRegex(ValueError, "cache"):
+            self.align(self.raw, manifest=manifest)
+        manifest["provenance"]["aglink_cache_sha256"] = sha256(self.cache).hexdigest()
+        manifest = _skill()[1].normalize_manifest(manifest)
+        moves = {}
+        aligned = self.align(self.raw, manifest=manifest, moves=moves)
+        paths = wire.codec._tree_paths(aligned)[0]
+        projected = table_manifest(manifest, paths, moves, cache=self.cache)
+        self.assertTrue(all(row["folder_path"] == [] for row in projected["tags"]))
+        symbols = [t["plc_tag"] for t in manifest["tags"]]
+        owners = pro._project_selected_paths(self.owner, self.raw, manifest, symbols, cache=self.cache)
+        self.assertEqual(set(owners), set(symbols))
+        unchanged_udts = grouped_catalog(nested=True, move_types=False)
+        with self.assertRaisesRegex(ValueError, "Ambiguous Pro DB"):
+            self.align(unchanged_udts)
+        self.assertEqual(self.align(unchanged_udts, manifest=manifest).by_name()[CPU + ".Blocks"]
+                         .members[-1].name, "Drive")
+        self.assertEqual({m["path"] for m in owners.values()}, set(self.owner.scalar_paths()[:3]))
+        self.assertTrue(all(".Hall.Rack." in m["raw"] for m in owners.values()))
+        with self.assertRaisesRegex(ValueError, "cache"):
+            pro._project_selected_paths(self.owner, self.raw, manifest, symbols, cache=b"AGLINK\0\0other")
+
+    def test_group_rejects_nested_aggregate_or_unrelated_udt_or_partial_catalog(self):
+        for change in ("udt", "axis", "member", "scalar-parent", "extra-db", "spelling", "type", "peer"):
+            bad = grouped_catalog(nested=True)
+            by = bad.by_name()
+            folder = by[CPU + ".Blocks.Hall.Rack"]
+            if change == "udt":
+                moved = by[CPU + ".Blocks.Hall.Rack.Drive"]
+                moved.name = CPU + ".UDTs.Inline"
+                folder.members[0].type_name = moved.name
+            elif change == "axis":
+                next(t for t in bad.types if t.kind == 1).dimensions = ((-1, 1),)
+            elif change == "member":
+                by[CPU + ".UDTs.Library.Motion.Motor"].members[0].auxiliary = 1
+            elif change == "scalar-parent":
+                by[CPU + ".Blocks.Hall"].members += (TypeMember("Value", "Bool", "", 0),)
+            elif change == "extra-db":
+                extra = replace(folder, name=folder.name + ".Other", members=(TypeMember("Value", "Bool", "", 0),))
+                bad.types += (extra,)
+                folder.members += (TypeMember("Other", extra.name, "", 0),)
+            elif change == "spelling":
+                folder.members += (TypeMember("drive", folder.members[0].type_name, "", 0),)
+            elif change == "type":
+                by["Bool"].type_code = 3
+            else:
+                by[CPU + ".Blocks"].members += (TypeMember("Peer", folder.name, "", 0),)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.align(bad, retired=set())
+
+
 class ProPayloadTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(sys, "path", [str(SCRIPTS), str(SCRIPTS / "native"), *sys.path]))
@@ -512,22 +707,123 @@ class ProPayloadTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CPU"):
                 pro._verify_allocations(offline, dict(plan, new_wd_raw=after.encode()), old, {}, cpu=CPU)
 
+    def _run_isolated(self):
+        if sys.flags.isolated:
+            return False
+        import subprocess
+
+        code = ("import sys, unittest\nsys.path.insert(0, sys.argv[1])\n"
+                "unittest.main('tests.test_pro_s7_compat', argv=['anonymous',sys.argv[2]])")
+        with tempfile.TemporaryDirectory() as temp:
+            child = subprocess.run([sys.executable, "-B", "-X", "utf8", "-I", "-c", code,
+                                    str(SCRIPTS.parents[2]), "ProPayloadTests." + self._testMethodName],
+                                   cwd=temp, capture_output=True, timeout=30, text=True, encoding="utf8",
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(child.returncode, 0, child.stderr)
+        return True
+
+    def _grouped_add(self, reviewed, *, alias="NewChannel", reuse=False, digest=None):
+        from engine.adapters.hmi import mcgs_pro_bridge as pro
+        import native_tool
+        import sync_plc_to_hmi_offline as offline
+
+        old = ALIAS + ".Blocks.DB.温度[-1]"
+        wd = wire.wnd(private=payload(indices=(3,)), channels=(wire.channel(old, "Existing", 9, 2),))
+        doc = wire.decode(wd)
+        rows = [wire.record("Existing", 9, 2)]
+        if reuse:
+            rows.append(wire.record(alias, 10, 2))
+        od = wire.database(*rows)
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cache = temp / "new.aglink"
+        cache.write_bytes(wire.CACHE)
+        sample = wire.selection()
+        raw = grouped()
+        raw.by_name()[raw.root].members[0].name = ALIAS
+        channels = tuple(replace(ch, path=ch.path.replace("PLC.", ALIAS + ".").replace(
+            ".Blocks.DB.", ".Blocks.Folder.DB.")) for ch in reversed(sample.channels))
+        selection = replace(sample, tree=raw, channels=channels,
+                            provenance=dict(cache_sha256=sha256(wire.CACHE).hexdigest()))
+        manifest = folder_inventory()
+        if digest:
+            manifest["provenance"]["aglink_cache_sha256"] = digest
+        item = dict(symbol="DB.温度[0]", alias=alias, locked=True, writable=True, kind=2, reviewed_path=reviewed)
+        request = dict(options=dict(aglink_cache=str(cache)), cpu=CPU, policy="native", selected=[item])
+        with patch("engine.adapters.hmi.s7_cache._vendor", return_value=temp), \
+                patch("s7plus_native_source.prepare_selection", return_value=selection):
+            plan, proof = pro._prepare_adds(native_tool, wire.codec, offline, None, doc, od, request, manifest)
+        self.assertEqual(plan["allocated_object_count"], int(not reuse))
+        self.assertEqual(plan["new_od_raw"] == od, reuse)
+        entry, = proof["allocations"]
+        self.assertEqual((entry["path"], entry["hmi_name"], entry["objdata_id"], entry["reused"]),
+                         (ALIAS + ".Blocks.DB.温度[0]", alias, 10, reuse))
+        after = wire.decode(plan["new_wd_raw"])
+        self.assertEqual(after.require_selection_source().indices, (3, 4))
+        self.assertEqual(after.target().channels[0].encode(), doc.target().channels[0].encode())
+        self.assertEqual(after.s7plus_audit(plan["new_od_raw"])["bound_objects_checked"], 2)
+        blobs = {("WndDevice", "1", "lbObjects"): plan["new_wd_raw"],
+                 ("System", "ObjData", "lbContext"): plan["new_od_raw"]}
+        export = SimpleNamespace(index=dict(project_version="McgsPro 3.5", sha256="1" * 64),
+                                 fp=dict(fingerprints=blobs), blob=lambda *k: blobs[k])
+        request.update(row="1", device="设备0", driver_context=dict(hmi_platform="mcgs_pro",
+                       plc_platform="tia_portal", hmi_mode="offline_mcp", hmi_driver="siemens_s7plus"))
+        with patch("engine.adapters.hmi.s7_cache._vendor", return_value=temp), \
+                patch("engine.adapters.hmi.s7_cache.native_tree", return_value=(wire.CACHE, raw)):
+            read, _, _ = pro._read_export(export, wire.codec, request, manifest)
+        channels = pro._channels(read["channels"], read["receipt"]["root_alias"])
+        self.assertEqual([ch.canonical_key for ch in channels], ["tia::DB.温度[-1]", "tia::DB.温度[0]"])
+        self.assertEqual([ch.hmi_var_id for ch in channels], [9, 10])
+
+    def test_grouped_add_allocates_exact_reviewed_alias_on_raw_and_projected_paths(self):
+        if self._run_isolated():
+            return
+        for group in ("Folder.", ""):
+            for reuse in (False, True):
+                with self.subTest(group=group, reuse=reuse):
+                    self._grouped_add(ALIAS + ".Blocks." + group + "DB.温度[0]", reuse=reuse)
+
+    def test_grouped_add_rejects_wrong_owner_folder_index_digest_and_alias(self):
+        if self._run_isolated():
+            return
+        path = ALIAS + ".Blocks.Folder.DB.温度[0]"
+        for wrong in (path.replace(ALIAS, "Peer"), path.replace("Folder", "Other"), path.replace("[0]", "[-1]")):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "原厂通道路径已变化"):
+                self._grouped_add(wrong)
+        with self.assertRaisesRegex(ValueError, "cache hash"):
+            self._grouped_add(path, digest="0" * 64)
+        with self.assertRaisesRegex(ValueError, "别名|重名|不一致"):
+            self._grouped_add(path, alias="existing")
+
+    def test_opaque_db_readback_requires_pinned_cache_and_byte_exact_projection(self):
+        from engine.adapters.hmi import mcgs_pro_bridge as pro, s7_cache
+
+        owner = ProDriverPayload.parse(payload(declared=CPU, indices=(3,)))
+        manifest = folder_inventory()
+        raw = grouped()
+        owner.tree = align_tree(owner, raw, manifest=manifest, cache=wire.CACHE)
+        path = ALIAS + ".Blocks.DB.温度[-1]"
+        missing = [wire.codec.root_catalog(owner.tree, CPU)[0][path]]
+        with patch.object(s7_cache, "_vendor", return_value=Path.cwd()), \
+                patch.object(s7_cache, "native_tree", return_value=(wire.CACHE, raw)) as probe:
+            members = pro._saved_members(owner, manifest, missing)
+            self.assertEqual(tuple(members[path]), ("PLC", "Blocks", "Folder", "DB", "温度[-1]"))
+            for proof in ({}, {"aglink_cache_sha256": "0" * 64}):
+                with self.subTest(proof=proof), self.assertRaisesRegex(ValueError, "Ambiguous Pro DB"):
+                    pro._saved_members(owner, dict(manifest, provenance=proof), missing)
+            probe.return_value = (wire.CACHE + b"-other", raw)
+            with self.assertRaisesRegex(ValueError, "缓存不一致"):
+                pro._saved_members(owner, manifest, missing)
+            probe.return_value = (wire.CACHE, raw)
+            raw.by_name()["String"].comment = "different unselected definition"
+            with self.assertRaisesRegex(ValueError, "保存树与清单投影不一致"):
+                pro._saved_members(owner, manifest, missing)
+
     def test_prepare_adds_checks_localized_table_inside_selected_root_only(self):
         from engine.adapters.hmi import mcgs_pro_bridge as pro
         import native_tool
         import sync_plc_to_hmi_offline as offline
 
-        if not sys.flags.isolated:
-            import subprocess
-
-            code = ("import sys, unittest\nsys.path.insert(0, sys.argv[1])\n"
-                    "unittest.main('tests.test_pro_s7_compat', argv=['anonymous',sys.argv[2]])")
-            with tempfile.TemporaryDirectory() as temp:
-                child = subprocess.run([sys.executable, "-B", "-X", "utf8", "-I", "-c", code,
-                                        str(SCRIPTS.parents[2]), "ProPayloadTests." + self._testMethodName],
-                                       cwd=temp, capture_output=True, timeout=30, text=True, encoding="utf8",
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            self.assertEqual(child.returncode, 0, child.stderr)
+        if self._run_isolated():
             return
 
         owner, incoming = multi_cpu_inputs()

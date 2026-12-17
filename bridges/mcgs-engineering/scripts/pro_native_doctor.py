@@ -199,7 +199,8 @@ def preflight(options):
             checks['x86_framework_csc'] = {'status': 'failed', 'required': False,
                 'reason': 'Portable distribution artifact check failed: ' + str(error)}
         checks['powershell'] = command_check(powershell or shutil.which('pwsh'),
-            ['-NoProfile', '-NonInteractive', '-Command', '[Console]::Out.Write($PSVersionTable.PSVersion.ToString())'],
+            ['-NonInteractive', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+             '-Command', '[Console]::Out.Write($PSVersionTable.PSVersion.ToString())'],
             version=True, portable=portable)
     else:
         checks['powershell'] = {'status': 'not_evaluated', 'reason': 'Windows is required'}

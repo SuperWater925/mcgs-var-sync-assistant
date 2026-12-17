@@ -287,6 +287,14 @@ class PortablePayloadTests(TestCase):
         bundle, info = payload.verify_delivery(repository, self.root)
         self.assertEqual(bundle, self.root / "bundle")
         self.assertTrue(info["portable"])
+        self.assertEqual(pointer["release"], payload.RELEASE)
+        self.assertEqual(info["release"], payload.RELEASE)
+        for name in ("turnkey-location.json", "bundle/bundle.json"):
+            original = payload.read(self.root / name)
+            self.put(name, dict(original, release="stale"))
+            with self.assertRaisesRegex(ValueError, "must target"):
+                payload.verify_delivery(repository, self.root)
+            self.put(name, original)
         self.put("bundle/engine/bridge/undeclared.bin", b"not declared")
         with self.assertRaisesRegex(ValueError, "unexpected files"):
             payload.verify_delivery(repository, self.root)

@@ -544,7 +544,7 @@ class RealExecution(Execution):
     receipt: dict
 
 
-def _manifest(binding, raw_root, items=()):
+def _manifest(binding, raw_root, items=(), *, verify_cache=False):
     _, rules = _skill()
     raw = Path(raw_root).resolve()
     capture = json.loads((raw / "collector_receipt.json").read_bytes())
@@ -554,11 +554,14 @@ def _manifest(binding, raw_root, items=()):
     project = dict(capture["project"], device_name=cpu, app_name=cpu)
     from .s7_cache import scan_manifest
     current = scan_manifest(raw, capture, allow_unsaved=True) if preview else scan_manifest(raw, capture)
-    if not items:
+    path = binding.hmi_options.get("tia_tags_manifest")
+    cache = binding.hmi_options.get("aglink_cache")
+    if not items and not (verify_cache and path and cache and not rules.collector_preview(capture)):
         return current
 
-    tags, *_ = SimaticML().read(raw, capture, binding.plc_filter)
-    indexed = {tag.canonical_key: tag for tag in tags}
+    if items:
+        tags, *_ = SimaticML().read(raw, capture, binding.plc_filter)
+        indexed = {tag.canonical_key: tag for tag in tags}
     for item in items:
         tag = indexed.get(item.canonical_key)
         reviewed = item.new_tag
@@ -569,7 +572,6 @@ def _manifest(binding, raw_root, items=()):
             reviewed = replace(reviewed, alias_locked=False, hmi_var_name="")
         _check(tag and tag.eligibility == "eligible" and tag == reviewed
                and tag.symbolic_path == item.symbolic_path, "选点或采集内容已变化，请重新扫描")
-    path = binding.hmi_options.get("tia_tags_manifest")
     if not path:
         # Without a detached manifest, require the binding's actual project,
         # not a different export that happens to share the CPU name.
@@ -589,10 +591,11 @@ def _manifest(binding, raw_root, items=()):
            and all(project.get(k) is not None and project[k] == origin[k]
                    for k in ("saved_last_modified_utc", "tia_major_version")),
            "同源清单与绑定 PLC 或采集快照不符")
-    if "scan_manifest_sha256" in attested["provenance"]:
+    if not items or "scan_manifest_sha256" in attested["provenance"]:
         from .s7_cache import _fingerprints
-        _check(hashes == _fingerprints(plc)
-               and current["manifest_sha256"] == attested["provenance"]["scan_manifest_sha256"],
+        _check(hashes == _fingerprints(plc), "S7Plus 原始采集清单或工程存储在扫描后发生变化")
+    if "scan_manifest_sha256" in attested["provenance"]:
+        _check(current["manifest_sha256"] == attested["provenance"]["scan_manifest_sha256"],
                "S7Plus 原始采集清单或工程存储在扫描后发生变化")
 
     # Independent Openness exports use different XML filenames and evidence
@@ -606,6 +609,18 @@ def _manifest(binding, raw_root, items=()):
         return rows
 
     _check(semantics(attested) == semantics(current), "同源清单与当前采集的符号或属性不一致")
+    if not items:
+        # A read has no selection probe. Rebuild the cache binding independently
+        # and keep the XML inventory from this scan, including DB folder evidence.
+        from .s7_cache import _local
+        digest = _sha(_local(Path(cache)))
+        _check(not binding.hmi_options.get("cache_receipt")
+               and Path(project["path"]).resolve() == plc
+               and digest == attested["provenance"].get("aglink_cache_sha256"),
+               "AGLink 缓存摘要或工程快照与当前采集清单不符")
+        pinned = dict(current, provenance=dict(current["provenance"], aglink_cache_sha256=digest))
+        pinned.pop("manifest_sha256")
+        return rules.normalize_manifest(pinned, tia_plc=cpu)
     return attested
 
 

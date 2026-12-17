@@ -7,11 +7,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+from typing import NamedTuple
 import zipfile
 
 AGLINK_HEADER = b"AGLINK\0\0"
-PROBE_SOURCE = Path(__file__).resolve().with_name("s7plus_probes") / "AgLinkProbe.cs"
 TIA_PROJECT = re.compile(r"\.(ap|als|ams|zap)([0-9]+)(?:_[0-9]+)?", re.I)
 STORAGE = re.compile(r"System/PEData[^/:]*\.(?:plf|idx)", re.I)
 
@@ -25,14 +26,14 @@ def tia_major(path):
 
 
 def stage_driver(source, target, *, ui=None):
-    """Stage the current directory's DLL set, checking each copy against its input."""
+    """Stage the selected companion UI and DLL set, checking each copy against its input."""
     source = Path(source).resolve(strict=True)
     candidates = sorted(f for f in source.iterdir() if f.is_file())
     files = [f for f in candidates if f.suffix.casefold() == ".dll"]
-    if ui is not None:
+    if ui is not None or any(f.suffix.casefold() == ".ui" for f in candidates):
         from mcs_device_s7plus import is_s7plus_ui
         interfaces = [f for f in candidates if is_s7plus_ui(f.name)]
-        hits = [f for f in interfaces if f.name.casefold() == ui.casefold()] or interfaces
+        hits = [f for f in interfaces if ui and f.name.casefold() == ui.casefold()] or interfaces
         if len(hits) != 1:
             raise ValueError(f"Identify one S7Plus UI module in {source}")
         files.append(hits[0])
@@ -123,9 +124,41 @@ def expected_staging(files, alias, archive=None):
     return result
 
 
-def _probe_record(result, output):
-    return dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
-                output_exists=os.path.lexists(output))
+def _probe_record(result, marker, output):
+    record = dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
+                  output_exists=os.path.lexists(output))
+    if result.stdout.startswith("{"):
+        record["probe"] = "G2SymbolProbe"
+        record["input"] = marker.name
+        record["output_bytes"] = output.stat().st_size if output.is_file() else None
+        record["tree_exists"] = os.path.lexists(str(output) + ".tree")
+    return record
+
+
+def _g2_report(record, suffix):
+    """A one-shot G2 job returns JSON, including on an unsupported extension."""
+    if (not isinstance(record, dict) or record.get("probe") != "G2SymbolProbe"
+            or record.get("input") != "S7PlusInput" + suffix.casefold()
+            or "error" in record or type(record.get("returncode")) is not int
+            or record["returncode"] != 0 or record.get("stderr") != "" or record.get("tree_exists") is not False
+            or not isinstance(record.get("stdout"), str)):
+        return {}
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate G2 report field")
+        return obj
+
+    try:
+        data = json.loads(record["stdout"], object_pairs_hook=unique)
+    except ValueError:
+        return {}
+    if (not isinstance(data, dict) or "error" in data or data.get("module_verified") is not True
+            or type(data.get("activation")) is not int or data["activation"] < 0
+            or type(data.get("returncode", 0)) is not int or data.get("returncode", 0) != 0):
+        return {}
+    return data
 
 
 def _probe_lines(record, exit_code, suffix):
@@ -142,6 +175,12 @@ def _probe_lines(record, exit_code, suffix):
 
 
 def _can_retry_alias(marker, record):
+    if isinstance(record, dict) and "probe" in record:
+        data = _g2_report(record, Path(marker).suffix)
+        return (tia_major(marker) >= 21 and data.get("load") == "0xFFFA0075"
+                and data.get("root_nonnull") is False and data.get("output_exists", False) is False
+                and record.get("output_exists") is False and record.get("output_bytes") is None
+                and not data.keys() & {"children", "save", "free", "output_bytes", "cache_sha256", "tree_sha256"})
     lines = _probe_lines(record, 3, Path(marker).suffix)
     return (tia_major(marker) >= 21 and len(lines) == 1 and record.get("output_exists") is False
             and re.fullmatch(r"load=0xFFFA0075 root_nonnull=False(?: name=[^=]*)?", lines[0], re.I) is not None)
@@ -177,6 +216,22 @@ def validate_success(receipt):
     if normalized_files(receipt.get("staged_project_pre_post_sha256")) != expected_staging(files, alias, archive):
         raise ValueError("AGLink staged TIA component fingerprints differ")
     record = receipt.get(mode)
+    if isinstance(receipt[direct], dict) and "probe" in receipt[direct]:
+        data = _g2_report(record, ".ap20" if alias else Path(marker).suffix)
+        components = normalized_files(receipt.get("driver_files_sha256"))
+        if (not components.get("aglink40.dll") or components["aglink40.dll"] != receipt.get("aglink_dll_sha256")
+                or sum(name.endswith(".ui") for name in components) != 1
+                or data.get("load") != "0x00000000" or data.get("root_nonnull") is not True
+                or type(data.get("children")) is not int or not 0 < data["children"] <= 0xFFFFFFFF
+                or any(type(data.get(k)) is not int or data[k] != 0 for k in ("save", "free"))
+                or data.get("output_exists", True) is not True or data.get("cache_sha256", item["sha256"]) != item["sha256"]
+                or record.get("output_exists") is not True or type(record.get("output_bytes")) is not int
+                or record["output_bytes"] != item["bytes"]):
+            raise ValueError("Incomplete or failed G2 activation, load, children, save or release")
+        return
+    # Keep validating already published standalone AGLink receipts.
+    if isinstance(record, dict) and "probe" in record:
+        raise ValueError("Inconsistent AGLink probe branches")
     lines = _probe_lines(record, 0, ".ap20" if alias else Path(marker).suffix)
     if (len(lines) != 4 or record.get("output_exists") is not True
             or not re.fullmatch(r"load=0x00000000 root_nonnull=True(?: name=[^=]*)?", lines[0])
@@ -214,18 +269,67 @@ def copy_archive(archive: Path, project: Path) -> None:
                 with source.open(member) as reader, output.open("xb") as writer:
                     shutil.copyfileobj(reader, writer)
 
-def run_command(arguments: list[str], directory: Path, timeout: int) -> subprocess.CompletedProcess:
+
+def _bundled_g2():
+    """Find the matching engine even when native_tool.py is run from another CWD."""
+    script = Path(__file__).resolve()
+    bridge = script.parents[2]
+    root = bridge.parent.parent
+    module = root / "engine/adapters/hmi/s7_cache.py"
+    missing = ("The bundled S7Plus G2 engine is unavailable. Use the complete portable distribution "
+               "or supply a verified --cache-receipt for the same snapshot. "
+               "The standalone bridge will not start bare AGLink.")
+    if (root / "bridges/mcgs-engineering" != bridge or not module.is_file()
+            or not (module.parent / "G2SymbolProbe.cs").is_file()):
+        raise RuntimeError(missing)
+    sys.path.insert(0, str(root))
+    try:
+        from engine.adapters.hmi import s7_cache
+    except ImportError as error:
+        raise RuntimeError(missing) from error
+    finally:
+        sys.path.pop(0)
+    if Path(s7_cache.__file__).resolve() != module or s7_cache._skill_root() != bridge:
+        raise RuntimeError(missing)
+    return s7_cache
+
+
+class _ProbeCommand(NamedTuple):
+    probe: tuple[Path, str] | None
+    operation: str
+    driver: Path
+    marker: Path | None = None
+    output: Path | None = None
+    components: dict | None = None
+
+
+def run_command(command: _ProbeCommand, directory: Path, timeout: int):
+    """Build once with the staged UI/DLL pins and run only that noninteractive x86 worker."""
+    if command.operation == "build":
+        engine = _bundled_g2()
+        if engine._driver_hashes(command.driver) != command.components:
+            raise ValueError("Staged G2 driver changed before probe compilation")
+        return engine._probe(directory / "probes", components=command.components)
+    if command.operation != "project" or not command.probe:
+        raise ValueError("Expected a compiled G2 project probe")
+    exe, digest = command.probe
+    if sha256(exe) != digest:
+        raise RuntimeError("G2 probe identity changed before generation")
+    arguments = [exe, command.driver, command.marker, command.output]
     try:
         result = subprocess.run(arguments, cwd=directory, capture_output=True,
-                                timeout=timeout, check=False)
-        return subprocess.CompletedProcess(
-            arguments, result.returncode, result.stdout.decode("ascii", errors="replace"),
-            result.stderr.decode("ascii", errors="replace"),
-        )
+                                timeout=timeout, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                env={**os.environ, "TEMP": str(directory), "TMP": str(directory)})
+        stdout = result.stdout.decode("utf-8-sig", errors="replace").strip()
+        stderr = result.stderr.decode("utf-8-sig", errors="replace")
+        if not stdout.startswith("{"):
+            stderr += "Missing G2 JSON response."
+        return subprocess.CompletedProcess(arguments, result.returncode, stdout, stderr)
     except subprocess.TimeoutExpired as error:
-        stdout = (error.stdout or b"").decode("ascii", errors="replace")
-        stderr = (error.stderr or b"").decode("ascii", errors="replace")
+        stdout = (error.stdout or b"").decode("utf-8-sig", errors="replace")
+        stderr = (error.stderr or b"").decode("utf-8-sig", errors="replace")
         return subprocess.CompletedProcess(arguments, 124, stdout, stderr + f"Vendor helper timed out after {timeout} seconds.")
+
 
 def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -> dict:
     suffix = source.suffix.casefold()
@@ -248,22 +352,14 @@ def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -
         original = entries[0]
         project = original.parent
     else:
-        def ignore(directory, names):
-            parent = Path(directory)
-            ancestors = {parent.resolve()}
-            while parent != source.parent:
-                parent = parent.parent
-                ancestors.add(parent.resolve())
-            ignored = set()
-            for name in names:
-                child = (Path(directory) / name).resolve()
-                if (not child.is_relative_to(source.parent) or child in ancestors
-                        or child.is_relative_to(workspace)):
-                    ignored.add(name)
-            return ignored
-        shutil.copytree(source.parent, project, ignore=ignore)
+        # Expose exactly the marker and storage covered by project_files().
+        (project / "System").mkdir(parents=True)
+        for path in (source, *storage_files(source.parent)):
+            shutil.copyfile(path, project / path.relative_to(source.parent))
         original = project / source.name
     direct_suffix = original.suffix.casefold()
+    # prepare_selection already selected the device UI. Preserve it across the
+    # second staging boundary, including every DLL in that same directory.
     dll_hashes = stage_driver(vendor_dir, staged_driver)
     dll_hash = next((v for k, v in dll_hashes.items() if k.casefold() == "aglink40.dll"), None)
 
@@ -287,18 +383,12 @@ def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -
             or not archive and files[original.name] != source_hash):
         raise RuntimeError("Source or staged input bytes changed during the isolated copy.")
 
-    csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework/v4.0.30319/csc.exe"
-    probe = workspace / "AgLinkProbe.exe"
-    compile_result = run_command([str(csc), "/nologo", "/platform:x86", f"/out:{probe}", str(PROBE_SOURCE)], workspace, timeout)
-    if compile_result.returncode != 0:
-        raise RuntimeError(f"Failed to build probe: {compile_result.stdout}{compile_result.stderr}")
-
+    probe = run_command(_ProbeCommand(None, "build", staged_driver, components=dll_hashes), workspace, timeout)
     output = workspace / "candidate.aglink"
 
     def invoke(marker):
-        result = run_command([str(probe), "project", str(staged_driver), str(marker), str(output), "0"],
-                             workspace, timeout)
-        return _probe_record(result, output)
+        result = run_command(_ProbeCommand(probe, "project", staged_driver, marker, output), workspace, timeout)
+        return _probe_record(result, marker, output)
 
     direct = invoke(original_safe_name)
     compatible = None
@@ -334,8 +424,11 @@ def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -
     }
     try:
         validate_success(receipt)
-        if staged_files() != preimage or (not archive and project_files(source) != files):
+        if staged_files() != preimage or project_files(source) != files:
             raise ValueError("Source or staged input bytes changed during the vendor probe.")
+        if {p.name: sha256(p) for p in staged_driver.iterdir()
+                if p.is_file() and p.suffix.casefold() in (".ui", ".dll")} != dll_hashes:
+            raise ValueError("Staged driver changed during the vendor probe.")
         with output.open("rb") as cache:
             if cache.read(len(AGLINK_HEADER)) != AGLINK_HEADER:
                 raise ValueError("Invalid AGLINK signature")
@@ -350,7 +443,7 @@ def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -
         diagnostic.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         if receipt[mode]["returncode"] == 124:
             raise RuntimeError(
-                f"AGLink helper timed out; the runtime can wait on an Activation dialog. "
+                f"AGLink G2 helper timed out after {timeout}s; check driver compatibility and Activation. "
                 f"Use a previously authorized --cache-receipt for the same project snapshot. "
                 f"Read {diagnostic}"
             ) from error

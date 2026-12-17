@@ -60,11 +60,241 @@ static class ProS7ManagedChecks {
         }
         return result;
     }
+    // Encode the same length-prefixed type records consumed by the managed
+    // decoder, without a native driver, host, or external fixture directory.
+    sealed class TypeWire {
+        readonly MemoryStream body = new MemoryStream();
+        readonly BinaryWriter types;
+        int count;
+
+        public TypeWire() { types = new BinaryWriter(body); }
+
+        static void Text(BinaryWriter writer, string name) {
+            var utf8 = System.Text.Encoding.UTF8.GetBytes(name);
+            writer.Write(utf8.Length);
+            writer.Write(utf8);
+        }
+        public void Header(byte kind, int code, string name, int size = 0, int access = 2) {
+            ++count;
+            types.Write(kind);
+            types.Write(code);
+            Text(types,name);
+            Text(types,"");
+            types.Write(size);
+            types.Write(access);
+        }
+        public void Record(string name, params string[] pairs) {
+            RecordWithAux(name,0,pairs);
+        }
+        public void RecordWithAux(string name, int auxiliary, params string[] pairs) {
+            RecordLayout(name,0,2,auxiliary,pairs);
+        }
+        public void RecordLayout(string name, int size, int access, int auxiliary, params string[] pairs) {
+            Header(2,20,name,size,access);
+            types.Write(pairs.Length / 2);
+            for (int i = 0; i < pairs.Length; i += 2) {
+                Text(types,pairs[i]);
+                Text(types,pairs[i + 1]);
+                Text(types,"");
+                types.Write(auxiliary);
+            }
+        }
+        public string ArrayOf(string element, int upper, int access) {
+            string name = "ARRAY [-2.." + upper + ",2..2] of " + element;
+            Header(1,19,name,0,access);
+            Text(types,element);
+            foreach (int value in new[]{2,-2,upper,2,2}) types.Write(value);
+            return name;
+        }
+        public object Read() {
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream)) {
+                int directory = checked(20 + 4 + "MCGS_ROOT".Length + 4 + (int)body.Length);
+                foreach (int value in new[]{40000,directory + 12,0,1,directory}) writer.Write(value);
+                Text(writer,"MCGS_ROOT");
+                writer.Write(count);
+                writer.Write(body.ToArray());
+                writer.Write(3);
+                writer.Write(20);
+                writer.Write(directory - 20);
+                return T("ProS7TypeTree").GetMethod("Read",Flags).Invoke(null,
+                    new object[]{stream.ToArray(),null,null});
+            }
+        }
+    }
+
+    static object Layout(string mode, string fault = "", bool arrayOnly = false) {
+        bool compact = mode == "compact", grouped = mode == "grouped";
+        const string cpu = "Cell-01", blocks = cpu + ".Blocks", udts = cpu + ".UDTs";
+        var t = new TypeWire();
+        t.Record("MCGS_ROOT","Line.A",cpu);
+        t.Record(cpu,"Blocks",blocks,"UDTs",udts);
+        string db = blocks + (grouped ? ".Zone.Area" : "") + ".State";
+        string peer = blocks + (grouped ? ".Zone.Area" : "") + ".Side";
+        bool nestedUdt = (grouped && fault != "flatUdt") || fault == "nestedUdt" || fault == "foreignUdt";
+        string udt = fault == "foreignUdt" ? blocks + ".External.Pair" :
+                     udts + (nestedUdt ? ".Lib" : "") + ".Pair";
+        if (grouped) {
+            if (fault == "dotted")
+                t.Record(blocks,"Zone.Area",blocks+".Zone.Area","Empty",blocks+".Empty","Placeholder","");
+            else {
+                t.Record(blocks,"Zone",blocks+".Zone","Empty",blocks+".Empty","Placeholder","");
+                if (fault == "duplicate") {
+                    t.Record(blocks+".Zone","Area",blocks+".Zone.Area","State",blocks+".Zone.State");
+                    t.Record(blocks+".Zone.State","Other","Word");
+                } else t.RecordWithAux(blocks+".Zone",fault == "folderAux" ? 1 : 0,"Area",blocks+".Zone.Area");
+            }
+            t.Record(blocks+".Empty");
+            if (fault == "missingPeer") t.Record(blocks+".Zone.Area","State",db);
+            else if (fault == "scalarFolder") t.Record(blocks+".Zone.Area","State",db,"Side",peer,"Extra","Word");
+            else t.RecordLayout(blocks+".Zone.Area",fault == "folderSize" ? 64 : 0,
+                                fault == "folderAccess" ? 0 : 2,0,"State",db,"Side",peer);
+            if (fault == "sharedFolder") t.Record("Unrelated","Shared",blocks+".Zone");
+        } else if (compact) t.Record(blocks,"State",db);
+        else t.RecordWithAux(blocks,fault == "dbEdge" ? 1 : 0,"State",db,"Side",peer);
+        if (!compact && fault != "missingPeer")
+            t.Record(peer,fault == "changedPeer" ? "Changed" : "Other","Word");
+        if ((compact && fault != "nonemptyUdt") || fault == "undeclared") t.Record(udts);
+        else if (nestedUdt) {
+            t.RecordWithAux(udts,fault == "libAux" ? 1 : 0,"Lib",udts+".Lib");
+            t.RecordLayout(udts+".Lib",fault == "libSize" ? 64 : 0,fault == "libAccess" ? 0 : 2,0,"Pair",udt);
+        } else t.Record(udts,"Pair",udt);
+        if (!compact || fault == "nonemptyUdt")
+            t.RecordWithAux(udt,fault == "auxiliary" ? 1 : 0,"Value","Word");
+        string live = compact ? db + (fault == "wrongPath" ? ".Other" : ".Live") : udt;
+        string item = compact ? db + (fault == "wrongLower" ? ".Slots[-1][2]" : ".Slots[-2][2]") : udt;
+        if (compact) {
+            t.RecordWithAux(live,fault == "auxiliary" ? 1 : 0,"Value","Word");
+            if (fault == "extraMember") t.Record(item,"Value","Word","Unexpected","Word");
+            else t.Record(item,"Value","Word");
+        }
+        if (fault == "detached") {
+            live = item = db + ".Lookalike";
+            t.Record(item,"Value","Word");
+        }
+        string array = t.ArrayOf(item,fault == "bounds" ? 0 : -1,fault == "arrayAccess" ? 0 : 2);
+        if (arrayOnly) t.Record(db,"Slots",array);
+        else t.RecordLayout(db,fault == "dbSize" ? 64 : 0,fault == "dbAccess" ? 0 : 2,
+                            fault == "instanceEdge" ? 1 : 0,"Live",live,"Slots",array);
+        t.Header(0,fault == "code" ? 5 : 4,"Word",fault == "size" ? 4 : 2,fault == "access" ? 0 : 2);
+        return t.Read();
+    }
+
+    static byte[] Words(params int[] words) {
+        return words.SelectMany(value => BitConverter.GetBytes(value)).ToArray();
+    }
+
+    // Reload the projected tree from the real payload reader. The evidence
+    // must come from TLV 5, not from a caller-assigned digest on the tree.
+    static object StoredTree(object tree, byte[] cache, params string[] tags) {
+        var paths = (List<string>)Field(tree,"Paths");
+        var channels = Rows("S7Channel");
+        foreach (var tag in tags) {
+            var channel = New("S7Channel");
+            Set(channel,"Tag",tag);
+            channels.Add(channel);
+        }
+        var indices = Words(tags.Length,4).Concat(Words(tags.Select(tag => paths.IndexOf(tag)).ToArray())).ToArray();
+        var ids = new[]{5,10,65534,65535};
+        var entries = new[]{cache,Words(1,0,1),indices,(byte[])Field(tree,"Inner")};
+        int directory = 20 + entries.Sum(x => x.Length);
+        int size = directory + ids.Length * 12;
+        using (var stream = new MemoryStream())
+        using (var writer = new BinaryWriter(stream)) {
+            writer.Write(Words(size,2,size,0,40000,size,0,ids.Length,directory));
+            foreach (var data in entries) writer.Write(data);
+            int offset = 20;
+            for (int i = 0; i < entries.Length; ++i) {
+                writer.Write(Words(ids[i],offset,entries[i].Length));
+                offset += entries[i].Length;
+            }
+            writer.Write(0);
+            return Field(New("S7Payload",stream.ToArray(),channels),"Tree");
+        }
+    }
+
+    static void CheckCacheLayouts() {
+        var decoded = T("ProS7TypeTree").GetMethod("AlignDecoded",Flags);
+        var strict = T("ProS7TypeTree").GetMethod("AlignTo",Flags);
+        var verify = T("ProS7TypeTree").GetMethod("VerifyChannels",Flags);
+        var saved = System.Text.Encoding.ASCII.GetBytes("AGLINK\0\0saved");
+        var replacement = System.Text.Encoding.ASCII.GetBytes("AGLINK\0\0replacement");
+        const string live = "Line.A.Blocks.State.Live.Value", item = "Line.A.Blocks.State.Slots[-2][2].Value";
+        var old = StoredTree(Layout("flat"),saved,live,item);
+        var bound = (HashSet<string>)Field(old,"Bound");
+        foreach (var error in new[]{"dbSize","dbAccess","dbEdge","instanceEdge","auxiliary","arrayAccess"}) {
+            var changed = Layout("flat",error);
+            Reject(() => strict.Invoke(changed,new[]{old}));
+            Reject(() => decoded.Invoke(changed,new[]{old,saved}));
+        }
+
+        var compact = Layout("compact");
+        var result = decoded.Invoke(compact,new[]{old,saved});
+        Check(bound.IsSubsetOf((List<string>)Field(result,"Paths")), "lost compact UDT or array");
+        Reject(() => strict.Invoke(compact,new[]{old}));
+        Reject(() => decoded.Invoke(compact,new[]{old,replacement}));
+        foreach (var error in new[]{"wrongPath","wrongLower","extraMember","bounds","size","access",
+                                   "nonemptyUdt","auxiliary","code"}) {
+            var bad = Layout("compact",error);
+            Reject(() => decoded.Invoke(bad,new[]{old,saved}));
+        }
+        foreach (var error in new[]{"undeclared","foreignUdt"}) {
+            var undeclared = StoredTree(Layout("flat",error),saved,live,item);
+            Reject(() => decoded.Invoke(compact,new[]{undeclared,saved}));
+        }
+        var nested = StoredTree(Layout("flat","nestedUdt"),saved,live,item);
+        var inline = decoded.Invoke(compact,new[]{nested,saved});
+        Check(bound.IsSubsetOf((List<string>)Field(inline,"Paths")), "valid nested UDT declaration lost");
+
+        var full = Layout("grouped");
+        Reject(() => strict.Invoke(full,new[]{old}));
+        var next = decoded.Invoke(full,new[]{old,replacement});
+        var paths = (List<string>)Field(next,"Paths");
+        Check(bound.IsSubsetOf(paths) && paths.Contains("Line.A.Blocks.Zone.Area.Side.Other") &&
+              paths.Contains("Line.A.UDTs.Lib.Pair.Value"),"projection moved an unbound DB or declaration");
+        var original = Channels(full);
+        var projected = Channels(next);
+        verify.Invoke(next,new[]{projected,full,original});
+        Set(projected[paths.IndexOf(item)],"RwDir",0);
+        Reject(() => verify.Invoke(next,new[]{projected,full,original}));
+        ((HashSet<string>)Field(next,"Bound")).UnionWith(bound);
+        Reject(() => decoded.Invoke(full,new[]{next,replacement}));
+        var stored = StoredTree(next,replacement,live,item);
+        Reject(() => decoded.Invoke(full,new[]{stored,saved}));
+        var changedPeer = Layout("grouped","changedPeer");
+        Reject(() => decoded.Invoke(changedPeer,new[]{stored,replacement}));
+        var dotted = Layout("grouped","dotted");
+        Check(((List<string>)Field(dotted,"Paths")).SequenceEqual((List<string>)Field(full,"Paths")),
+              "single-segment control must expose the same scalar display paths");
+        Reject(() => decoded.Invoke(dotted,new[]{stored,replacement}));
+        var replay = decoded.Invoke(full,new[]{stored,replacement});
+        Check(((byte[])Field(next,"Inner")).SequenceEqual((byte[])Field(replay,"Inner")),
+              "a second read of the original grouped cache changed its projection");
+        foreach (var error in new[]{"missingPeer","changedPeer","scalarFolder","sharedFolder",
+                                   "flatUdt","bounds","size","access","detached","auxiliary","code","duplicate",
+                                   "folderSize","folderAccess","folderAux","libSize","libAccess","libAux"}) {
+            var bad = Layout("grouped",error);
+            Reject(() => decoded.Invoke(bad,new[]{old,replacement}));
+        }
+        var unbound = decoded.Invoke(full,new[]{Layout("flat"),replacement});
+        Check(((List<string>)Field(unbound,"Paths")).SequenceEqual((List<string>)Field(full,"Paths")),
+              "unbound DB was projected");
+        var onlyArray = Layout("flat","",true);
+        ((HashSet<string>)Field(onlyArray,"Bound")).Add(item);
+        var throughArray = decoded.Invoke(Layout("grouped","",true),new[]{onlyArray,replacement});
+        Check(((List<string>)Field(throughArray,"Paths")).Contains(item),"missed array-only UDT witness");
+        var lookalike = Layout("flat","detached");
+        ((HashSet<string>)Field(lookalike,"Bound")).Add(live);
+        Reject(() => decoded.Invoke(Layout("grouped","detached"),new[]{lookalike,replacement}));
+    }
+
     static void RejectSameShapeNestedDbWithoutInventory(string folder, MethodInfo align) {
         var flat = ReadTree(folder,"flat",null);
         ((HashSet<string>)Field(flat,"Bound")).Add("Line-A.Blocks.DB.温度[-1]");
         var nested = ReadTree(folder,"nested",Field(flat,"RootAliases"));
         Reject(() => align.Invoke(nested,new[]{flat}));
+        var decoded = T("ProS7TypeTree").GetMethod("AlignDecoded",Flags);
+        Reject(() => decoded.Invoke(nested,new[]{flat,System.Text.Encoding.ASCII.GetBytes("AGLINK\0\0example")}));
     }
     static void MultiCpuAlignment(string folder) {
         var prior = ReadTree(folder,"prior",null);
@@ -131,6 +361,7 @@ static class ProS7ManagedChecks {
         }
         var payload = New("S7Payload", raw, rows);
         var tree = Field(payload, "Tree");
+        var cache = (byte[])T("S7Payload").GetProperty("Cache",Flags).GetValue(payload,null);
         var spec = File.ReadAllLines(Path.Combine(folder, "identity.txt"));
         Check((string)Field(payload, "Cpu") == spec[0], "CPU");
         Check(((IDictionary)Field(tree, "RootAliases"))[spec[0]].Equals(spec[1]), "alias");
@@ -139,7 +370,11 @@ static class ProS7ManagedChecks {
         if (File.Exists(incoming)) {
             var source = T("ProS7TypeTree").GetMethod("Read",Flags).Invoke(null,
                 new object[]{File.ReadAllBytes(incoming), Field(tree,"RootAliases"), null});
-            tree = T("ProS7TypeTree").GetMethod("AlignTo",Flags).Invoke(source,new[]{tree});
+            string paired = Path.Combine(folder,"incoming.aglink");
+            if (File.Exists(paired)) {
+                cache = File.ReadAllBytes(paired);
+                tree = T("ProS7TypeTree").GetMethod("AlignDecoded",Flags).Invoke(source,new[]{tree,cache});
+            } else tree = T("ProS7TypeTree").GetMethod("AlignTo",Flags).Invoke(source,new[]{tree});
         }
         var kinds = new Dictionary<string,int>();
         foreach (var row in rows) kinds.Add((string)Field(row,"Tag"),(int)Field(row,"Kind"));
@@ -158,7 +393,7 @@ static class ProS7ManagedChecks {
         var detached = New("ProS7Native+DetachedResult");
         Set(detached,"InnerBytes",Field(tree,"Inner"));
         Set(detached,"Channels",dtos);
-        Set(detached,"Cache",T("S7Payload").GetProperty("Cache",Flags).GetValue(payload,null));
+        Set(detached,"Cache",cache);
         var post = (byte[])T("S7Payload").GetMethod("Build",Flags).Invoke(payload,
             new[]{detached,Field(plan,"Final")});
         var check = New("S7Payload",post,rows);
@@ -205,6 +440,7 @@ static class ProS7ManagedChecks {
         Check((bool)matches.Invoke(identity, one) && !(bool)matches.Invoke(identity, other), "wrong native identity");
 
         Check(IntPtr.Size == 4 && engine.GetName().ProcessorArchitecture == ProcessorArchitecture.X86,"x86");
+        CheckCacheLayouts();
         foreach (int bytes in new[]{60,62,64,136,270,512,514}) {
             string name = new String('x',bytes/2);
             foreach (var method in new[]{T("S7Plan").GetMethod("ValidScalarName",Flags),

@@ -310,6 +310,7 @@ def plan(before, *, od_raw, selection, manifest=None, include_udts=False, explic
         "bind_mode": "prebound", "before_stats": before_stats, "after_stats": after_stats,
         "before_obj_count": len(objects), "after_obj_count": len(after_objects),
         "retired_channels": sorted(retired),
+        "projected_channels": {k: v for k, v in moves.items() if k != v},
         "retired_bound_count": sum(bool(ch.hmi_name.value) for ch in original.channels if ch.plc_tag.value in retired),
         "reused_object_count": len(new_channels) - len(new_objects),
         "added_channel_count": len(new_channels), "rebound_channel_count": len(changes),

@@ -49,7 +49,7 @@ class OfflineCliTests(unittest.TestCase):
         self.source_sha = cli.sha256_file(self.hmi)
         self.pwsh_mock = patch.object(cli, "resolve_pwsh", return_value="pwsh")
         self.command_mock = patch.object(cli, "run_json", side_effect=self.stage)
-        self.pwsh_mock.start()
+        self.shell_lookup = self.pwsh_mock.start()
         self.command_mock.start()
         self.addCleanup(self.pwsh_mock.stop)
         self.addCleanup(self.command_mock.stop)
@@ -253,6 +253,22 @@ class OfflineCliTests(unittest.TestCase):
         self.assertIn("--import-all", self.commands[1][1])
         self.assertEqual(report["stages"]["audit"]["s7plus_devices_checked"][0]["device_indices"], [3, 1])
         self.assertFalse(report["native_compile_verified"])
+
+    def test_offline_powershell_policy_precedes_script_for_every_database_stage(self):
+        self.use_pro()
+        shell = str(self.directory / "Host path" / "powershell.exe")
+        script = self.directory / "Local scripts" / "run.ps1"
+        self.shell_lookup.return_value = shell
+        with patch.object(cli, "RUN_PS1", script):
+            self.invoke(self.siemens("--import-all", "--out", str(self.output)))
+        calls = [(stage, command) for stage, command in self.commands if command[0] == shell]
+        self.assertEqual([stage for stage, _ in calls], ["baseline", "apply", "compare"])
+        for stage, command in calls:
+            with self.subTest(stage=stage):
+                self.assertEqual(command[:7], [shell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                               "-File", str(script), stage])
+                self.assertEqual(command.count("-ExecutionPolicy"), 1)
+                self.assertEqual("-Commit" in command, stage == "apply")
 
     def test_pro_dry_run_uses_mcp_preflight(self):
         self.use_pro()

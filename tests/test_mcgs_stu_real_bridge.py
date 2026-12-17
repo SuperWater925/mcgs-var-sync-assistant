@@ -993,6 +993,10 @@ class StuLifecycleTests(unittest.TestCase):
                 out = self.bridge._request_exit(self.pid, self.created, self.target["editor"], 10)
                 self.assertIs(out["exited"], done)
                 self.assertFalse(out["forced"])
+                argv = run.call_args.args[0]
+                self.assertIn("-NoProfile", argv[:argv.index("-Command")])
+                self.assertEqual(argv[argv.index("-ExecutionPolicy"):argv.index("-Command")],
+                                 ["-ExecutionPolicy", "Bypass"])
                 self.assertEqual(json.loads(run.call_args.kwargs["input"])["created"], str(self.created))
                 self.assertEqual(run.call_args.kwargs["errors"], "replace")
         with patch("subprocess.run", return_value=Mock(returncode=1, stderr="timeout")), self.assertRaises(RuntimeError):

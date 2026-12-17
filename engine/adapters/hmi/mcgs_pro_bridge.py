@@ -95,18 +95,39 @@ def _baseline(native, path, label, sha):
     return base, export
 
 
-def _verify_blank_cpu(payload):
-    """Decode the saved cache independently before trusting a blank project field."""
-    if not payload.project_list[0].name:
-        cpu = payload.cpu
-        from engine.adapters.hmi.s7_cache import _vendor, native_tree
-        from pro_s7plus_payload import align_tree
-        with tempfile.TemporaryDirectory(prefix="pro-cpu-") as folder:
-            cache = Path(folder) / "saved.aglink"
-            cache.write_bytes(payload.cache)
-            _, saved = native_tree(cache, hashlib.sha256(payload.cache).hexdigest(),
-                                   _vendor("mcgs_pro"), Path(folder) / "probe", cpu)
-            align_tree(payload, saved)
+def _saved_members(payload, manifest=None, unresolved=()):
+    """Recover original components from TLV 5, independently of the write plan."""
+    from engine.adapters.hmi.s7_cache import _vendor, native_tree
+    from mcs_device_s7plus import root_catalog
+    from pro_s7plus_payload import verify_saved_tree
+
+    cpu = payload.cpu
+    digest = hashlib.sha256(payload.cache).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="pro-cpu-") as folder:
+        cache = Path(folder) / "saved.aglink"
+        cache.write_bytes(payload.cache)
+        data, saved = native_tree(cache, digest, _vendor("mcgs_pro"), Path(folder) / "probe", cpu)
+        _check(data == payload.cache, "Pro 保存缓存与独立回读的缓存不一致")
+    moves = {}
+    raw = root_catalog(saved, cpu)[0]
+    pin = ((manifest or {}).get("provenance") or {}).get("aglink_cache_sha256")
+    if pin == digest and unresolved:
+        # Some trees use opaque type IDs instead of a fully qualified DB
+        # name. Only an independently declared DB in this exact cache may
+        # reproduce the projection, and the entire saved tree must match.
+        members = {tuple(parts[2:]) for parts in raw.values() if parts[1].casefold() == "blocks"}
+        projected = any(parts[1].casefold() == "blocks" and tuple(parts[2:]) not in members
+                        for parts in unresolved)
+    else:
+        projected = False
+    tree = verify_saved_tree(payload, saved, moves, manifest=manifest if projected else None)
+    if projected:
+        _check(moves, "Pro 保存树与清单投影不一致")
+    if not moves:
+        return {}
+    own = root_catalog(tree, cpu)[0]
+    reverse = _source_paths(raw, own, moves)
+    return {dst: raw[src] for dst, src in reverse.items() if src != dst}
 
 
 def _read_export(export, codec, request, manifest):
@@ -125,7 +146,6 @@ def _read_export(export, codec, request, manifest):
         payload.select_cpu(request["cpu"].split("/")[-1])
     verify_cpu(payload, payload.tree, manifest)
     cpu = payload.cpu
-    _verify_blank_cpu(payload)
     stats = doc.s7plus_audit(od)
     identity = dict(path=stats["device_path"], uid=stats["device_uid"])
     _check(_target_ok(identity, request["device"]) and identity["uid"] == leaf.ui_path.value
@@ -139,9 +159,20 @@ def _read_export(export, codec, request, manifest):
     comments = {v["native_id"]: v["comment"] for v in variables}
     by_name = {obj.name.value: obj for obj in objects}
     from pro_s7plus_payload import table_manifest
-    own_paths = {path: parts for path, parts in codec._tree_paths(payload.tree)[0].items()
-                 if parts[0] == payload.alias} if manifest else {}
-    paths = _native_paths(codec, payload.tree, table_manifest(manifest, own_paths), cpu) if manifest else {}
+    own_paths = codec.root_catalog(payload.tree, cpu)[0] if manifest else {}
+    projected = table_manifest(manifest, own_paths) if manifest else None
+    paths = _native_paths(codec, payload.tree, projected, cpu) if projected else {}
+    # A named CPU can have the same flattened DB as an inferred CPU. Decode
+    # only when needed for an unresolved own binding or the mandatory blank
+    # project check. A sibling's channels never establish this CPU's paths.
+    missing = []
+    if projected and any(row.get("folder_path") for row in projected["tags"]):
+        missing = [own_paths[path] for ch in leaf.channels
+                   if (path := ch.plc_tag.value) in own_paths and path not in paths]
+    if not payload.project_list[0].name or missing:
+        saved_moves = _saved_members(payload, manifest, missing)
+        if projected and saved_moves:
+            _merge_saved_symbols(codec, projected, paths, saved_moves, own_paths)
     channels = []
     for ch in leaf.channels:
         tag = ch.plc_tag.value
@@ -319,6 +350,14 @@ def _verify_allocations(offline, plan, leaf, moves, *, cpu=None, approved_cpu_re
                                  rebound_channel_count=0))
 
 
+def _source_paths(raw, projected, translations):
+    """Invert a proven scalar projection within one selected CPU, never by suffix."""
+    originals = {translations.get(path, path): path for path in raw}
+    _check(len(originals) == len(raw) and originals.keys() == projected.keys(),
+           "Pro 新树投影前后的 CPU 归属或通道对应不符")
+    return originals
+
+
 def _prepare_adds(native, codec, offline, export, doc, od, request, manifest):
     from s7plus_native_source import prepare_selection
 
@@ -351,40 +390,43 @@ def _prepare_adds(native, codec, offline, export, doc, od, request, manifest):
 
     from pro_s7plus_payload import align_tree, table_manifest
     cpu = codec.selection_cpu(selection, manifest, request["cpu"] or None)
-    root = codec.select_root(selection.tree, cpu)
-    own_paths, _, all_paths = codec.root_catalog(selection.tree, cpu)
-    if any(ch.plc_tag.value not in all_paths for ch in leaf.channels):
-        # Discovery may have queried real, still-nested DB paths. Establish
-        # the projection from the staged bytes before checking reviewed names.
-        owner, translations = doc.require_selection_source(), {}
-        rename = codec.checked_cpu_rename(owner, selection.cache, request.get("approved_cpu_rename"), selection.tree)
-        tree = align_tree(owner, selection.tree, translations, cpu=cpu, allow_rename=rename, retired=set(),
-                          manifest=manifest, cache=selection.cache, provenance=origin)
-        if translations:
-            selection, (own_paths, _) = codec.selected_catalog(selection, tree, cpu, translations)
-            origin = dict(origin, projected_prefixes=translations)
-            selection = replace(selection, provenance=origin)
-    projected = table_manifest(manifest, own_paths, origin.get("projected_prefixes"),
+    raw = codec.root_catalog(selection.tree, cpu)[0]
+    owner = doc.require_selection_source()
+    rename = codec.checked_cpu_rename(owner, selection.cache, request.get("approved_cpu_rename"), selection.tree)
+    translations = {}
+    tree = align_tree(owner, selection.tree, translations, cpu=cpu, allow_rename=rename, retired=set(),
+                      manifest=manifest, cache=selection.cache, provenance=origin)
+    root = codec.select_root(tree, cpu)
+    own_paths = codec.root_catalog(tree, cpu)[0]
+    reverse = _source_paths(raw, own_paths, translations)
+    projected = table_manifest(manifest, own_paths, translations or origin.get("projected_prefixes"),
                                cache=selection.cache, provenance=origin)
-    paths = {symbol: path for path, symbol in _native_paths(codec, selection.tree, projected, cpu).items()}
+    paths = {symbol: path for path, symbol in _native_paths(codec, tree, projected, cpu).items()}
     wanted = {}
     for item in request["selected"]:
         tag = paths.get(item["symbol"])
         _check(tag and tag not in wanted, f"无法唯一定位原厂标签 {item['symbol']}")
+        # The scan may retain the G2 folders, but always uses the device's
+        # verified alias. Never accept another root with a matching suffix.
+        source = ".".join((root.name, *raw[reverse[tag]][1:]))
         check_selection("mcgs_pro", leaf.name.value, tag, item["alias"],
-                        item["locked"], item["reviewed_path"])
+                        item["locked"], item["reviewed_path"], source_path=source)
         wanted[tag] = item
     # The CLI path filter alone doesn't carry reviewed aliases into the planner.
+    # Keep the driver's original tree/DTOs for the planner. It re-proves the
+    # move against the byte-backed cache and translates the raw selection once.
+    allocation_paths = {reverse[tag]: tag for tag in wanted}
     selection = replace(selection, channels=tuple(
-        replace(ch, hmi_name=wanted[ch.path]["alias"]) if ch.path in wanted else ch
+        replace(ch, hmi_name=wanted[allocation_paths[ch.path]]["alias"]) if ch.path in allocation_paths else ch
         for ch in selection.channels))
     moves = {tag: item["old_path"] for tag, item in wanted.items() if item.get("old_path")}
     _, staged_od = _stage_rebindings(native, codec, doc, od, request["selected"], target_alias=root.name)
     plan = exact_s7_plan(codec, wd_raw=wd, od_raw=od, project_family="Pro",
-                         rebindings=moves, renamed_od=staged_od if moves else None,
+                         rebindings={reverse[k]: v for k, v in moves.items()}, allocation_paths=allocation_paths,
+                         renamed_od=staged_od if moves else None,
                          cpu=request["cpu"] or None, approved_cpu_rename=request.get("approved_cpu_rename"),
                          selector=doc.selector(leaf), selection=selection, reuse_existing_obj=True,
-                         manifest=manifest, explicit_tags=list(wanted), direction_policy=request["policy"])
+                         manifest=manifest, explicit_tags=list(allocation_paths), direction_policy=request["policy"])
     _verify_allocations(offline, plan, leaf, moves, cpu=cpu, approved_cpu_rename=request.get("approved_cpu_rename"))
     allocations = plan["allocated_objects"]
     _check(plan["project_family"] == "Pro" and plan["wire_direction_field"] is None
@@ -553,7 +595,8 @@ def _offline(binding, work, target, sha, raw_root, items=(), dry_run=True, *, in
     shutil.copyfile(target, copy)
     _check(_sha(copy) == sha, "复制 MCP 时工程已变化")
     if raw_root:
-        _skill()[1].write_manifest(work / "source.json", _manifest(binding, raw_root, items))
+        manifest = _manifest(binding, raw_root, items, verify_cache=not items)
+        _skill()[1].write_manifest(work / "source.json", manifest)
     options = binding.hmi_options
     row = str(options.get("device_row", 1))
     _check(row.isdecimal() and int(row) >= 0 and str(int(row)) == row, "无效的 WndDevice 行号")
@@ -811,22 +854,33 @@ def _saved_status(project, sha):
     return window_status(export, export.blob("System", "ObjData", "lbContext"))
 
 
-def _project_selected_paths(owner, incoming, manifest, symbols):
+def _merge_saved_symbols(codec, manifest, matched, raw_members, paths):
+    indexes = codec._index_manifest(manifest)
+    for path, parts in raw_members.items():
+        if path not in paths:
+            continue
+        candidates = codec._match_manifest(parts, *indexes)
+        _check(len(candidates) <= 1, f"Pro 保存路径映射不唯一 {path}")
+        if candidates:
+            tag = candidates[0]["plc_tag"]
+            _check(matched.setdefault(path, tag) == tag, f"Pro 保存路径与当前清单冲突 {path}")
+    _check(len({v.casefold() for v in matched.values()}) == len(matched), "Pro 原生设备路径存在歧义")
+
+
+def _project_selected_paths(owner, incoming, manifest, symbols, *, cache=None, evidence=None):
     """Match selected symbols against the incoming tree, with saved G2 spellings."""
     import mcs_device_s7plus as codec
     from pro_s7plus_payload import align_tree, table_manifest
 
-    # The managed online reader never lifts a nested DB. Apply the same
-    # restriction here, including for an unbound multi-CPU directory.
     moves = {}
-    tree = align_tree(owner, incoming, moves, cpu=owner.cpu)
+    tree = align_tree(owner, incoming, moves, cpu=owner.cpu, manifest=manifest, cache=cache,
+                      provenance=evidence)
     root = codec.select_root(tree, codec.manifest_cpu_selector(manifest.get("plc"), owner.cpu))
     own = codec.root_catalog(tree, root.type_name)[0]
-    projected = table_manifest(manifest, own)
+    projected = table_manifest(manifest, own, moves, cache=cache, provenance=evidence)
     paths = _native_paths(codec, tree, projected, root.type_name)
     raw = codec.root_catalog(incoming, root.type_name)[0]
-    originals = {moves.get(path, path): path for path in raw}
-    _check(own.keys() == originals.keys(), "Pro 新树投影前后的 CPU 归属不符")
+    originals = _source_paths(raw, own, moves)
     requested = set(symbols)
     return {symbol: dict(path=path, raw=originals[path], project_key=root.type_name,
                          source_root=raw[originals[path]][0])
@@ -907,9 +961,9 @@ def _online_worker(request):
     report["status_hashes"] = {str(k): hashlib.sha256(raw).hexdigest() for k, (_, raw) in status.items()}
     from pro_s7plus_payload import ProDriverPayload, plc_roots
     payload = ProDriverPayload.parse(bytes.fromhex(data.fields["driver_configuration_blob_hex"]))
-    _verify_blank_cpu(payload)
     if request.get("cpu"):
         payload.select_cpu(request["cpu"].split("/")[-1])
+    report["saved_members"] = _saved_members(payload) if not payload.project_list[0].name else {}
     paths = payload.scalar_paths()
     roots = {m.name: m.type_name for m in plc_roots(payload.tree)}
     owners = {".".join(parts): roots[parts[0]] for parts, node, _ in payload.tree.iter_members()
@@ -921,14 +975,19 @@ def _online_worker(request):
            and _sha(project) == bridge.expected_sha, "Pro 当前目录索引、CPU 或工程前像异常")
     for path, row in data.channels.items():
         row["project_key"] = owners[path]
-    if request.get("selection") and len(roots) > 1:
+    if request.get("selection"):
         from engine.adapters.hmi.s7_cache import _vendor, native_tree
         source = request["selection"]
         with tempfile.TemporaryDirectory(prefix="pro-selection-") as folder:
             data_bytes, incoming = native_tree(Path(source["cache"]), source["sha"], _vendor("mcgs_pro"),
                                                Path(folder) / "probe", payload.cpu)
         _check(hashlib.sha256(data_bytes).hexdigest() == source["sha"], "Pro 新树缓存摘要不符")
-        report["incoming_paths"] = _project_selected_paths(payload, incoming, source["manifest"], source["symbols"])
+        evidence = None
+        if source.get("receipt"):
+            from s7plus_native_source import _read_receipt
+            _, evidence = _read_receipt(Path(source["receipt"]), None, Path(source["cache"]))
+        report["incoming_paths"] = _project_selected_paths(payload, incoming, source["manifest"], source["symbols"],
+                                                            cache=data_bytes, evidence=evidence)
         report["incoming_cache_sha256"] = source["sha"]
     report.update(target=data.target, channels=data.channels, variables=data.variables, available_paths=paths,
                   cpu=payload.cpu, root_alias=payload.alias, available_project_keys=owners,
@@ -1194,7 +1253,8 @@ class ProBridge:
             return _worker(folder, dict(op=command, project=str(self.project), scope=str(self.scope), pin=self.pin,
                                         catalog_only=self.catalog_only))
         if command == self.CATALOG:
-            selection = dict(tags, cache=str(self.cache), sha=self.cache_sha) if tags else None
+            selection = dict(tags, cache=str(self.cache), sha=self.cache_sha,
+                             receipt=str(self.cache_receipt) if self.cache_receipt else None) if tags else None
             return _worker(folder, dict(op="catalog", project=str(self.project), device=self.device, cpu=self.cpu,
                                         identity=self.identity, scope=str(self.scope), pin=self.pin, selection=selection))
         if command == self.COMMENTS:
@@ -1293,6 +1353,7 @@ class ProBridge:
 
         r = self._call(self.CATALOG, tags=selection) if selection else self._call(self.CATALOG)
         self.incoming_paths = r.get("incoming_paths")
+        self.saved_members = r.get("saved_members") or {}
         if self.incoming_paths is not None:
             _check(selection and self.cache_sha and r.get("incoming_cache_sha256") == self.cache_sha
                    and isinstance(self.incoming_paths, dict), "Pro 新树与所选缓存不符")
@@ -1491,10 +1552,10 @@ def _selected_path(path, target, aliases, owners):
     return any(cpu.casefold() == target and root == alias for cpu, alias in aliases.items())
 
 
-def _worker_map(paths, manifest, *, root=None):
+def _worker_map(paths, manifest, *, root=None, saved=None):
     with tempfile.TemporaryDirectory(prefix="pro-map-") as work:
         _skill()[1].write_manifest(Path(work) / "source.json", manifest)
-        return _worker(Path(work), dict(op="map", paths=paths, root=root))
+        return _worker(Path(work), dict(op="map", paths=paths, root=root, saved=saved))
 
 
 def _catalog(bridge, manifest, selected=(), overrides=None):
@@ -1567,7 +1628,9 @@ def _catalog(bridge, manifest, selected=(), overrides=None):
                    and (not alias or _path_root(item["tag"], aliases, owners) == alias),
                    "Pro 选点根不属于当前 CPU")
         extra = [] if incoming is not None else [t["tag"] for t in selected]
-        mapping = _worker_map(list(dict.fromkeys(paths + extra)), manifest, root=alias)
+        saved = getattr(bridge, "saved_members", None)
+        mapping = _worker_map(list(dict.fromkeys(paths + extra)), manifest, root=alias,
+                              **({"saved": saved} if saved else {}))
         if incoming is not None:
             for item in selected:
                 _check(mapping.setdefault(item["tag"], item["symbol"]) == item["symbol"],
@@ -1855,6 +1918,8 @@ def _dispatch(request):
             _check(len(candidates) <= 1, f"在线通道映射不唯一 {path}")
             if candidates:
                 matched[path] = candidates[0]["plc_tag"]
+        if request.get("saved"):
+            _merge_saved_symbols(codec, manifest, matched, request["saved"], parts)
         return matched
     _check(op == "attest", "未知 Pro 工作进程操作")
     from s7plus_native_source import _read_receipt

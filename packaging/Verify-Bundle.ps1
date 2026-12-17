@@ -148,7 +148,7 @@ function Assert-BridgeContracts([string]$Skill, $Records) {
     $location = Read-Contract "$Skill/turnkey-location.json"
     $bundlePath = "$Skill/$($location.bundle_root)"
     $bundleInfo = Read-Contract "$bundlePath/bundle.json"
-    if ($bundleInfo.portable -ne $true -or $location.release -cne 'v0.1.3' -or
+    if ($bundleInfo.portable -ne $true -or $location.release -cne 'v0.1.4' -or
         $bundleInfo.release -cne $location.release -or $location.bundle_root -cne 'bundle' -or
         $bundleInfo.bridge_artifacts -cne 'engine/bridge' -or
         $bundleInfo.business_engine -cne 'engine/business/McgsEngineering.Portable.dll' -or
@@ -342,7 +342,7 @@ try {
     }
     $pins = @{
         'Portable-Inventory.ps1' = 'eefaecab43b4ad7b71c21bd336de981a161e26f6d50c9805cad5b84db9c65e93'
-        'Portable-Requirements.psd1' = '4373a3294bf19ed1eb42002615c4e380461e6d050f92a118ba9215a58471eb0c'
+        'Portable-Requirements.psd1' = 'c6390d1c8007349b1aa5d59cc7a29b22adb8fd1b4896c271b6696d490cf685cc'
     }
     if ($standalone) {
         $pins += @{

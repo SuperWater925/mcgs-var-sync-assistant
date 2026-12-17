@@ -2,7 +2,7 @@
   "schema": 1,
   "self_excluded": true,
   "file_count": 490,
-  "descriptor_sha256": "b80870389c0df239787c30a6cdfc79cef5bf21664c7121c6091026082fe32a0e",
+  "descriptor_sha256": "a4b16d5e00d4bddbc41573b267c9fef0cd4a6d0cf132da8109348a593b96564f",
   "files": [
     {
       "file": ".gitattributes",
@@ -132,7 +132,7 @@
     {
       "file": "assets/pro-native-bridge/abi-adapter/catalogs/build-modules.json",
       "bytes": 1232,
-      "sha256": "1c6fe0712b85988d1930910f0d95a7b449fbbbe481b090edf3889e52770aaaeb"
+      "sha256": "715bb391e266f514c43b6c4f2d2052f48dfca248255bb12096f33eb4f12de786"
     },
     {
       "file": "assets/pro-native-bridge/abi-adapter/catalogs/profile-field-modules.json",
@@ -417,7 +417,7 @@
     {
       "file": "assets/pro-native-bridge/delivery/source/source-and-dependency-manifest.json",
       "bytes": 74362,
-      "sha256": "1a6116c7e56e0a10c333d82e0bab9cd9cbf20ae53176bd8b09e8cc9a2e528d77"
+      "sha256": "4918e56cf23006985d331ada7a23e2d960949e9003cdca3cd9ba8f65c22fe640"
     },
     {
       "file": "assets/pro-native-bridge/delivery/source/sources/bootstrap__NativeTrialActions.cs",
@@ -1231,8 +1231,8 @@
     },
     {
       "file": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.S7PlusPayload.cs",
-      "bytes": 15521,
-      "sha256": "846dcc547476b57c17afb1393ebc80541e5b3dbe8070e050e8e411c8540514ac"
+      "bytes": 15588,
+      "sha256": "573383a665863d46fea93b1c1eeeaa18e1b28ec34c6af48f921d739a83746b8d"
     },
     {
       "file": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.S7PlusPlan.cs",
@@ -1281,8 +1281,8 @@
     },
     {
       "file": "assets/pro-native-bridge/delivery/source/sources/ProS7Native.cs",
-      "bytes": 48723,
-      "sha256": "909fa23f733ca4884515559c3c0dc7cf0168ca1feebf71490ccce2acef5bf9b9"
+      "bytes": 67595,
+      "sha256": "970a42abf0e77a6d8803615c5d14b894cb5ac5b9a51f0e96a19502e3d4274076"
     },
     {
       "file": "assets/pro-native-bridge/delivery/source/sources/ProS7RoleBinding.cs",
@@ -1786,13 +1786,13 @@
     },
     {
       "file": "scripts/ace-runtime.ps1",
-      "bytes": 7691,
-      "sha256": "4ff355c28388186981b064f6cf3ad7e9eb390da25bf5f24bbbb0fd9d241b5547"
+      "bytes": 7715,
+      "sha256": "8220a4a1b2c654fa28f502ad2dbde36cf05c17480d386584d6977564336fa11a"
     },
     {
       "file": "scripts/ace_probe.py",
-      "bytes": 1850,
-      "sha256": "69443f3e89e6e4cd3cd838295f012fd619a890e878be3ed0e7b2f07e713099ac"
+      "bytes": 1757,
+      "sha256": "306bb7f19d8e996bcf461d297c80fa6e1c264b63eda903b68bc316a367661de6"
     },
     {
       "file": "scripts/apply_turnkey_update.py",
@@ -1816,8 +1816,8 @@
     },
     {
       "file": "scripts/build_turnkey_bundle.py",
-      "bytes": 11663,
-      "sha256": "3718fd356a81695053082db2eb995ebc0494fe42000aad982c845d9a05639b65"
+      "bytes": 11687,
+      "sha256": "4ccfd12f3e3e9cc6844ea3e3c5a0463b434730e1f7ece52c37a5cf47ab620f9b"
     },
     {
       "file": "scripts/build_turnkey_tools.ps1",
@@ -1946,13 +1946,13 @@
     },
     {
       "file": "scripts/native/pro_s7plus_payload.py",
-      "bytes": 25342,
-      "sha256": "99b9b2660b398c8f4005a600c4e67dd19d192fa2543b8c718dc3d2eea0dd2808"
+      "bytes": 36921,
+      "sha256": "dfcd3a572f0b307018fa13ec3adc4883675f8ccd2be866e2ef6d223612bc1297"
     },
     {
       "file": "scripts/native/pro_s7plus_sync.py",
-      "bytes": 19876,
-      "sha256": "5a2a59303828a14343982461b3b9514936c8d80e4fba90ade695313dcbb25a1b"
+      "bytes": 19950,
+      "sha256": "3563bc77b6d99d8cfa59f688e7cbf9278fe23a13989dd89cc38f4732e2373cca"
     },
     {
       "file": "scripts/native/project_family.json",
@@ -1961,8 +1961,8 @@
     },
     {
       "file": "scripts/native/s7plus_aglink.py",
-      "bytes": 17961,
-      "sha256": "2031d1636ba6d04ff49dca446dde6c70a46a431ac5e151de9db131c612ae3c17"
+      "bytes": 23217,
+      "sha256": "75b4298a8768f10d878ce43b7404052745a449b401cfb630cc4fac46d514c123"
     },
     {
       "file": "scripts/native/s7plus_channels.py",
@@ -1971,8 +1971,8 @@
     },
     {
       "file": "scripts/native/s7plus_native_source.py",
-      "bytes": 14665,
-      "sha256": "568b88ae6ff75f6a3f75329b79a6ee4a0bf146d02994f125aa3d0ab2909072a9"
+      "bytes": 16291,
+      "sha256": "8ea1ba5baa41bb13ada3112ab57bd45158adaa58bc7e02d987814a6644616974"
     },
     {
       "file": "scripts/native/s7plus_probes/AgLinkProbe.cs",
@@ -1981,8 +1981,8 @@
     },
     {
       "file": "scripts/native/s7plus_probes/NativeChannelProbe.cs",
-      "bytes": 12819,
-      "sha256": "7fce0780638941beb203e0860c7249cd18c0540fefd44a6060a126fb66f4c2e6"
+      "bytes": 14839,
+      "sha256": "d0b667fa4eb8790e883bd3143198c073b53cccc2b45efd2865fba28a2b289031"
     },
     {
       "file": "scripts/native/s7plus_probes/NativeTreeProbe.cs",
@@ -2036,8 +2036,8 @@
     },
     {
       "file": "scripts/native_tool.py",
-      "bytes": 74358,
-      "sha256": "a2be0c5dffcd6863bf2d8d8f9ce07ac3a596afb3a1bebb99cb9b237045e4d77c"
+      "bytes": 74636,
+      "sha256": "b07ac3db7157647d5491393538f11c736a94d0fb3524856769a4137d0613b9d4"
     },
     {
       "file": "scripts/native_ui_rules.py",
@@ -2066,8 +2066,8 @@
     },
     {
       "file": "scripts/pro_native_doctor.py",
-      "bytes": 14297,
-      "sha256": "abcf31af9592944a288f273251859e043c89192b1485d0ff805beb90eadcdf8a"
+      "bytes": 14340,
+      "sha256": "a1dc980f23313850b427261d67c63a0c77549b97d0a4a452cdd1e373becbd977"
     },
     {
       "file": "scripts/pro_native_engineering.py",
@@ -2131,8 +2131,8 @@
     },
     {
       "file": "scripts/sync_plc_to_hmi_offline.py",
-      "bytes": 37863,
-      "sha256": "68c67e32d0a075fcff8717e125a887cf4016a7b989450f1ec755260feebbfb64"
+      "bytes": 37970,
+      "sha256": "5fe37ea2b3eef596da045656d64cb4beb951be4033e802f2c262c8ea968a9a32"
     },
     {
       "file": "scripts/sync_plc_to_hmi_online.py",
@@ -2191,8 +2191,8 @@
     },
     {
       "file": "scripts/test_offline_devices.py",
-      "bytes": 16439,
-      "sha256": "366b09cb9c2e0b41a7a367fd47ffd160289b3dfeb9a8ed295313ea2073f6817c"
+      "bytes": 16469,
+      "sha256": "5e5dc602e4816320d78690d289e8a70e34e7c21aeeb62b4416505da8dc7efdca"
     },
     {
       "file": "scripts/test_offline_freetag_sync.py",
@@ -2316,8 +2316,8 @@
     },
     {
       "file": "scripts/test_sync_plc_s7plus_cli.py",
-      "bytes": 52118,
-      "sha256": "9b8d8819af03c79796ccf731c10d06b9d3735e1d13f2f7ac77bfa2a6ad9f2aa7"
+      "bytes": 53143,
+      "sha256": "7d935204c7d76ead83d99fb0fafafa50e506a52fce9d6c2281988c0b7d0dd8e5"
     },
     {
       "file": "scripts/test_sync_plc_to_hmi_online_s7plus.py",
@@ -2331,8 +2331,8 @@
     },
     {
       "file": "scripts/test_turnkey_delivery.py",
-      "bytes": 42359,
-      "sha256": "9c599a87b020b1c74c5ae0d456701ce2974063913884245f013c4db334c484b4"
+      "bytes": 42489,
+      "sha256": "f84f411698b7aa20884db55c997186225d2d362274233087409f266e5478f9f7"
     },
     {
       "file": "scripts/test_turnkey_launcher.py",
@@ -2341,8 +2341,8 @@
     },
     {
       "file": "scripts/test_turnkey_publisher_assets.py",
-      "bytes": 11955,
-      "sha256": "884a720a4c1d460cdb7bfa8cc78ddc32a8280fe61bc90398e410ffcdc61d3bcb"
+      "bytes": 12143,
+      "sha256": "c67903b346a9949e3d078c54c40b18e442d5d48a2e7b5d3fd948de1535d32294"
     },
     {
       "file": "scripts/tia_manifest_model.py",
@@ -2366,8 +2366,8 @@
     },
     {
       "file": "scripts/turnkey_installation.py",
-      "bytes": 62183,
-      "sha256": "613541475f7e5e1057ec09c671004111d3a63981df052f66e758320939a6a489"
+      "bytes": 62213,
+      "sha256": "7c181d893078850a25ac42d198ecbb87ad1bf04c77d0ac64196fa2591484b909"
     },
     {
       "file": "scripts/turnkey_publisher_assets.py",

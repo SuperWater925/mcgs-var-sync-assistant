@@ -407,7 +407,7 @@ def _plan(path):
 
 
 def _powershell_processes():
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    result = subprocess.run(['powershell.exe', '-NonInteractive', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
         "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CreationDate | ConvertTo-Json -Compress"],
         capture_output=True, encoding='utf-8', errors='replace')
     if result.returncode:

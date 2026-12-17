@@ -1060,7 +1060,11 @@ def sync_s7plus_offline(export, output, *, device_row='1', device_name=None, tag
             or (cache_receipt and source_hashes['cache_receipt'] != selection.provenance.get('cache_receipt_sha256'))):
         raise ValueError('Siemens manifest, archive, cache or receipt changed during patch preparation')
     require_writable_manifest(manifest)
-    for row in plan['allocated_objects']:
+    if family == 'Pro':
+        projected = plan.get('projected_channels', {})
+        requested_directions = {projected.get(path, path): direction
+                                for path, direction in requested_directions.items()}
+    for row in [*plan['allocated_objects'], *plan.get('retained_directions', [])]:
         if row['path'] in requested_directions:
             direction = requested_directions[row['path']]
             if (type(direction) is not int or direction not in (0, 1, 2)

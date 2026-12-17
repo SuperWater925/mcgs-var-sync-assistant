@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import re
 import struct
 
@@ -174,7 +175,9 @@ def _identities(tree):
                 # CPU aliases, group spellings and localized table names can change.
                 # The DB and all nested type references remain part of the identity.
                 typed = len(parts) >= 2 and not (len(parts) == 2 and parts[1].casefold() == "tags")
-                link = (member.type_name,) if typed else ()
+                target = types.get(member.type_name)
+                link = ((member.type_name, member.auxiliary, target.kind, target.type_code,
+                         target.byte_size, target.access) if typed and target else ())
                 walk(member.type_name, (*parts, member.name), (*shape, link), (*active, name))
 
     walk(tree.root, (), (), ())
@@ -271,14 +274,198 @@ def _align_groups(prior, tree, bound):
     return groups, tables
 
 
+def decoded_tree_proof(cache, tree):
+    """Record the exact pair returned by the isolated cache decoder, before projection."""
+    return {"cache_sha256": sha256(cache).hexdigest(),
+            "decoded_tree_sha256": sha256(tree.encode()).hexdigest()}
+
+
+def _section(types, cpu, group):
+    root = types.get(cpu)
+    if root:
+        return next((types.get(m.type_name) for m in root.members if m.name.casefold() == group), None)
+    return None
+
+
+def _members(node):
+    return {m.name: m for m in node.members} if node and node.kind == 2 else {}
+
+
+def _same_layout(a, b):
+    return (a.kind, a.type_code, a.byte_size, a.access, a.dimensions) == (
+        b.kind, b.type_code, b.byte_size, b.access, b.dimensions)
+
+
+def _compact_equivalent(old, new, cpu, db):
+    """A pruned *saved* cache can inline declared UDTs as per-instance types.
+
+    Check the whole bound DB, not just the selected leaf names. In particular
+    the instance name of an array element uses the lower bound of every axis.
+    """
+    left, right = _section(old, cpu, "blocks"), _section(new, cpu, "blocks")
+    prior = _members(left).get(db)
+    current = _members(right).get(db)
+    definitions = _section(old, cpu, "udts")
+    remaining = _section(new, cpu, "udts")
+    if (not prior or not current or prior.type_name != current.type_name or prior.auxiliary != current.auxiliary
+            or left.name != right.name or prior.type_name != left.name + "." + db
+            or not definitions or definitions.kind != 2
+            or (remaining and (remaining.kind != 2 or remaining.members))):
+        return False
+    declared = set()
+
+    def collect(node):
+        for child in node.members:
+            if child.type_name == node.name + "." + child.name and child.type_name not in declared:
+                declared.add(child.type_name)
+                collect(old[child.type_name])
+
+    collect(definitions)
+    matched = set()
+
+    def same(left, right, location):
+        if not left or not right:
+            return left == right
+        x, y = old[left], new[right]
+        if not _same_layout(x, y):
+            return False
+        if x.kind == 0:
+            return left == right
+        if x.kind == 1:
+            first = "".join(f"[{lo}]" for lo, _ in x.dimensions)
+            return (left.endswith(x.element_type) and right == left[:-len(x.element_type)] + y.element_type
+                    and same(x.element_type, y.element_type, location + first))
+        if left != right:
+            if left not in declared or right != location or right in matched:
+                return False
+            matched.add(right)
+        return (len(x.members) == len(y.members) and
+                all((a.name, a.auxiliary) == (b.name, b.auxiliary) and
+                    same(a.type_name, b.type_name, location + "." + a.name)
+                    for a, b in zip(x.members, y.members)))
+
+    return same(prior.type_name, current.type_name, prior.type_name) and bool(matched)
+
+
+def _namespace_moves(old, new, cpu):
+    """Prove a namespace-only upgrade using *both* complete catalogs.
+
+    G2 gives folders and structures the same kind. An address suffix or
+    even one isomorphic DB is insufficient. Require a bijection of the old
+    DB and UDT declarations, their typed edges and every array dimension.
+    """
+    from collections import Counter
+
+    uses = Counter(m.type_name for node in new.values() for m in node.members)
+    uses.update(node.element_type for node in new.values() if node.kind == 1)
+    refs = {}
+    moved_udts = set()
+    destinations = {}
+    for group in ("blocks", "udts"):
+        left, right = _section(old, cpu, group), _section(new, cpu, group)
+        if (not left or not right or not left.members or left.name != right.name or uses[right.name] != 1
+                or not _same_layout(left, right) or left.name != cpu + "." + next(
+                    m.name for m in old[cpu].members if m.name.casefold() == group)):
+            return {}
+        wanted = _members(left)
+        located = {}
+
+        def visit(node, path):
+            for m in node.members:
+                if not m.type_name:  # empty organizational placeholder
+                    continue
+                target = new[m.type_name]
+                if (target.kind != 2 or m.type_name != node.name + "." + m.name
+                        or uses[m.type_name] != 1 and group == "blocks"):
+                    return False
+                if m.name in wanted:
+                    previous = wanted[m.name]
+                    if (m.name in located or previous.type_name != left.name + "." + m.name
+                            or previous.auxiliary != m.auxiliary):
+                        return False
+                    located[m.name] = path
+                    refs[previous.type_name] = target.name
+                    if group == "udts" and path:
+                        moved_udts.add(previous.type_name)
+                elif (m.name.casefold() in folded or uses[m.type_name] != 1
+                      or m.auxiliary != 0 or not _same_layout(target, right)
+                      or not visit(target, (*path, m.name))):
+                    return False
+            return True
+
+        folded = {key.casefold() for key in wanted}
+        if not visit(right, ()) or located.keys() != wanted.keys():
+            return {}
+        if group == "blocks":
+            destinations = located
+
+    if not moved_udts or len(set(refs.values())) != len(refs):
+        return {}
+    proof = _compare_declarations(old, new, refs, moved_udts)
+    top = _members(_section(old, cpu, "blocks"))
+    return {name: path for name, path in destinations.items() if path and proof.get(top[name].type_name)}
+
+
+def _compare_declarations(old, new, refs, moved_udts=()):
+    """Map verified declarations to whether they reference a relocated UDT."""
+    # Type references are compared as components, including array element
+    # links. An unrelated type with the same primitive leaves is not a match.
+    checked = {}
+
+    def compare(left, right):
+        if not left or not right:
+            return left == right, False
+        pair = left, right
+        if pair in checked:
+            return checked[pair]
+        x, y = old[left], new[right]
+        if not _same_layout(x, y):
+            return False, False
+        if x.kind == 0:
+            return left == right, False
+        if x.kind == 1:
+            if not left.endswith(x.element_type) or right != left[:-len(x.element_type)] + y.element_type:
+                return False, False
+            return compare(x.element_type, y.element_type)
+        expected = refs.get(left, left)
+        if left not in refs and left != right:
+            prefixes = [key for key in refs if left.startswith(key + ".")]
+            if len(prefixes) != 1:
+                return False, False
+            prefix, = prefixes
+            expected = refs[prefix] + left[len(prefix):]
+        if right != expected or len(x.members) != len(y.members):
+            return False, False
+        cross_link = left in moved_udts
+        for a, b in zip(x.members, y.members):
+            if (a.name, a.auxiliary) != (b.name, b.auxiliary):
+                return False, False
+            ok, link = compare(a.type_name, b.type_name)
+            if not ok:
+                return False, False
+            cross_link |= link
+        checked[pair] = True, cross_link
+        return checked[pair]
+
+    if not all(compare(k, v)[0] for k, v in refs.items()):
+        return {}
+    return {k: compare(k, v)[1] for k, v in refs.items()}
+
+
 def _require_db_source(manifest, cache, provenance):
     """Only the replacement bytes can bind an XML inventory to this projection."""
     if not manifest_cache_bound(manifest, cache, provenance):
         raise CodecError("Pro DB projection requires a matching manifest cache hash or verified snapshot")
 
 
+def verify_saved_tree(owner, decoded, moves=None, *, manifest=None):
+    """Compare a fresh read of TLV 5 with the selected indices in TLV 65535."""
+    return align_tree(owner, decoded, moves, cache=owner.cache, manifest=manifest,
+                      provenance=decoded_tree_proof(owner.cache, decoded), saved=True)
+
+
 def align_tree(owner, incoming, moves=None, *, cpu=None, allow_rename=False, retired=None, manifest=None,
-               cache=None, provenance=None):
+               cache=None, provenance=None, saved=False, discovery=False):
     """Project only proven container moves and read every identity back from encoded bytes."""
     tree = SymbolTree.parse(incoming.encode())
     types = tree.by_name()
@@ -292,15 +479,36 @@ def align_tree(owner, incoming, moves=None, *, cpu=None, allow_rename=False, ret
     if tuple(old) != paths:
         raise CodecError("Pro G2 original scalar order differs from saved indices")
     bound = {paths[i]: old[paths[i]] for i in owner.indices}
-    targeted = {path: row[0] for path, row in bound.items() if row[0][0] == alias}
+    by_root = {}
+    for path, (parts, _, _) in bound.items():
+        by_root.setdefault(parts[0], {})[path] = parts
+    targeted = by_root.get(alias, {})
     groups, tables = _align_groups(owner.tree, tree, bound)
+    prior_types = owner.tree.by_name()
+    verified = (cache and cache.startswith(AGLINK_HEADER) and len(cache) > len(AGLINK_HEADER)
+                and all((provenance or {}).get(k) == v for k, v in decoded_tree_proof(cache, incoming).items()))
+    if saved and (not verified or cache != owner.cache or retired is not None or allow_rename or discovery
+                  or (manifest is not None and (manifest.get("provenance") or {}).get("aglink_cache_sha256")
+                      != provenance["cache_sha256"])):
+        raise CodecError("Pro saved tree lacks original cache evidence")
+    namespace = None
+    relocated = set()
+    replayed = False
     containers = {}
     current = _identities(tree)
-    for branch in types[target.type_name].members:
+    # A saved tree may contain independent projections on several CPUs. Only
+    # the selected root owns the XML. Peers may replay their exact saved type
+    # reference, never a migration inferred from another CPU's declaration.
+    roots = plc_roots(tree) if saved else (target,)
+    branches = ((root, branch) for root in roots for branch in types[root.type_name].members)
+    for root, branch in branches:
+        peer = root.name != alias
+        scoped = by_root.get(root.name, {})
+        xml = None if peer else manifest
         key = branch.name.casefold()
         if key not in ("blocks", "tags"):
             continue
-        wanted = {parts[2] for path, parts in targeted.items()
+        wanted = {parts[2] for path, parts in scoped.items()
                   if path not in current and len(parts) > 3 and parts[1] == branch.name}
         if not wanted:
             continue
@@ -308,29 +516,42 @@ def align_tree(owner, incoming, moves=None, *, cpu=None, allow_rename=False, ret
         if not top or top.kind != 2:
             raise CodecError("Invalid Pro source group: " + branch.name)
         for name in sorted(wanted):
-            required = [p for p in targeted.values() if p[1:3] == (branch.name, name)]
+            required = [p for p in scoped.values() if p[1:3] == (branch.name, name)]
             if any(m.name == name for m in top.members):
                 continue  # Never replace a partial direct DB with a different subtree.
             if key == "tags":
                 raise CodecError("Ambiguous Pro DB or table: " + name)
 
-            candidates = {p[2:i] for p, _, _ in current.values() if p[:2] == (alias, branch.name)
+            candidates = {p[2:i] for p, _, _ in current.values() if p[:2] == (root.name, branch.name)
                           for i in range(2, len(p) - 1) if p[i].casefold() == name.casefold()}
             if not candidates:
                 continue
             if len(candidates) != 1 or () in candidates:
                 raise CodecError("Ambiguous Pro DB or table: " + name)
             folders, = candidates
-            _prove_db(manifest, target.type_name, folders, name, required)
-            if cache is None and retired is not None and moves is not None:
-                # A discovery probe can report missing bindings and query the
-                # unmodified nested paths. Only the byte-backed plan may lift
-                # them. Reject a detached inventory that cannot be bound at all.
-                proof = manifest.get("provenance") or {}
-                if any(proof.get(k) for k in ("aglink_cache_sha256", "snapshot_files_sha256",
-                                              "tia_snapshot_files_sha256")):
+            if xml is not None:
+                _prove_db(xml, root.type_name, folders, name, required)
+                proof = xml.get("provenance") or {}
+                if (cache is None and retired is not None and moves is not None
+                        and any(proof.get(k) for k in ("aglink_cache_sha256", "snapshot_files_sha256",
+                                                      "tia_snapshot_files_sha256"))):
                     continue
-            _require_db_source(manifest, cache, provenance)
+                _require_db_source(xml, cache, provenance)
+            elif discovery:
+                # Query original DTOs. The byte-backed plan below must still
+                # independently prove both namespaces before moving anything.
+                continue
+            if not peer and namespace is None:
+                namespace = _namespace_moves(prior_types, types, target.type_name)
+            if not peer and namespace.get(name) == folders:
+                relocated.add(name)
+            old_member = _members(_section(prior_types, root.type_name, "blocks")).get(name)
+            full = ".".join((top.name, *folders, name))
+            if xml is None:
+                replay = cache == owner.cache and old_member and old_member.type_name == full
+                if not verified or (not replay and (peer or name not in relocated)):
+                    raise CodecError("Ambiguous Pro DB or table: missing independent top-level DB evidence for " + name)
+                replayed |= bool(replay)
             if any(".".join((*p[:2], *folders, *p[2:])) not in current for p in required):
                 raise CodecError("Pro DB would invalidate a bound channel: " + name)
             parent = top
@@ -341,9 +562,17 @@ def align_tree(owner, incoming, moves=None, *, cpu=None, allow_rename=False, ret
                 parent = types[item.type_name]
             item = next((m for m in parent.members if m.name == name), None)
             if (not item or not item.type_name or types[item.type_name].kind != 2
+                    or (xml is None and item.type_name != full)
                     or any(not m.type_name or types[m.type_name].kind != 2 for m in parent.members)):
                 raise CodecError("Ambiguous Pro DB or table: " + name)
-            containers[(branch.name, *folders, name)] = (branch.name, name)
+            if (xml is not None and name not in relocated and old_member
+                    and old_member.auxiliary == item.auxiliary and old_member.type_name == top.name + "." + name
+                    and item.type_name == full
+                    and _compare_declarations(prior_types, types, {old_member.type_name: full})):
+                # A bound XML declaration independently identifies this DB.
+                # Requalification alone does not require the UDT catalog to move.
+                relocated.add(name)
+            containers.setdefault(root.name, {})[(branch.name, *folders, name)] = (branch.name, name)
             parent.members = tuple(m for m in parent.members if m is not item)
             top.members += (item,)
 
@@ -357,8 +586,8 @@ def align_tree(owner, incoming, moves=None, *, cpu=None, allow_rename=False, ret
             rest = (groups.get((root, rest[0]), rest[0]), *rest[1:])
         if len(rest) > 1:
             rest = (rest[0], tables.get((root, *rest[:2]), rest[1]), *rest[2:])
-        if root == alias and rest:
-            for start, end in containers.items():
+        if root in containers and rest:
+            for start, end in containers[root].items():
                 if rest[:len(start)] == start:
                     rest = (*end, *rest[len(start):])
                     shape = (*shape[:2], *shape[len(start):])
@@ -371,15 +600,32 @@ def align_tree(owner, incoming, moves=None, *, cpu=None, allow_rename=False, ret
         translations[path] = projected_path
 
     tree = SymbolTree.parse(tree.encode())
+    if (replayed or (saved and manifest is not None)) and tree.encode() != owner.tree.encode():
+        if saved and manifest is not None:
+            raise CodecError("Pro 保存树与清单投影不一致")
+        raise CodecError("Pro saved projection differs from original folder boundaries or layout")
     projected = _identities(tree)
     if projected != expected:
         raise CodecError("Pro projection differs from the original scalar identities")
     localized = {(r, g, name) for (r, g, _), name in tables.items()}
+    compact = {}
     for path, identity in bound.items():
         if (retired is not None and path in targeted and path not in projected
                 and identity[0][:3] not in localized):
             retired.add(path)
         elif projected.get(path) != identity:
+            parts, _, scalar = identity
+            actual = projected.get(path)
+            if (actual and path in targeted and len(parts) > 3 and parts[1].casefold() == "blocks"
+                    and actual[0] == parts and actual[2] == scalar):
+                db = parts[2]
+                if db in relocated:
+                    continue
+                if saved:
+                    if db not in compact:
+                        compact[db] = _compact_equivalent(prior_types, types, target.type_name, db)
+                    if compact[db]:
+                        continue
             raise CodecError("Pro G2 replacement would invalidate an existing channel: " + path)
     if moves is not None:
         moves.clear()

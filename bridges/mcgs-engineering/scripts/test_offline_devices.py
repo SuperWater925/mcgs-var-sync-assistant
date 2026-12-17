@@ -51,7 +51,7 @@ class DeviceInventoryTests(unittest.TestCase):
             link = root / "junction"
             env = {**os.environ, "MCGS_TEST_DEVICE_TARGET": str(target), "MCGS_TEST_DEVICE_LINK": str(link)}
             subprocess.run(
-                ["pwsh", "-NoProfile", "-Command",
+                ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                  "New-Item -ItemType Junction -Path $env:MCGS_TEST_DEVICE_LINK -Target $env:MCGS_TEST_DEVICE_TARGET"],
                 env=env, check=True, capture_output=True, timeout=20,
             )

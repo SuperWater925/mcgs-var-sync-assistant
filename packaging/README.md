@@ -9,11 +9,11 @@
 
 | 发布文件 | 用途 |
 | --- | --- |
-| `mcgs-var-sync-assistant-v0.1.3-win-x64-portable.zip` | 绿色版。含自包含桌面端、采集器、嵌入式 Python 3.14.7、同步引擎、Stu v2 和 Pro 长名桥接、运行资料及校验工具 |
-| `mcgs-var-sync-assistant-v0.1.3-source.zip` | 给开发者的源码、测试和构建工具。含自研桥接源码，需另备发布资产 |
+| `mcgs-var-sync-assistant-v0.1.4-win-x64-portable.zip` | 绿色版。含自包含桌面端、采集器、嵌入式 Python 3.14.7、同步引擎、Stu v2 和 Pro 长名桥接、运行资料及校验工具 |
+| `mcgs-var-sync-assistant-v0.1.4-source.zip` | 给开发者的源码、测试和构建工具。含自研桥接源码，需另备发布资产 |
 | `SHA256SUMS.txt` | 两个 ZIP 的 SHA-256。请从可信发布渠道获取 |
 
-**核对版本时请分开看三处。** ZIP 文件名和绿色版桥接目录内 `turnkey-location.json`、`bundle/bundle.json` 的 `release` 对应发行版 `v0.1.3`。桌面端和博图采集器的 PE 产品版本为 `0.1.3`，文件版本和托管程序集版本均为 `0.1.3.0`。`GET /api/health` 的 `version` 为 `0.1.0`，对应引擎接口协议。桌面「诊断信息」分别显示发行版和接口版本。
+**核对版本时请分开看三处。** ZIP 文件名和绿色版桥接目录内 `turnkey-location.json`、`bundle/bundle.json` 的 `release` 对应整包发行版 `v0.1.4`。桌面端和博图采集器的 PE 产品版本为 `0.1.3`，文件版本和托管程序集版本均为 `0.1.3.0`。桌面「诊断信息」按程序集显示桌面版本，另列引擎接口版本 `0.1.0`，对应 `GET /api/health` 的 `version`。
 
 本项目与 `bridges/mcgs-engineering/` 的自研代码采用 [GNU AGPL-3.0](../LICENSE)。运行时许可见[第三方说明](../THIRD_PARTY_NOTICES.md)。包中无用户工程、台账或西门子、昆仑通态的原厂安装介质、DLL、CHM、驱动或运行时。采集博图、读写组态工程和连接设备仍需[相应厂商软件、授权和本机组件](../README.md#运行环境与桥接组件)。
 
@@ -27,7 +27,7 @@
 
 ```powershell
 Get-Content -LiteralPath .\SHA256SUMS.txt
-Get-FileHash -Path .\mcgs-var-sync-assistant-v0.1.3-*.zip -Algorithm SHA256 |
+Get-FileHash -Path .\mcgs-var-sync-assistant-v0.1.4-*.zip -Algorithm SHA256 |
     Select-Object Hash, Path | Format-List
 ```
 
@@ -107,6 +107,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Verify-Bundle.ps1 -Str
 - **McgsStu v2 在线增删改。** 先核对系统变量、状态槽和业务引用。保持原变量身份时可单独改绑选中通道。原地改名须符合原厂标识符规则和 256 个 UTF-16 单元的长度限制。类型大类变化或重建可能改变行位置和 ID。详见[在线增删改](../README.md#mcgsstu-v2-在线增删改不关闭工程)。
 - **检查保存结果。** 删除后先做原厂 F4。保存时先写 `ObjData`，若发生编号重排，再次执行 F4 刷新 `ch.obj_id`，核对绑定后写 `WndDevice`。回读在线目录和磁盘上的工程表，通过核验后同步更新 SQLite 中保留变量的 ID。混合批次先完成实际删除，后续原地改名沿用重排后的行位置和 ID。各阶段分别保存，若中途失败，请核对原请求和备份，切勿直接重放。
 
+### S7Plus 离线预检
+
+v0.1.4 改进了 McgsPro 精简缓存中 UDT 实例和数组成员的识别。数据块移入多层分组后，助手核对完整目录、成员布局和缓存来源。无法确认整块归属时，请重新扫描并核对工程，不要手工删去路径中的分组名称。
+
+在绿色版根目录用 PowerShell 预检授权副本。请替换示例路径和设备名，确认本机已安装匹配的驱动及数据库访问组件。设备名有重复时请填写完整父子路径。`--import-all` 选择全部数据路径，`--dry-run` 只生成预检资料，不写输出工程。
+
+```powershell
+.\runtime\python\python.exe -B -X utf8 .\bridges\mcgs-engineering\scripts\sync_plc_to_hmi_offline.py `
+    --driver siemens-s7plus --tia-project '.\示例\控制器.ap21' `
+    --hmi '.\示例\触摸屏.MCP' --device-name '设备1' --import-all --dry-run
+```
+
+从博图工程生成缓存时，命令行使用配套的 G2 探针。对 V21 及更高版本，只有驱动返回 `0xFFFA0075` 且没有根节点和输出时，才尝试在隔离副本上使用 `.ap20` 别名。超时或已有部分输出时不重试。已有同一工程快照的缓存回执可通过 `--cache-receipt` 指定，复用前仍核对来源和摘要。
+
+预检成功时，查看报告中的 `preflight_only` 或 `no_changes` 及 `mcs_written=false`。桥接调用 PowerShell 脚本时使用 `-NoProfile -ExecutionPolicy Bypass`，仅作用于相应子进程，不更改系统执行策略。
+
 ### 如何复用连接和缓存
 
 **博图工程选择。** 支持 V14 SP1 / V15 / V15.1 / V16–V21，对应 `.ap14` / `.ap15` / `.ap15_1` / `.ap16`–`.ap21`。版本路由已做离线验证，实际采集需安装相应的 Openness。查找 CPU 遇到权限不足时，请以普通权限打开博图，或以管理员身份启动助手。若博图打开了其他工程，按提示中的完整路径核对同名副本。只读查找允许刚打开工程时的时间戳更新，导出仍检查工程版本。
@@ -174,7 +190,7 @@ $testDir = Join-Path $env:TEMP ('PlcMcgsSync-links-' + [guid]::NewGuid().ToStrin
 
 ```powershell
 $assets = Join-Path $env:TEMP 'PlcMcgsSync-OOB'
-$out = '.\dist\mcgs-var-sync-assistant-v0.1.3-win-x64-portable'
+$out = '.\dist\mcgs-var-sync-assistant-v0.1.4-win-x64-portable'
 $receipt = .\packaging\Build-PortableBundle.ps1 -Standalone -BridgeStagingDir $assets -OutDir $out -Zip
 .\packaging\Verify-Bundle.ps1 -BundleRoot $out -Strict -ManifestSha256 $receipt.manifestSha256
 pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
@@ -186,7 +202,7 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 | `bundle/engine/` | 自研共享桥和 Stu / Pro 业务组件，含业务引擎、传输组件和各自的清单。请保持文件内容不变 |
 | `pro-assets/` | `abi-adapter/catalogs/` 中的 `reference.json.gz`、`source-addresses.json` 和可选的 `build-modules.json`，以及 `delivery/source/` 中的 `source-and-dependency-manifest.json` 和 `artifacts/` 下的配套文件 |
 
-本版暂存区还可使用已核验的 `pro-source-pack.zip` 和 `pro-source-public.json` 代替 `artifacts/`。两者必须同时放在 `pro-assets/delivery/source/`，原样复制并逐项核验，禁止混入原始资料或再次脱敏。若暂存区提供 `bundle/bundle.json`，其 `release` 须为 `v0.1.3`。
+本版暂存区还可使用已核验的 `pro-source-pack.zip` 和 `pro-source-public.json` 代替 `artifacts/`。两者必须同时放在 `pro-assets/delivery/source/`，原样复制并逐项核验，禁止混入原始资料或再次脱敏。若暂存区提供 `bundle/bundle.json`，其 `release` 须为 `v0.1.4`。本版沿用 v0.1.3 的传输桥、Stu 业务 DLL 和清单。Pro 业务 DLL、源码内包和配套清单须成套更新。
 
 绿色版在独立目录中离线发布 `win-x64` 自包含桌面端，不覆盖工作区的 `bin/Release/`。构建器合并仓内桥接文件与配套资产，生成 `bundle/bundle.json` 和 `turnkey-location.json`。暂存区中与仓库同名的 Pro 清单须逐字节一致。请勿把生成的 `turnkey-location.json` 放入暂存区。外部发布资产和生成的 ZIP 不进入源码仓库。
 
@@ -211,7 +227,7 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 
 `Portable-Requirements.psd1` 固定 71 个引擎文件，并列出关键模块、运行时、许可文件和 Pro 内包摘要。`Portable-AllowList.json` 分组限定自研源码、第三方组件、运行时和暂存桥接文件。新增文件或升级组件时先复核相应清单，构建器会拒绝未声明的文件。校验时即使文件和动态清单同时漏项，也会检测到与固定清单的差异。桌面程序的行为由 SelfTest 与 UiCheck 检验。
 
-绿色版发布认证调用 `turnkey_bundle.verify_complete(bundle_root, strict_release=True)`。外部目录的默认兼容读取不能代替发布认证。PowerShell 的 `-Strict` 另行控制运行数据检查。
+绿色版发布认证核对 `turnkey-location.json` 和 `bundle/bundle.json` 的 `release` 均为 `v0.1.4`，并调用 `turnkey_bundle.verify_complete(bundle_root, strict_release=True)`。外部目录的默认兼容读取不能代替发布认证。PowerShell 的 `-Strict` 另行控制运行数据检查。
 
 - **引擎文件。** 轻量包和绿色版的 71 个引擎文件（70 个 Python 文件与 `G2SymbolProbe.cs`）均须存在且非空。即使同步修改了外层清单，`-Strict` 也必须拒绝零字节的 `engine/__init__.py`，服务从这个模块读取接口版本。
 - **桥接初始化。** 发布时须有独立的源码索引和 Stu C# 编译输入，逐项核对源码集合与摘要。`bridges/mcgs-engineering/` 下的关键模块（含 `scripts/native/s7plus_aglink.py`）和初始化脚本 `assets/pro-native-bridge/portable-bridge/materialize.py` 都必须存在且非空。Python 的 `verify_delivery` 还会核对该脚本在允许清单和源码索引中的记录、长度与摘要。
@@ -220,12 +236,12 @@ pwsh -NoProfile -File .\packaging\Test-StandaloneBundle.ps1 -ZipPath "$out.zip"
 
 ### 双版本无头回归
 
-在独立源码目录执行 `.\scripts\Verify-All.ps1 -IncludePackaging`。其中采集器检查对独立进程执行 `ready → ping → shutdown`，核对零附着和退出码。采集器的 PoolChecks、打包 Python 套件和正式绿色版检验需另行运行。
+在独立源码目录执行 `pwsh.exe -NoProfile -NonInteractive -File .\scripts\Verify-All.ps1 -IncludePackaging`。其中采集器检查对独立进程执行 `ready → ping → shutdown`，核对零附着和退出码。采集器的 PoolChecks、打包 Python 套件和正式绿色版检验需另行运行。
 
-本版[离线回归](../README.md#发行与无头验收)按测试条件分别统计。主套件和桥接套件均启用动态编译，覆盖上次纯 Python 回归中跳过的 16 项引擎和 4 项桥接测试。
+本版[离线回归](../README.md#发行与无头验收)按测试条件分别统计。同一套件采用不同夹具或不同 PowerShell 宿主时，结果分别列出，不重复计数。
 
-- 主套件共 1,293 项，1,252 项通过，41 项跳过。
-- 桥接套件共 797 项。无模板时通过 693 项、跳过 104 项。提供两个 JSON 空白模板时通过 796 项、跳过 1 项。另提供 ACE 16.0 和合成的 McgsStu 副本时通过 797 项、跳过 0 项。
+- 主套件共 1,326 项，1,285 项通过，41 项跳过。
+- 桥接套件共 798 项。无模板时通过 694 项、跳过 104 项。仅提供两个 JSON 空白模板时通过 797 项、跳过 1 项。另提供合成的 McgsStu 工程时通过 798 项、跳过 0 项。
 - 打包与启动器 Python 测试在 PowerShell 7 和 Windows PowerShell 5.1 下各通过 51 / 51 项，其中打包 27 项、启动器 24 项。
 - SelfTest 通过 3,515 项检查，含 412 次模拟 HTTP 交互。UiCheck 通过 471 项检查，覆盖 174 条 XAML 文案。PoolChecks 通过 1,154 项离线断言。
 

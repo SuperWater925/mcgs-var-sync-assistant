@@ -64,11 +64,12 @@ def _installed_pro_bridge(expected=_INSTALL_ONLY):
         return False
 
 
-def check_selection(family, device, path, alias, locked, reviewed_path=""):
+def check_selection(family, device, path, alias, locked, reviewed_path="", *, source_path=None):
     """Re-validate against the actual tree, including the device's current root."""
     if not isinstance(path, str) or not path.strip() or any(ord(c) < 32 for c in path):
         raise ValueError("原厂通道路径为空或含控制字符")
-    if reviewed_path and not same_native_path(reviewed_path, path):
+    if (reviewed_path and not same_native_path(reviewed_path, path)
+            and not (family == "mcgs_pro" and source_path and same_native_path(reviewed_path, source_path))):
         raise ValueError(f"原厂通道路径已变化，请重新扫描。计划 {reviewed_path}，实际 {path}")
     if alias_error(alias):
         raise ValueError("变量名为空、受系统保护或含首尾空白或控制字符")
@@ -112,7 +113,7 @@ def check_online_budget(platform, items, *, engine_sha256=None, capabilities=Non
     return False
 
 
-def exact_s7_plan(codec, **kwargs):
+def exact_s7_plan(codec, *, allocation_paths=None, **kwargs):
     """Only the allocation policy changes. Codec byte proofs remain mandatory."""
     if not sys.flags.isolated:
         raise RuntimeError("原厂归档规划仅允许在隔离工作进程中执行")
@@ -120,9 +121,18 @@ def exact_s7_plan(codec, **kwargs):
     if kwargs.get("project_family") == "Pro":
         import pro_s7plus_sync as owner
     selected = set(kwargs["explicit_tags"])
-    aliases = {ch.path: ch.hmi_name for ch in kwargs["selection"].channels if ch.path in selected}
-    if aliases.keys() != selected:
+    chosen = [ch for ch in kwargs["selection"].channels if ch.path in selected]
+    if len(chosen) != len(selected) or {ch.path for ch in chosen} != selected:
         raise ValueError("选中的原厂通道路径未完整解析")
+    if allocation_paths is not None:
+        # Probe DTOs use the raw tree. The Pro allocator is called only after
+        # the codec has independently reconstructed the saved channel paths.
+        if (kwargs.get("project_family") != "Pro" or allocation_paths.keys() != selected
+                or len(set(allocation_paths.values())) != len(selected)):
+            raise ValueError("Pro 选点与分配路径不是一一对应")
+        aliases = {allocation_paths[ch.path]: ch.hmi_name for ch in chosen}
+    else:
+        aliases = {ch.path: ch.hmi_name for ch in chosen}
 
     def allocate(preferred, identity, reserved, **_):
         if not preferred or aliases.get(identity) != preferred or any(ord(c) < 32 for c in preferred):

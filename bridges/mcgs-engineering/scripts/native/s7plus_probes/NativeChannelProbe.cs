@@ -1,12 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 internal static class NativeChannelProbe
 {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr LoadLibrary(string path);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool SetDllDirectory(string path);
-    [DllImport("kernel32.dll", CharSet=CharSet.Ansi, SetLastError=true)] static extern IntPtr GetProcAddress(IntPtr mod, string name);
+    [DllImport("kernel32.dll")] static extern uint SetErrorMode(uint mode);
+    [DllImport("kernel32.dll")] static extern uint GetACP();
+    static readonly Encoding Ansi = Encoding.GetEncoding(checked((int)GetACP()),
+        EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr Factory();
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Destroy(IntPtr self);
@@ -17,21 +22,28 @@ internal static class NativeChannelProbe
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate int This1Long(IntPtr self, IntPtr data, long count);
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate void Destructor(IntPtr self);
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate IntPtr StringCtor(IntPtr self, [MarshalAs(UnmanagedType.LPWStr)] string value);
-    [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate IntPtr WideGet(IntPtr self, IntPtr result, IntPtr row);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ThreePtrs(IntPtr self, IntPtr requested, IntPtr output);
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate void SetSize(IntPtr self, int size, int grow);
-    static string Text(IntPtr row,int offset) { return Marshal.PtrToStringUni(Ptr(row,offset)) ?? ""; }
+    static string Text(IntPtr row,int offset)
+    {
+        IntPtr data=Ptr(row,offset);
+        Guard(data!=IntPtr.Zero,"missing native CString");
+        int length=Marshal.ReadInt32(data,-12);
+        Guard(length>=0 && length<=Marshal.ReadInt32(data,-8),"invalid native CString length");
+        return Marshal.PtrToStringUni(data,length);
+    }
     static string Esc(string value) { return value.Replace("\\","\\\\").Replace("\t","\\t").Replace("\r","\\r").Replace("\n","\\n"); }
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate IntPtr StringAssign(IntPtr self, IntPtr text, int length);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void NativeDelete(IntPtr ptr);
-    static void AssignByteString(IntPtr addr,IntPtr nativeString,string value)
+    static void AssignByteString(StringAssign assign,IntPtr nativeString,string value)
     {
-        byte[] bytes=System.Text.Encoding.Default.GetBytes(value);
+        byte[] bytes=Ansi.GetBytes(value);
+        Guard(Ansi.GetString(bytes)==value,"metadata path lost in local code page");
         var raw=Zero(checked(bytes.Length+1));
         try
         {
             Marshal.Copy(bytes,0,raw,bytes.Length);
-            Fn<StringAssign>(addr)(nativeString,raw,bytes.Length);
+            Guard(assign(nativeString,raw,bytes.Length)==nativeString,"native path assignment failed");
         }
         finally { Marshal.FreeHGlobal(raw); }
     }
@@ -40,8 +52,10 @@ internal static class NativeChannelProbe
         int len=Marshal.ReadInt32(str,16), cap=Marshal.ReadInt32(str,20);
         Guard(cap>=15 && cap<4*1024*1024 && len>=0 && len<=cap,"bad native byte string");
         byte[] raw = new byte[len];
-        Marshal.Copy(cap>=16?Ptr(str,0):str,raw,0,len);
-        return System.Text.Encoding.Default.GetString(raw);
+        IntPtr data=cap>=16?Ptr(str,0):str;
+        Guard(data!=IntPtr.Zero,"null native byte string");
+        Marshal.Copy(data,raw,0,len);
+        return Ansi.GetString(raw);
     }
     // The bridge owns the string header. Only an out-of-line payload belongs
     // to the driver's allocator, including when metadata decoding throws.
@@ -71,10 +85,27 @@ internal static class NativeChannelProbe
             finally { Marshal.FreeHGlobal(str); }
         }
     }
-    static T Fn<T>(IntPtr ptr) where T : class { return Marshal.GetDelegateForFunctionPointer(ptr, typeof(T)) as T; }
+    static T Fn<T>(IntPtr ptr) where T : class
+    {
+        Guard(ptr!=IntPtr.Zero,"missing native function");
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(ptr, typeof(T));
+    }
     static void Guard(bool value, string label) { if (!value) throw new InvalidDataException(label); }
     static IntPtr Ptr(IntPtr ptr, int offset) { return Marshal.ReadIntPtr(ptr, offset); }
-    static IntPtr Slot(IntPtr ptr, int offset) { return Ptr(Ptr(ptr,0),offset); }
+    static IntPtr Slot(StuS7PlusRoleBinding roles,IntPtr ptr, int offset)
+    {
+        Guard(ptr!=IntPtr.Zero,"missing native interface");
+        long start=roles.UiBase.ToInt64();
+        int slot=checked((int)(Ptr(ptr,0).ToInt64()-start)+offset);
+        IntPtr function=Ptr(roles.UiRva(slot,false),0);
+        return roles.UiRva(checked((int)(function.ToInt64()-start)),true);
+    }
+    sealed class NativeMemory : IDisposable
+    {
+        internal readonly IntPtr Address;
+        internal NativeMemory(int size) { Address=Zero(size); }
+        public void Dispose() { Marshal.FreeHGlobal(Address); }
+    }
     static IntPtr Zero(int count)
     {
         IntPtr p = Marshal.AllocHGlobal(count);
@@ -107,124 +138,154 @@ internal static class NativeChannelProbe
         return selected;
     }
 
-    static int Main(string[] args)
+    // The manager's tree is not a channel row lookup interface. In particular
+    // its slot 0x10 is not a verified CString -> tag call. Let the device
+    // perform selection and read back its independent metadata and DTOs.
+    internal static void SelectPaths(string[] tags, IntPtr device, Func<IntPtr,IntPtr> construct,
+        Func<IntPtr,string,IntPtr> assign, Action<IntPtr> destroy, Func<IntPtr,IntPtr,int> select,
+        Action<string> metadata)
     {
-        Console.OutputEncoding=System.Text.Encoding.UTF8;
-        Guard(IntPtr.Size == 4 && args.Length >= 2, "usage: exe inner.bin tag...");
-        string folder = AppDomain.CurrentDomain.BaseDirectory;
-        SetDllDirectory(folder);
-        string driver = SelectUi(folder);
-        IntPtr module = LoadLibrary(driver);
-        Guard(module != IntPtr.Zero, "load .ui " + Marshal.GetLastWin32Error());
-        var roles = StuS7PlusRoleBinding.Resolve(module, driver);
-        bool metaEnabled = Environment.GetEnvironmentVariable("S7PLUS_PROBE_METADATA") == "1";
-        Action<IntPtr> releaseString = null;
-        if (metaEnabled) releaseString = Fn<NativeDelete>(roles.NativeDelete).Invoke;
-        IntPtr ctrl = Fn<Factory>(GetProcAddress(module,"CreateDeviceCtrl"))();
-        Guard(ctrl != IntPtr.Zero && Ptr(ctrl,0)==roles.ControllerVtable, "wrong wrapper");
-        IntPtr dev = Ptr(ctrl,roles.ControllerDeviceOffset);
-        Guard(dev != IntPtr.Zero && Ptr(dev,0)==roles.DeviceVtable, "wrong inner Siemens controller");
-        IntPtr tagManager = Ptr(dev,roles.DeviceTagManagerOffset);
+        using(var input=new NativeMemory(IntPtr.Size))
+        {
+            construct(input.Address);
+            try
+            {
+                foreach(string query in tags)
+                {
+                    Guard(!String.IsNullOrEmpty(query) && query.IndexOf('\0')<0,"invalid S7Plus path");
+                    assign(input.Address,query);
+                    Guard(Text(input.Address,0)==query,"native CString assignment mismatch");
+                    Guard((select(device,input.Address)&255)==1,"S7Plus selection rejected: "+Esc(query));
+                    if(metadata!=null) metadata(query);
+                }
+            }
+            finally { destroy(input.Address); }
+        }
+    }
+
+    static Action<string> MetadataReader(StuS7PlusRoleBinding roles,IntPtr ctrl)
+    {
+        var assign=Fn<StringAssign>(roles.NarrowStringAssign);
+        Action<IntPtr> release=Fn<NativeDelete>(roles.NativeDelete).Invoke;
+        var describe=Fn<This1>(Slot(roles,ctrl,0x5c));
+        return query => WithByteString(release, narrow => {
+            AssignByteString(assign,narrow,query);
+            IntPtr info=describe(ctrl,narrow);
+            Guard(info!=IntPtr.Zero,"driver metadata missing: "+Esc(query));
+            IntPtr meta=Fn<This0>(Slot(roles,info,0))(info);
+            Guard(meta!=IntPtr.Zero,"driver metadata base missing");
+            int extra=Fn<IntThis0>(Slot(roles,meta,0x14))(meta)&255;
+            int id=Fn<IntThis0>(Slot(roles,meta,8))(meta);
+            var fields=new System.Collections.Generic.List<string>();
+            foreach(int off in new [] {4,12,16,24,28})
+            {
+                fields.Add(WithByteString(release,str => {
+                    Fn<This1>(Slot(roles,meta,off))(meta,str);
+                    return Esc(ReadByteString(str));
+                }));
+            }
+            Console.WriteLine("meta\t"+Esc(query)+"\t"+(Ptr(meta,0).ToInt64()-roles.UiBase.ToInt64()).ToString("x")+
+                "\t"+id+"\t"+extra+"\t"+String.Join("\t",fields.ToArray()));
+            return true;
+        });
+    }
+
+    static void ReadChannels(StuS7PlusRoleBinding roles,IntPtr ctrl,int expected)
+    {
+        using(var context=new NativeMemory(0x24))
+        using(var requested=new NativeMemory(0x20))
+        using(var results=new NativeMemory(0x20))
+        {
+            Marshal.WriteIntPtr(context.Address,0x10,ctrl);
+            var release=Fn<SetSize>(roles.FreeSelectedChannelInfos);
+            try
+            {
+                int n=Fn<ThreePtrs>(roles.GetSelectedChannelInfos)(context.Address,requested.Address,results.Address);
+                Guard(n==expected && n<=int.MaxValue/0x58 && n==Marshal.ReadInt32(results.Address,8),
+                      "native getter record count mismatch: "+n+" / "+expected);
+                Console.WriteLine("selected_channel_count="+n);
+                IntPtr rowStart=Ptr(results.Address,4);
+                Guard(n==0 || rowStart!=IntPtr.Zero,"missing selected channel records");
+                for(int i=0;i<n;i++)
+                {
+                    var row=IntPtr.Add(rowStart,i*0x58);
+                    Console.WriteLine("record\t"+Marshal.ReadInt32(row,4)+"\t"+Esc(Text(row,0x14))+"\t"+
+                        Esc(Text(row,0x24))+"\t"+Esc(Text(row,0x28))+"\t"+Esc(Text(row,0x2c))+
+                        "\t"+Marshal.ReadInt32(row,8)+"\t"+Marshal.ReadInt32(row,0xc)+"\t"+Marshal.ReadInt32(row,0x10)+
+                        "\t"+Marshal.ReadInt32(row,0x18)+"\t"+Marshal.ReadInt32(row,0x1c)+"\t"+Marshal.ReadInt32(row,0x20));
+                }
+            }
+            finally { release(results.Address,0,-1); }
+        }
+    }
+
+    static void Probe(StuS7PlusRoleBinding roles, IntPtr ctrl, IntPtr raw, int size, string[] tags)
+    {
+        Guard(Ptr(ctrl,0)==roles.ControllerVtable,"wrong wrapper");
+        IntPtr dev=Ptr(ctrl,roles.ControllerDeviceOffset);
+        Guard(dev!=IntPtr.Zero && Ptr(dev,0)==roles.DeviceVtable,"wrong inner Siemens controller");
+        IntPtr tagManager=Ptr(dev,roles.DeviceTagManagerOffset);
         Guard(tagManager!=IntPtr.Zero && Ptr(tagManager,0)!=IntPtr.Zero,"tag manager missing");
         Console.WriteLine("controller_and_tag_manager_ready");
 
-        byte[] bytes = File.ReadAllBytes(args[0]);
-        IntPtr raw = Zero(bytes.Length);
-        IntPtr buffer = Zero(roles.MemoryBufferBytes);
-        Fn<This0>(roles.BufferCreate)(buffer);
-        Guard(Ptr(buffer,0)==roles.BufferVtable,"wrong native buffer type");
-        Marshal.Copy(bytes,0,raw,bytes.Length);
-        Fn<This1Long>(roles.BufferAttach)(buffer,raw,bytes.Length);
-        int status=Fn<IntThis1>(roles.ManagerDeserialize)(tagManager,buffer);
-        Console.WriteLine("deserialize_result="+status);
-        Guard(status==0,"driver rejected inner symbol TLV");
-
-        IntPtr iface=Fn<This0>(roles.ManagerGetTree)(tagManager);
-        Guard(iface!=IntPtr.Zero,"native symbol interface missing");
-        Console.WriteLine("live_symbol_interface_rva="+(Ptr(iface,0).ToInt64()-module.ToInt64()).ToString("x"));
-        IntPtr input=Zero(4);
-        IntPtr mfcStringAssign=roles.MfcCStringAssign;
-        IntPtr mfcStringEmpty=roles.MfcCStringConstruct;
-        IntPtr mfcStringRelease=roles.MfcCStringDestroy;
-        string[] tags = args.Length==2 && args[1].StartsWith("@")
-            ? File.ReadAllLines(args[1].Substring(1),System.Text.Encoding.UTF8)
-            : System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Skip(args,1));
-        foreach (string query in tags)
+        using(var buffer=new NativeMemory(roles.MemoryBufferBytes))
         {
-
-            Fn<This0>(mfcStringEmpty)(input);
-            Fn<StringCtor>(mfcStringAssign)(input,query);
-            IntPtr row=Fn<This1>(Slot(iface,0x10))(iface,input);
-            if (row == IntPtr.Zero) Console.WriteLine(query+"\tmissing");
-            else
+            var release=Fn<Destructor>(roles.BufferDestroy);
+            Fn<This0>(roles.BufferCreate)(buffer.Address);
+            try
             {
-                IntPtr typ=Fn<This0>(Slot(row,0))(row);
-                var typeCode=Fn<IntThis0>(Slot(typ,8))(typ);
-                var values=new System.Collections.Generic.List<string>();
-                foreach (var off in new [] {4,12,16,24})
-                {
-                    IntPtr str=Zero(4);
-                    Fn<This1>(Slot(typ,off))(typ,str);
-                    values.Add((Marshal.PtrToStringUni(Ptr(str,0)) ?? "").Replace("\t","\\t").Replace("\r","\\r").Replace("\n","\\n"));
-                    Fn<Destructor>(mfcStringRelease)(str);
-                    Marshal.FreeHGlobal(str);
-                }
-                int selected=Fn<IntThis1>(roles.AddSelectedPath)(dev,input)&255;
-                Console.WriteLine(query+"\tfound\t"+typeCode+"\t"+selected+"\t"+String.Join("\t",values.ToArray()));
-                if (metaEnabled && System.Text.Encoding.Default.GetString(System.Text.Encoding.Default.GetBytes(query))!=query)
-                    Console.WriteLine("meta_unrepresentable\t"+Esc(query));
-                else if (metaEnabled)
-                {
-                    IntPtr meta=WithByteString(releaseString, narrow => {
-                        AssignByteString(roles.NarrowStringAssign,narrow,query);
-                        return Fn<This1>(Slot(ctrl,0x5c))(ctrl,narrow);
-                    });
-                    if(meta==IntPtr.Zero) Console.WriteLine("meta_missing\t"+Esc(query));
-                    else
-                    {
-                        IntPtr baseMeta=Fn<This0>(Slot(meta,0))(meta);
-                        Guard(baseMeta!=IntPtr.Zero,"driver metadata base missing");
-                        var fields = new System.Collections.Generic.List<string>();
-                        foreach(var off in new [] {4,12,16,24,28})
-                        {
-                            fields.Add(WithByteString(releaseString, str => {
-                                Fn<This1>(Slot(baseMeta,off))(baseMeta,str);
-                                return Esc(ReadByteString(str));
-                            }));
-                        }
-                        int extra=Fn<IntThis0>(Slot(baseMeta,0x14))(baseMeta)&255;
-                        int id=Fn<IntThis0>(Slot(baseMeta,8))(baseMeta);
-                        Console.WriteLine("meta\t"+Esc(query)+"\t"+(Ptr(baseMeta,0).ToInt64()-module.ToInt64()).ToString("x")+"\t"+id+"\t"+extra+"\t"+String.Join("\t",fields.ToArray()));
-                    }
-                }
+                Guard(Ptr(buffer.Address,0)==roles.BufferVtable,"wrong native buffer type");
+                Fn<This1Long>(roles.BufferAttach)(buffer.Address,raw,size);
+                int status=Fn<IntThis1>(roles.ManagerDeserialize)(tagManager,buffer.Address);
+                Console.WriteLine("deserialize_result="+status);
+                Guard(status==0,"driver rejected inner symbol TLV");
             }
-            Fn<Destructor>(mfcStringRelease)(input);
+            finally { release(buffer.Address); }
         }
-        IntPtr callContext=Zero(0x24);
-        IntPtr requested=Zero(0x20);
-        IntPtr results=Zero(0x20);
-        Marshal.WriteIntPtr(callContext,0x10,ctrl);
-        int n=Fn<ThreePtrs>(roles.GetSelectedChannelInfos)(callContext,requested,results);
-        Guard(n>=0 && n<=int.MaxValue/0x58 && n==Marshal.ReadInt32(results,8),"native getter record count mismatch");
-        Console.WriteLine("selected_channel_count="+n);
-        IntPtr rowStart=Ptr(results,4);
-        for (int i=0;i<n;i++)
+        IntPtr tree=Fn<This0>(roles.ManagerGetTree)(tagManager);
+        Guard(tree!=IntPtr.Zero,"native symbol interface missing");
+
+        bool metaEnabled=Environment.GetEnvironmentVariable("S7PLUS_PROBE_METADATA")=="1";
+        SelectPaths(tags,dev,Fn<This0>(roles.MfcCStringConstruct).Invoke,Fn<StringCtor>(roles.MfcCStringAssign).Invoke,
+            Fn<Destructor>(roles.MfcCStringDestroy).Invoke,Fn<IntThis1>(roles.AddSelectedPath).Invoke,
+            metaEnabled ? MetadataReader(roles,ctrl) : null);
+        ReadChannels(roles,ctrl,tags.Length);
+    }
+
+    static int Main(string[] args)
+    {
+        SetErrorMode(0x0001|0x0002|0x8000); // no interactive error boxes in an isolated worker
+        Console.OutputEncoding=new UTF8Encoding(false,true);
+        try
         {
-            var row=IntPtr.Add(rowStart,i*0x58);
-            Console.WriteLine("record\t"+Marshal.ReadInt32(row,4)+"\t"+Esc(Text(row,0x14))+"\t"+
-                Esc(Text(row,0x24))+"\t"+Esc(Text(row,0x28))+"\t"+Esc(Text(row,0x2c))+
-                "\t"+Marshal.ReadInt32(row,8)+"\t"+Marshal.ReadInt32(row,0xc)+"\t"+Marshal.ReadInt32(row,0x10)+
-                "\t"+Marshal.ReadInt32(row,0x18)+"\t"+Marshal.ReadInt32(row,0x1c)+"\t"+Marshal.ReadInt32(row,0x20));
+            Guard(IntPtr.Size==4 && args.Length>=2,"usage: exe inner.bin tag...");
+            string[] tags=args.Length==2 && args[1].StartsWith("@")
+                ? File.ReadAllLines(args[1].Substring(1),new UTF8Encoding(false,true))
+                : System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Skip(args,1));
+            byte[] bytes=File.ReadAllBytes(args[0]);
+            Guard(bytes.Length>=20,"truncated inner symbol TLV");
+            string folder=AppDomain.CurrentDomain.BaseDirectory;
+            Guard(SetDllDirectory(folder),"cannot set isolated driver folder");
+            string driver=SelectUi(folder);
+            IntPtr module=LoadLibrary(driver);
+            Guard(module!=IntPtr.Zero,"load .ui "+Marshal.GetLastWin32Error());
+            var roles=StuS7PlusRoleBinding.Resolve(module,driver);
+            var destroy=Fn<Destroy>(roles.UiExport("DestroyDeviceCtrl"));
+            // The detached controller may borrow the attached bytes until destruction.
+            using(var raw=new NativeMemory(bytes.Length))
+            {
+                Marshal.Copy(bytes,0,raw.Address,bytes.Length);
+                IntPtr ctrl=Fn<Factory>(roles.UiExport("CreateDeviceCtrl"))();
+                Guard(ctrl!=IntPtr.Zero,"missing detached controller");
+                try { Probe(roles,ctrl,raw.Address,bytes.Length,tags); }
+                finally { destroy(ctrl); }
+            }
+            return 0;
         }
-        Fn<SetSize>(roles.FreeSelectedChannelInfos)(results,0,-1);
-        Marshal.FreeHGlobal(results);
-        Marshal.FreeHGlobal(requested);
-        Marshal.FreeHGlobal(callContext);
-        Marshal.FreeHGlobal(input);
-        Fn<Destructor>(roles.BufferDestroy)(buffer);
-        Marshal.FreeHGlobal(buffer);
-        Marshal.FreeHGlobal(raw);
-        Fn<Destroy>(GetProcAddress(module,"DestroyDeviceCtrl"))(ctrl);
-        return 0;
+        catch(Exception error)
+        {
+            Console.Error.WriteLine("NativeChannelProbe: "+error.Message);
+            return 1;
+        }
     }
 }

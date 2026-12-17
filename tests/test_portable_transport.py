@@ -109,11 +109,17 @@ def main():
             command = [*mcgs_stu_freetag._ps(self.skill), action]
             actual, kind = tool_runner.bridge_transport(command, env)
             self.assertEqual(kind, action)
-            self.assertEqual(actual[0], str(ps))
+            for vector in (command, actual):
+                self.assertEqual(vector[0], str(ps))
+                options = vector[1:vector.index("-File")]
+                self.assertIn("-NoProfile", options)
+                self.assertEqual(options.count("-ExecutionPolicy"), 1)
+                self.assertEqual(options[options.index("-ExecutionPolicy") + 1], "Bypass")
             self.assertEqual(actual[-3:], ["-File", str(self.scripts / "stu_project.ps1"), action])
             self.assertEqual(env["MCGS_PYTHON"], sys.executable)
         if os.name == "nt":
             # Compare synthetic fingerprints only. No project, COM provider or editor.
+            self.enterContext(patch.dict(os.environ, PSExecutionPolicyPreference="Restricted"))
             sample = self.work / "指纹 样例.json"
             sample.write_text(json.dumps(dict(sha256="a" * 64, fingerprints={"System": {"ObjData": {}}})))
             for provider in ("auto", "Microsoft.Jet.OLEDB.4.0", "Microsoft.ACE.OLEDB.23.0"):
@@ -122,6 +128,31 @@ def main():
                                                  "-Provider", provider)
                     self.assertTrue(result["equal"])
                     self.assertFalse(result["source_written"])
+                    self.assertEqual(os.environ["PSExecutionPolicyPreference"], "Restricted")
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACE worker dispatch")
+    def test_cross_bitness_probe_sets_policy_before_encoded_command(self):
+        runtime = Path(__file__).resolve().parents[1] / "bridges/mcgs-engineering/scripts/ace-runtime.ps1"
+        worker = self.work / "示例 运行时.ps1"
+        worker.write_text(
+            "[IO.File]::WriteAllLines($env:ARGV_CAPTURE, [string[]]$args)\n"
+            "$global:LASTEXITCODE=0\n"
+            "'{\"process_bits\":32,\"providers\":[\"Stub\"]}'\n", encoding="utf-8-sig")
+        self.assertTrue(self.shells)
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                capture = self.work / (Path(shell).name + ".txt")
+                env = dict(os.environ, ARGV_CAPTURE=str(capture), MCGS_ACE_PWSH=str(worker),
+                           ACE_SCRIPT=str(runtime), PSExecutionPolicyPreference="Restricted")
+                script = (". $env:ACE_SCRIPT; function Get-McgsAceProviders { @() }; "
+                          "if ((Get-McgsAceWorker).path -ne $env:MCGS_ACE_PWSH) { exit 1 }")
+                subprocess.run([shell, "-NonInteractive", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                "-Command", script], cwd=self.work, env=env, capture_output=True, check=True,
+                               timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+                args = capture.read_text(encoding="utf-8-sig").splitlines()
+                self.assertEqual(args[:-1], ["-NonInteractive", "-NoProfile", "-ExecutionPolicy",
+                                             "Bypass", "-EncodedCommand"])
+                self.assertTrue(args[-1])
 
     def test_local_pointer_takes_precedence_over_unrelated_bundles(self):
         source = Path(__file__).resolve().parents[1] / "bridges/mcgs-engineering"

@@ -179,7 +179,7 @@ def assemble(args):
     shutil.copy2(source / 'references/turnkey-third-party.md', target / '第三方许可说明.md')
     # Shell wrappers accept exact structured argument lists; no interpolated
     # PowerShell command strings and no inherited Python installation needed.
-    (target / 'McgsRun.cmd').write_text('@echo off\r\nset "MCGS_PYTHON=%~dp0runtime\\python\\python.exe"\r\nset "MCGS_PWSH=%~dp0runtime\\pwsh\\pwsh.exe"\r\n"%MCGS_PWSH%" -NoProfile -File "%~dp0skill\\run.ps1" %*\r\n', encoding='ascii')
+    (target / 'McgsRun.cmd').write_text('@echo off\r\nset "MCGS_PYTHON=%~dp0runtime\\python\\python.exe"\r\nset "MCGS_PWSH=%~dp0runtime\\pwsh\\pwsh.exe"\r\n"%MCGS_PWSH%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0skill\\run.ps1" %*\r\n', encoding='ascii')
     (target / 'McgsSetup.cmd').write_text('@echo off\r\n"%~dp0McgsStart.exe" %*\r\n', encoding='ascii')
     dump(target / 'bundle-files.json', {'schema': 1, 'files': rows(target)})
     if args.stage_only:

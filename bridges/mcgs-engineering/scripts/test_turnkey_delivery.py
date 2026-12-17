@@ -417,7 +417,8 @@ class DeliveryTests(unittest.TestCase):
                 ['turnkey', '--bundle-root', str(directory), 'verify'],
                 ['turnkey', 'verify', '--bundle-root', str(directory)],
                 ['turnkey', 'verify', '--bundle-root=' + str(directory)]]:
-            result = subprocess.run([pwsh, '-NoProfile', '-File', str(repo / 'run.ps1'), *arguments],
+            result = subprocess.run([pwsh, '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                                     '-File', str(repo / 'run.ps1'), *arguments],
                                     env=env, capture_output=True, text=True, encoding='utf-8', timeout=30)
             self.assertEqual(result.returncode, 23, repr(arguments) + '\n' + result.stderr)
             self.assertIn('bundle-runtime-selected', result.stdout)
@@ -435,7 +436,8 @@ class DeliveryTests(unittest.TestCase):
         env.update(MCGS_BUNDLE_ROOT='', LOCALAPPDATA=str(self.root / 'no-pointer'))
         project = str(self.root / 'test project.mcs')
         output = str(self.root / 'new output.mcs')
-        result = subprocess.run([shutil.which('pwsh'), '-NoProfile', '-File', str(target / 'run.ps1'),
+        result = subprocess.run([shutil.which('pwsh'), '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                                 '-File', str(target / 'run.ps1'),
                                  'apply', '-Project', project, '-Out', output, '-Commit'],
                                 env=env, capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 24, result.stderr)

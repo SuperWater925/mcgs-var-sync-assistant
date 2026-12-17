@@ -39,7 +39,7 @@ try{while($r.Read()){$n=[string]$r['SOURCES_NAME'];if($n -notmatch '^Microsoft\.
  foreach($candidate in @($candidates|Select-Object -Unique)){
   if($candidate -ieq $current -or -not(Test-Path -LiteralPath $candidate -PathType Leaf)){continue}
   try{
-   $raw=& $candidate -NoProfile -NonInteractive -EncodedCommand $encoded 2>$null
+   $raw=& $candidate -NonInteractive -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded 2>$null
    if($LASTEXITCODE -ne 0){continue};$result=($raw|Out-String|ConvertFrom-Json)
    $available=@($result.providers|Where-Object {$Provider -eq 'auto' -or $_ -eq $Provider})
    if($available.Count){return [pscustomobject]@{ready=$true;path=$candidate;process_bits=$result.process_bits;providers=$available}}

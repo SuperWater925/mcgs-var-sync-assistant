@@ -99,6 +99,7 @@ namespace McgsInternalBridge {
                 inner = new Directory40000(Inner, 3);
                 var projects = outer.Values[10];
                 Tree = ProS7TypeTree.Read(Inner, null);
+                Tree.SavedCacheSha256 = ProS7Source.Sha256(Cache);
                 Cpu = Tree.Cpu;
                 var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 using (var input = new BinaryReader(new MemoryStream(projects, false))) {
