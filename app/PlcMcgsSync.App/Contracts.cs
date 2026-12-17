@@ -41,6 +41,44 @@ public sealed record BindingInfo : ExecutionEvidence
     public bool AutoWatchEnabled { get; init; }
 }
 
+// Legacy bindings can contain process-owner settings. Keep them out of the editor
+// and filter again at the HTTP boundary for callers supplying their own dictionaries.
+internal static class BindingOptions
+{
+    private static string Normalize(string key) => key.Trim().TrimStart('-').Replace('-', '_').ToLowerInvariant();
+
+    private static bool IsIfaSetting(string normalizedKey) => normalizedKey is
+        "ifa_tool" or "ifa_tool_path" or "ifa_tool_sha256" or "mcgs_ifa_tool" or "mcgs_ifa_tool_sha256";
+
+    public static bool ContainsIfaSetting(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().Any(p => IsIfaSetting(Normalize(p.Name)) || ContainsIfaSetting(p.Value)),
+        JsonValueKind.Array => value.EnumerateArray().Any(ContainsIfaSetting),
+        _ => false
+    };
+
+    private static JsonElement WithoutIfaSettings(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => JsonSerializer.SerializeToElement(value.EnumerateObject()
+            .Where(p => !IsIfaSetting(Normalize(p.Name))).ToDictionary(p => p.Name, p => WithoutIfaSettings(p.Value))),
+        JsonValueKind.Array => JsonSerializer.SerializeToElement(value.EnumerateArray().Select(WithoutIfaSettings)),
+        _ => value
+    };
+
+    public static Dictionary<string, JsonElement> PublicCopy(Dictionary<string, JsonElement> options, bool dropRawRoot = false)
+    {
+        var result = new Dictionary<string, JsonElement>();
+        foreach (var (key, value) in options)
+        {
+            var name = Normalize(key);
+            if (IsIfaSetting(name) || name is "tool" or "tool_path" or "collector_path" or "skill_root" ||
+                (dropRawRoot && name == "raw_root")) continue;
+            result[key] = ContainsIfaSetting(value) ? WithoutIfaSettings(value) : value;
+        }
+        return result;
+    }
+}
+
 // Only send editable configuration. In particular, never replay a run's execution evidence.
 internal sealed record BindingUpsertRequest(
     string? BindingId, string Name, string PlcPlatform, string PlcProjectPath, string PlcCpu,
@@ -51,11 +89,12 @@ internal sealed record BindingUpsertRequest(
 {
     public static BindingUpsertRequest From(BindingInfo b)
     {
-        var filter = new Dictionary<string, JsonElement>(b.PlcFilter);
+        var filter = PlatformOptions.PublicFilter(b);
+        var hmiOptions = BindingOptions.PublicCopy(b.HmiOptions);
         return new(b.BindingId, b.Name, b.PlcPlatform, b.PlcProjectPath, b.PlcCpu, filter,
             b.HmiPlatform, b.HmiProjectPath, b.HmiDevice, b.SyncPolicy, b.S7PlusDirectionPolicy,
             b.AutoWatchEnabled, ExecutionBadge.NormalizeMode(b.HmiMode), b.HmiDriver == "auto" ? null : b.HmiDriver,
-            b.HmiOptions.Count == 0 ? null : b.HmiOptions);
+            hmiOptions.Count == 0 ? null : hmiOptions);
     }
 }
 
@@ -82,7 +121,30 @@ public sealed record HmiDeviceInfo(string DeviceRow, string DeviceName, string D
 public sealed record HmiInspection(string HmiProjectPath, string ProjectFamily, string HmiPlatform,
     string ProjectSha256, int DeviceCount, HmiDeviceInfo[] Devices)
 {
+    public string? CatalogSource { get; init; }
+    public string? SnapshotAt { get; init; }
+    public bool? FingerprintVerified { get; init; }
+    public bool? CatalogOnly { get; init; }
     [JsonIgnore] public bool IsFallback { get; init; }
+
+    internal string CatalogDescription
+    {
+        get
+        {
+            string source = CatalogSource switch
+            {
+                "saved_snapshot" => "已保存磁盘快照",
+                "online_read_only" => "在线只读目录",
+                _ => "目录来源未提供"
+            };
+            string time = string.IsNullOrWhiteSpace(SnapshotAt) ? "快照时间未提供" : $"快照时间 {SnapshotAt}";
+            string fingerprint = FingerprintVerified switch
+            {
+                true => "，指纹已核验", false => "，指纹未核验", _ => ""
+            };
+            return $"{source}，{time}{fingerprint}" + (CatalogOnly == true ? "，仅供查阅" : "");
+        }
+    }
 }
 
 public sealed record PlcCpuInfo(string Name, int DbCount, int TagTableCount, int UdtCount, string Summary)
@@ -118,6 +180,12 @@ public sealed record PlcCpuInspection(bool Ok, string PlcPlatform, string PlcPro
 
 public record HealthInfo(string Service, string Version, string[] ActiveWatchers) : ExecutionEvidence
 {
+    public string? CodeRoot { get; init; }
+    [JsonNumberHandling(JsonNumberHandling.Strict)]
+    public int? Pid { get; init; }
+    public string? InstanceId { get; init; }
+    public string? PythonExecutable { get; init; }
+    public string? ProcessStartedAt { get; init; }
     public string? StateDir { get; init; }
     public string? DbPath { get; init; }
     public string? LogPath { get; init; }
@@ -175,11 +243,15 @@ public sealed record DiffItem
     public int? ChIndex { get; init; }
     public long? StatusVariableId { get; init; }
     public string[]? BoundChannels { get; init; }
+    public string[]? ApprovedChannelPaths { get; init; }
     public string? CleanupMode { get; init; }
     // Missing evidence and an explicitly empty reference scan have different meanings.
     public string[]? HmiReferences { get; init; }
-    // Keep legacy device-window references available for inspection without changing the wire contract.
-    [JsonIgnore] internal string[]? RawHmiReferences { get; init; }
+    // Use original positions, since an ambiguous and a verified reference can display identical text.
+    [JsonIgnore] internal (string[] All, bool[] Own)? FilteredReferences { get; init; }
+    [JsonIgnore] internal string[]?[]? ReferenceDevicePaths { get; init; }
+    internal static bool IsDeviceWindow(string window) => window.ToLowerInvariant() is
+        "设备窗口" or "設備窗口" or "devicewindow" or "device window" or "device_window" or "devices" or "device";
     public string Reason { get; init; } = "";
 }
 

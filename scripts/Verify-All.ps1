@@ -192,6 +192,7 @@ function Invoke-EngineApi([string]$Route, [hashtable]$Body) {
     $options = @{
         Uri = "http://127.0.0.1:$port/api/$Route"
         UseBasicParsing = $true
+        Headers = @{ 'X-PlcMcgsSync-Instance-Id' = $started.InstanceId }
         MaximumRedirection = 0
         TimeoutSec = 90
     }
@@ -266,7 +267,8 @@ function Test-EngineRoundTrip {
         $run.reused = $true
         $health = Invoke-EngineApi 'health'
         $legacy = $health.PSObject.Properties['simulated']
-        if ($health.service -cne 'PlcMcgsSync.Engine' -or ($legacy -and $legacy.Value -ne $false) -or
+        if ($health.instance_id -cne $started.InstanceId -or $health.version -cne '0.1.0' -or
+            $health.service -cne 'PlcMcgsSync.Engine' -or ($legacy -and $legacy.Value -ne $false) -or
             $health.active_watchers.Count -ne 0 -or (Invoke-EngineApi 'bindings').bindings.Count -ne 0) {
             throw '服务身份、执行模式或初始台账不符合独立验收要求。'
         }
@@ -414,7 +416,7 @@ Invoke-Check 'A 采集器' {
 }
 
 Invoke-Check 'B 引擎单测' {
-    $evidence.testScope = '独立引擎与桥接源码副本、仓内夹具，不加载外部工程或原厂运行包。'
+    $evidence.testScope = '独立引擎与桥接源码副本、仓内夹具及可选的空白模板，不加载现场工程或原厂运行包。'
     $output = Invoke-IsolatedTest $python ('-B -X utf8 "{0}\Run-IsolatedTests.py"' -f $PSScriptRoot)
     $result = ($output -split '\r?\n' | Select-Object -Last 1) | ConvertFrom-Json
     if ($result.schema -ne 'PlcMcgsSync.unittest/v1' -or -not $result.ok -or -not $result.isolated -or
@@ -426,7 +428,19 @@ Invoke-Check 'B 引擎单测' {
     $evidence.skipped = $result.skipped
     $evidence.passed = $result.tests - $result.skipped
     $evidence.skipDetails = @($output -split '\r?\n' | Where-Object { $_ -match '\.\.\. skipped ' })
-    "共 $($evidence.tests) 项，通过 $($evidence.passed) 项，跳过 $($evidence.skipped) 项"
+    $message = "引擎 $($evidence.passed)/$($evidence.tests)，跳过 $($evidence.skipped) 项。"
+    $bridgeLog = Invoke-IsolatedTest $python ('-B -X utf8 "{0}\Run-IsolatedTests.py" --bridge' -f $PSScriptRoot)
+    $bridge = ($bridgeLog -split '\r?\n' | Select-Object -Last 1) | ConvertFrom-Json
+    if ($bridge.schema -ne 'PlcMcgsSync.unittest/v1' -or -not $bridge.bridge -or -not $bridge.isolated -or
+        -not $bridge.ok -or $bridge.tests -ne $bridge.discovered -or $bridge.tests -le $bridge.skipped) {
+        throw '桥接隔离测试发现与实际执行不一致。'
+    }
+    $evidence.bridge = [ordered]@{
+        tests = $bridge.tests; passed = $bridge.tests - $bridge.skipped; skipped = $bridge.skipped
+        skipDetails = @($bridgeLog -split '\r?\n' | Where-Object { $_ -match '\.\.\. skipped ' })
+    }
+    $message += "桥接 $($evidence.bridge.passed)/$($bridge.tests)，跳过 $($bridge.skipped) 项。"
+    $message
 }
 
 # 以真实子进程退出码为准，同时保留各版本输出的完整自检记录。
@@ -447,6 +461,7 @@ Invoke-Check 'C 静态 XAML' {
     $output = Invoke-IsolatedTest $uiCheck ''
     if (-not $output) { throw 'UiCheck 未输出任何静态检查记录。' }
     $evidence.uiCheck = $output
+    if ($output -match 'UiCheck\s*\|\s*(\d+) checks') { $evidence.uiChecks = [int]$Matches[1] }
     if ($output -match '(\d+) XAML captions') { $evidence.xamlCaptions = [int]$Matches[1] }
     $output -split '\r?\n' | Select-Object -Last 1
 }
@@ -472,7 +487,7 @@ if ($IncludePackaging) {
             $bundle.LicenseSha256 -ne (Get-FileHash -LiteralPath "$root\LICENSE").Hash -or
             -not $bundle.ThirdPartyNoticesVerified -or $bundle.MissingLegalFilesRejected -ne $bundle.LegalFiles -or
             $bundle.LegalManifestOmissionsRejected -ne $bundle.LegalFiles -or -not $bundle.TamperRejected -or
-            -not $bundle.DynamicSourcesVerified -or -not $bundle.UnsafePathsRejected -or -not $bundle.RuntimeProtected -or
+            -not $bundle.UndeclaredModuleRejected -or -not $bundle.UnsafePathsRejected -or -not $bundle.RuntimeProtected -or
             $bundle.EngineSources -ne @(Get-EngineSource $root $requirements).Count -or
             $bundle.MissingModulesRejected -ne $bundle.EngineSources -or
             $bundle.ManifestOmissionsRejected -ne $bundle.EngineSources -or

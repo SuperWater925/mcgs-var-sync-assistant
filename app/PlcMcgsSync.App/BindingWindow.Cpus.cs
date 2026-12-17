@@ -17,12 +17,11 @@ public partial class BindingWindow
         PlcPath.TextChanged += (_, _) =>
         {
             ResetCpuInspection(sourceChanged: true);
-            SourceHint.Text = PlatformOptions.PathHint(_plc, PlcPath.Text);
+            RefreshSourceHint();
         };
-        IfaAddress.TextChanged += (_, _) => ResetCpuInspection();
-        IfaTool.TextChanged += (_, _) => ResetCpuInspection();
-        UseOpenApi.Checked += (_, _) => ResetCpuInspection();
-        UseOpenApi.Unchecked += (_, _) => ResetCpuInspection();
+        IfaAddress.TextChanged += IfaSourceChanged;
+        UseOpenApi.Checked += IfaSourceChanged;
+        UseOpenApi.Unchecked += IfaSourceChanged;
         GvlNames.TextChanged += (_, _) => ResetCpuInspection();
         Prefixes.TextChanged += (_, _) => ResetCpuInspection();
         Vendor.AddHandler(System.Windows.Controls.TextBox.TextChangedEvent,

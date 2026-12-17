@@ -184,11 +184,11 @@
     },
     {
       "name": "NativeDataBatchEditing.cs",
-      "sha256": "d7e6eddbba09a86d9b731b3d42dfbd8a5242617cb58e91b1847d810bf795d228"
+      "sha256": "1044850c36694cc2c9ab336c07c26d541ebe1feb4961a4d04aef5331b2fec387"
     },
     {
       "name": "NativeDataEngineering.cs",
-      "sha256": "515f69498db6b86cdc84d44e0a8c6e77ce35398887e374852299756c7c429d3d"
+      "sha256": "cb6531758397e25de1035e2e3aa725f85c9289bcc9d5b7d4d96bf79a3391eb24"
     },
     {
       "name": "NativeDataGroupDeleting.cs",
@@ -224,7 +224,7 @@
     },
     {
       "name": "NativeEngineeringBatch.cs",
-      "sha256": "f100b77ae9c89b1b829d8d4d971999d5556e6e272e6d38e05ba8445c3f85109d"
+      "sha256": "12139f5e2446c10197580add688552e63e00b8f7c2129653c1833234bc04b5dc"
     },
     {
       "name": "NativeEngineeringComparisonEvidence.cs",
@@ -248,7 +248,7 @@
     },
     {
       "name": "NativeEngineeringProjectScope.cs",
-      "sha256": "8c79835fcf2b1844f393c7f8ed08221a3fb5e564e6ce849a1d2e3f08ced40d43"
+      "sha256": "75dcd99dd245e4ee7b46b30e9783b525a863b764e900bc5f5265523496882afa"
     },
     {
       "name": "NativeEventSpecificationContract.cs",
@@ -312,7 +312,7 @@
     },
     {
       "name": "NativeOperations.functional.cs",
-      "sha256": "86934acb24b1d3a4a75ada49345f31a7d178466d36323090360f122287484268"
+      "sha256": "431f7923be220c3da4bd6302f7bbfa139da2c20392e98ddec7ce2665c84908c1"
     },
     {
       "name": "NativeOriginalFontValue.cs",
@@ -592,7 +592,7 @@
     },
     {
       "name": "NativeUsableDeviceBatch.DeviceTree.v3.cs",
-      "sha256": "6d64a9ffa1f7e4aa14ba71651cfd8d1bcb7de7ad47afe7773aed51261d7ef9cd"
+      "sha256": "1940595ffb65cf20de188d2e5b095a02be7c165dfbeffc355b89b2712204da8a"
     },
     {
       "name": "NativeUsableDeviceBatch.DriverCache.v7.cs",
@@ -632,7 +632,7 @@
     },
     {
       "name": "NativeUsableDeviceBatch.v10.cs",
-      "sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e"
+      "sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2"
     },
     {
       "name": "NativeUsableEditPermit.cs",
@@ -672,7 +672,7 @@
     },
     {
       "name": "NativeUsableDeviceBatch.S7Plus.cs",
-      "sha256": "3ec78e08b530aec299dbca3e17442c5826b83d6adaf212be1cbf8a4f2d0374bb"
+      "sha256": "799bcea49847477ae04e85b646ed143ba11db69a7a1adc2d203bea8045d9c182"
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusData.cs",
@@ -688,7 +688,7 @@
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusPlan.cs",
-      "sha256": "1c01dca6653ab455720668c4ab6888939d39b544b28fc0c3034a750365eb0f87"
+      "sha256": "25d93edcaa93aa096265522ad928f442e657bd1b06925e5849d5b8a404a46591"
     },
     {
       "name": "ProS7Companion.cs",
@@ -696,11 +696,11 @@
     },
     {
       "name": "ProS7Driver.cs",
-      "sha256": "6e672deba942fcab115135e971c2ea8f76b64bc54a837ca70ec0aae836581e88"
+      "sha256": "dba2f7f1af87ef4a0fdcba2646a212c775750657fd4f9b67dc5faaada2f7375e"
     },
     {
       "name": "ProS7Native.cs",
-      "sha256": "72691c0da89fb6ef4f96f93974a401ca1c68848767cbe556edc438bdf137006a"
+      "sha256": "909fa23f733ca4884515559c3c0dc7cf0168ca1feebf71490ccce2acef5bf9b9"
     },
     {
       "name": "ProS7RoleBinding.cs",
@@ -708,7 +708,7 @@
     },
     {
       "name": "ProS7Source.cs",
-      "sha256": "e59f2b074dee31064d6132af20b1df18a294003da8a2580df1f327d255a30c36"
+      "sha256": "649afdec11a74bc528a1682c2eb715b46c0cb635b6fef5c5f9d1ef6e3ee9ebb7"
     },
     {
       "name": "StuS7PlusCaseFold.cs",

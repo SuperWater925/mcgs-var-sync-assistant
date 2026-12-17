@@ -98,10 +98,21 @@ namespace McgsInternalBridge {
      Need(S(action,"kind")=="device-tree-flush" && after.Count==3 && opt.Count==4 &&
           S(opt,"project_sha256")==disk,"Populated G2 save requires an exact project preimage.");
      var node=Find(state,opt["path"]);
-     Need(IsS7Plus(node) && S(node.Fields,"uid")==S(opt,"uid") && (node.Cache.Frontend==IntPtr.Zero || node.Cache.Opaque) &&
-          Hash(Unhex(S(node.Fields,"driver_configuration_blob_hex")))==S(opt,"configuration_sha256"),
-          "G2 owner, frontend or configuration differs before save.");
+     CheckStoreTarget(node,S(opt,"uid"),S(opt,"configuration_sha256"));
      return node;
+    }
+    static void CheckStoreTarget(Node node,string uid,string configuration) {
+     Need(IsS7Plus(node) && S(node.Fields,"uid")==uid && (node.Cache.Frontend==IntPtr.Zero || node.Cache.Opaque) &&
+          Hash(Unhex(S(node.Fields,"driver_configuration_blob_hex")))==configuration,
+          "G2 owner, frontend or configuration differs before save.");
+    }
+    internal static void CheckStore(object value,IntPtr device,string uid,string configuration) {
+     var core=(Api)value;
+     new Methods(core);
+     var state=Capture(core,true);
+     Node node=state.Flat.Find(n=>n.Complete==device);
+     Need(node!=null && node.Children.Count==0,"S7Plus STORE target missing.");
+     CheckStoreTarget(node,uid,configuration);
     }
     static Dictionary<string,object> VerifyPopulatedStore(Api core,Node old,State now,
         Dictionary<uint,Dictionary<string,object>> wanted) {
@@ -174,8 +185,7 @@ namespace McgsInternalBridge {
      return true;
     }
     static bool IsS7Plus(Node node) {
-     return String.Equals(Path.GetFileNameWithoutExtension(S(node.Fields,"uid")),
-      "Siemens_S7plus_1200_1500_Tag",StringComparison.OrdinalIgnoreCase);
+     return ProS7Driver.IsTagDriver(S(node.Fields,"uid"));
     }
 
     // A full G2 configuration is megabytes of hex. Direct execution otherwise

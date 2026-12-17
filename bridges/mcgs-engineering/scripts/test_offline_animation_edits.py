@@ -1,4 +1,5 @@
 """Offline CDraw list tests with a packaged native control template."""
+from test_factory_data import requires_templates
 import struct
 import sys
 import unittest
@@ -55,6 +56,7 @@ class AnimationEdits(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'minimum exceeds'):
             changes(label, [{**selected, 'set': {'minimum': 30, 'maximum': 27}}])
 
+    @requires_templates('Stu', 'Pro')
     def test_click_animation_retargets_only_current_native_page_identity(self):
         import copy
         import mcgs_file as m

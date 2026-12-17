@@ -20,7 +20,6 @@ from .mcgs_stu import StuBridge, McgsStuAdapter
 from .mcgs_stu_bridge import RealExecution, _check_backup, _sha
 from .mcgs_stu_cleanup import McgsStuCleanupBridge
 from .stu_comments import _same_notes
-from .stu_bindings import device_candidates
 from .stu_delete_capability import ensure_delete_capability, is_verified_v2
 from .stu_delete_proof import validate_targets, validate_delete
 from .stu_inplace import valid_name, validate_detach, rename_one
@@ -57,6 +56,15 @@ def check_selection(items):
         if (item.hmi_references or item.blocked_by_references) and not (
                 item.action in _REIMPORTS and item.new_tag and item.new_tag.mcgs_kind == old.mcgs_kind):
             _in_use(item.hmi_var_name, item.hmi_references)
+        _require(item.cleanup_mode != "review_only", "通道归属或引用证据未核实，仅供复核")
+        if item.action in _DELETES and item.bound_channels:
+            paths = item.bound_channels
+            approved = item.approved_channel_paths
+            _require(item.action != Action.ORPHAN_HMI_VARIABLE and old.hmi_channel_path in paths
+                     and len(set(paths)) == len(paths)
+                     and ((not approved and len(paths) == 1)
+                          or len(approved) == len(paths) and set(approved) == set(paths)),
+                     "共享变量当前绑定与获准退役路径不同，禁止整组删除")
 
 
 def _reimport(binding, item, modes):
@@ -149,7 +157,9 @@ class _Delete(_Session):
             self._identity(device, "device-catalog")
             self._identity(data, "data-catalog")
         image = self._decode_inventory(device, data, clean)
-        target, = device_candidates(device["devices"], self.device, self.binding.hmi_options)
+        target, = self._device_candidates(device["devices"])
+        # The compact image omits sibling channel counts and native row indices.
+        self.reuse_catalog = data["records"], device["devices"], target
         self.indices = {ch["tag_name"]: ch["ch_index"] for ch in target["channels"]}
         self.vectors = {ch["tag_name"]: ch["vector_index"] for ch in target["channels"]}
         _require(len(self.indices) == len(set(self.indices.values())) == len(image[0]), "通道路径或索引重复")
@@ -178,7 +188,8 @@ def connect(binding, row, root):
 
 def _verify_disk(reader, binding, sha, image, indices, ro, edits=(), *, compiled=False, order=(),
                  keep=None, evidence=None):
-    offline = replace(binding, hmi_mode="offline_mcs")
+    from .driver_registry import stu_disk_binding
+    offline = stu_disk_binding(binding)
     disk = reader.read_offline(offline, reference_names=[i.hmi_var_name for i in edits],
                                require_compiled_ids=compiled)
     receipt = disk.receipt
@@ -215,7 +226,12 @@ def _verify_disk(reader, binding, sha, image, indices, ro, edits=(), *, compiled
                       and (keep or {}).get(ident) == name)
         if ref.get("external_references") and not preserving:
             _in_use(name, ref["external_references"])
+        _require(not any(ch.occupancy_only for ch in groups[ident]),
+                 "其他 CPU 或归属未核实的通道仍占用该变量，禁止解绑或删除")
         linked = linked_channel_paths(var, groups[ident], manual=bool(preserving))
+        if (item.action in _DELETES and (len(linked) > 1 or item.approved_channel_paths)
+                and set(linked) != set(item.approved_channel_paths)):
+            raise ValueError("共享变量当前绑定与获准退役路径不同，禁止整组删除")
         original = None
         if item.action != Action.ORPHAN_HMI_VARIABLE:
             original = next((c for c in groups[ident] if c.hmi_channel_path == old.hmi_channel_path), None)
@@ -427,6 +443,36 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
     preview = None
     attempted = False
 
+    def target_binding():
+        path = getattr(bridge, "_target_path", None)
+        if not path or (binding.hmi_options.get("full_path") == list(path) and binding.hmi_device == bridge.device):
+            return binding
+        return replace(binding, hmi_device=bridge.device, hmi_options=dict(binding.hmi_options, full_path=list(path)))
+
+    def check_removed_paths(response):
+        path = getattr(bridge, "_target_path", None)
+        if path:
+            _require((response.get("op") != DETACH or response.get("full_path") == list(path))
+                     and all(ch.get("full_path") == list(path) for ch in response["removed_channels"]),
+                     "移除回执的设备父路径不符，禁止保存和重放")
+
+    def verify_detach(image):
+        if not keep:
+            return
+        # Project only the approved detach. No sibling or surviving channel
+        # may still own an object that the import worker must find unbound.
+        _require({(c[2], c[0]) for c in image[0] if c[2] in keep} == detach_paths,
+                 "共享变量仍有未选择的绑定或原通道已变化，禁止部分重导")
+        from .stu_python import check_reuse
+        records, devices, target = bridge.reuse_catalog
+        reuse = {name: (ident, index, kind) for index, (ident, (name, kind, _)) in enumerate(image[1].items())
+                 if ident in keep}
+        kinds = {r.old_tag.hmi_var_name: r.new_tag.mcgs_kind for r in replacements.values()}
+        try:
+            check_reuse(reuse, records, kinds, devices, target=target, detaching=detach_paths)
+        except RuntimeError as error:
+            raise ValueError(str(error)) from error
+
     def prepare():
         trace = current_scan()
         cached = None
@@ -437,16 +483,19 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
         if cached is None and not row.get("immediate_delete"):
             bridge.ready(sha)
         image = bridge.catalogs_image(cached)
-        channels = [ch for ch in image[0] if ch[2] in selected_ids]
-        validate_targets(variables, channels, binding.hmi_device, inventory=image, channel_indices=bridge.indices,
-                         retained=retained)
+        verify_detach(image)
+        channels = [ch for ch in image[0] if ch[2] in ids or (ch[2], ch[0]) in detach_paths]
+        validate_targets(variables, channels, bridge.device, inventory=image, channel_indices=bridge.indices)
         _require(not selected_ids.intersection(getattr(bridge, "protected_ids", ())), "系统变量或状态槽不可删除或改绑")
-        _verify_disk(reader, binding, sha, image, bridge.indices, ro, items, order=image[1] if keep else (), keep=keep)
+        _verify_disk(reader, target_binding(), sha, image, bridge.indices, ro, items,
+                     order=image[1] if keep else (), keep=keep)
         if cached is None:
             for v in variables:
                 ident, name = v["native_id"], v["name"]
                 proof = bridge.references(var_id=ident, name=name, native_type=image[1][ident][1])
-                hits = business_edges(proof, binding.hmi_device, name, verified_binding=any(c[2] == ident for c in channels))
+                device, unique = bridge._reference_device
+                hits = business_edges(proof, device, name, verified_binding=any(c[2] == ident for c in channels),
+                                      unique_leaf=unique)
                 if hits and keep.get(ident) != name:
                     _in_use(name, hits)
         if not is_verified_v2(bridge):
@@ -485,7 +534,7 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
                     trace = current_scan()
                     if trace:
                         trace.auto_route = None
-                    pending = tail_factory(binding, extra, dict(row, retiring_channels=tuple(channels)))(dry_run=True)
+                    pending = tail_factory(target_binding(), extra, dict(row, retiring_channels=tuple(channels)))(dry_run=True)
                     _require(pending.accepted_ids == {i.item_id for i in extra}
                              and pending.receipt.get("preflight_passed", True) is True, "混合批次后续操作预检未通过")
                     _restore_actions(pending.details, replacements, modes)
@@ -497,7 +546,7 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
         paths = {c[0] for c in channels}
         _check_backup(project, sha, backup, online=True)
         bridge.ready(sha)
-        _verify_memory(bridge, before, fields, records)
+        verify_detach(_verify_memory(bridge, before, fields, records))
         _require(bridge.indices == indices, "删除预检后设备索引改变")
         bridge.pin(sha)
         _require(is_verified_v2(bridge), "写前 v2 在线桥或双端技能已变化，请重新扫描")
@@ -529,7 +578,7 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
                 changes = remap_image(saved, expected, remaining, image, bridge.data_fields)
                 _require(bridge.channel_fields == kept, "保存后未选通道内容改变")
                 after_ro = {(p, n, changes.get(i, i), k) for p, n, i, k in saved_ro}
-                result.channels = _verify_disk(reader, binding, digest, image, bridge.indices, after_ro,
+                result.channels = _verify_disk(reader, target_binding(), digest, image, bridge.indices, after_ro,
                                                compiled=True, order=image[1] if keep else (), evidence=info)
                 versions.add(digest)
                 check_version(digest)
@@ -545,8 +594,10 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
                 with _measure(times, "delete_ms"):
                     opts = dict(variables=remove, delete_bound_channels=True, force_referenced=False, save=False)
                     response = bridge._call(DELETE, spec=opts)
-                    validate_delete(response, remove, removed, binding.hmi_device,
-                                    inventory=before, channel_indices=indices, vectors=getattr(bridge, "vectors", None))
+                    validate_delete(response, remove, removed, bridge.device,
+                                    inventory=before, channel_indices=indices, vectors=getattr(bridge, "vectors", None),
+                                    full_path=bridge._reference_device[0], unique_leaf=bridge._reference_device[1])
+                    check_removed_paths(response)
                 expected = ([c for c in before[0] if c[2] not in ids],
                             {i: r for i, r in before[1].items() if i not in ids}, before[2])
                 records = {i: r for i, r in records.items() if i not in ids}
@@ -563,10 +614,11 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
                          "原地重绑未能精确定位原通道")
                 with _measure(times, "detach_ms"):
                     check_version(final)
-                    response = bridge._call(DETACH, spec=dict(device=binding.hmi_device,
-                                                               channels=[c[0] for c in detached], save=False))
-                    validate_detach(response, binding.hmi_device, detached, bridge.indices, actual,
+                    target = bridge._native_target()
+                    response = bridge._call(DETACH, spec=dict(target, channels=[c[0] for c in detached], save=False))
+                    validate_detach(response, bridge.device, detached, bridge.indices, actual,
                                     retained={moved.get(i, i) for i in retained}, vectors=getattr(bridge, "vectors", None))
+                    check_removed_paths(response)
                 expected = [c for c in actual[0] if (c[2], c[0]) not in chosen], actual[1], actual[2]
                 kept = {c[0]: bridge.channel_fields[c[0]] for c in expected[0]}
                 saved_ro = {edge for edge in saved_ro if (edge[2], edge[0]) not in chosen}
@@ -609,7 +661,7 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
                 refreshed_by_key = {t.normalized_key: t for t in refreshed}
                 step = dict(row, snapshot_sha256=final, rebind_targets=dict(reuse), current_mappings=[
                     refreshed_by_key.get(t.normalized_key, t) for t in tracked if t.hmi_var_id not in ids and (t.hmi_var_id, t.hmi_channel_path) not in detach_paths])
-                follow = tail_factory(binding, refresh_metadata(extra, moved, actual[1]), step)
+                follow = tail_factory(target_binding(), refresh_metadata(extra, moved, actual[1]), step)
                 accepted = {i.item_id for i in extra}
                 _require(follow(dry_run=True).accepted_ids == accepted, "删除后新增或注释预检未通过")
                 checkpoint = create_backup(project, Path(backup["manifest_path"]).parent / "steps",
@@ -633,7 +685,7 @@ def deletion_executor(binding, selected, row, root, tail_factory, *, modes=None)
                          and (names - retained_names).isdisjoint(v[0].casefold() for v in objects.values()),
                          "混合批次变量增量或删除结果不符")
                 final_rows = tail.channels
-                saved_rows = _verify_disk(reader, binding, final, (_identities(final_rows), objects), None,
+                saved_rows = _verify_disk(reader, target_binding(), final, (_identities(final_rows), objects), None,
                                           saved_ro | _native_ro(binding, tail.upserts), compiled=True,
                                           order=actual[1] if keep else (), evidence=info)
                 _verify_reimports(extra, replacements, tail, saved_rows, modes, reuse)

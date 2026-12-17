@@ -26,6 +26,7 @@ class ScanTrace:
         self.driver = None
         self.snapshot_complete = False
         self.preimage = None
+        self.hmi_preview = False
         self.auto_route = None
         self.fast = False
         self.prefetched_catalogs = self.ready = None

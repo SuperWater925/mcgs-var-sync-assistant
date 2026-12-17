@@ -9,7 +9,7 @@ import stat
 from time import monotonic
 
 from .codesys_plcopen import CodesysPlcopenAdapter
-from .inovance_ifa import InovanceIfaAdapter
+from .inovance_ifa import InovanceIfaAdapter, reject_ifa_tool_overrides
 from .tabular_plc import TabularPlcAdapter
 from .tia_portal import TiaPortalAdapter
 
@@ -41,7 +41,7 @@ def _sha256(path):
 
 
 def inspect_plc_cpus(plc_project_path, *, plc_platform=None, allow_headless_open=False,
-                     plc_filter=None, collector_path=None, daemon=None):
+                     plc_filter=None, collector_path=None, daemon=None, ifa_tool=None):
     """Return §6.4 data. Only a local launch option may supply a collector."""
     started = monotonic()
     if type(allow_headless_open) is not bool:
@@ -49,9 +49,10 @@ def inspect_plc_cpus(plc_project_path, *, plc_platform=None, allow_headless_open
     filters = {} if plc_filter is None else plc_filter
     if not isinstance(filters, dict):
         raise ValueError("plc_filter 必须为对象")
+    reject_ifa_tool_overrides(filters)
     if plc_platform == "inovance_ifa" and filters.get("ifa_mode") == "openapi":
         from .inovance_ifa import inspect_ifa_cpus
-        cpus = inspect_ifa_cpus(plc_project_path, plc_filter=filters)
+        cpus = inspect_ifa_cpus(plc_project_path, plc_filter=filters, ifa_tool=ifa_tool)
         return dict(plc_platform=plc_platform, plc_project_path=str(plc_project_path or ""),
                     access_mode="openapi", cpu_count=len(cpus), cpus=cpus,
                     recommended_cpu=cpus[0]["name"] if len(cpus) == 1 else "",

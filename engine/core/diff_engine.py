@@ -5,16 +5,158 @@ HMI snapshot (None) differs from an observed empty HMI (an empty iterable).
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import replace
 from difflib import SequenceMatcher
+from itertools import chain
 
 from engine.ir.models import CanonicalTagIR as Tag, DiffAction as Action, DiffItem
 from engine.ir.models import HmiChannelSnapshot as Channel, SyncPlan
 from .mapping_rules import name_plan_additions
 from .reconciler import protected_name
 from .stale_mappings import live_tag
+
+
+def _unverified_program_review(receipt, tags, baseline, channels):
+    """Quarantine possible type-to-instance changes without projecting any keys."""
+    if not baseline and not channels:
+        return set()
+    app = str(receipt.get("app_name") or "").casefold()
+    prefix = app + "." if app else ""
+
+    def split(path):
+        path = path.casefold().removeprefix("ifa::")
+        if prefix:
+            if not path.startswith(prefix):
+                return "", ""
+            path = path[len(prefix):]
+        elif path.count(".") >= 2:
+            # Older detached exports sometimes omit ProjectInfo entirely.
+            path = path.partition(".")[2]
+        group, _, member = path.partition(".")
+        return group, member
+
+    current = {t.normalized_key for t in tags}
+    missing = {}
+    for row in chain(baseline, channels):
+        key = (row.canonical_key or "ifa::" + row.symbolic_path).casefold()
+        if key in current:
+            continue
+        group, member = split(row.symbolic_path or key)
+        if group and member:
+            missing[key] = (group, member)
+    if not missing:
+        return set()
+
+    # Hints may survive in a paired inventory even when the members have
+    # changed. They are never allowed to suppress the independent suffix check.
+    prior_groups = {group for group, _ in missing.values()}
+    old_groups, new_groups = set(), set()
+    for hint in receipt.get("program_instance_hints") or receipt.get("program_instances") or ():
+        old, new = hint["program_type"].casefold(), hint["instance"].casefold()
+        if old != new and old in prior_groups:
+            old_groups.add(old)
+            new_groups.add(new)
+
+    # Compare the entire path below the container (including array indices),
+    # not just the leaf name. A detached XML cannot distinguish PRGs from GVLs.
+    unknown = receipt.get("program_kinds_known") is not True
+    members = {member for _, member in missing.values()}
+    candidates, common = {}, set()
+    for tag in tags:
+        group, member = split(tag.symbolic_path)
+        if not group or not member:
+            continue
+        if unknown or tag.container_kind == "prg" or group in new_groups:
+            candidates[tag.normalized_key] = group
+            if member in members:
+                common.add(member)
+                new_groups.add(group)
+    old_groups.update(group for group, member in missing.values() if member in common)
+    # Protect other members of the same program, including additions and
+    # removals that cannot be individually paired across the two exports.
+    return ({key for key, (group, _) in missing.items() if group in old_groups}
+            | {key for key, group in candidates.items() if group in new_groups})
+
+
+def align_ifa_programs(binding, receipt, tags, baseline, channels, variables):
+    """Join pre-instance PLCopen keys to the same physical FreeTag channel.
+
+    Keep the native path for editing/verification. The program declaration and
+    instance must come from the selected resource, never from name similarity.
+    """
+    from .reconciler import _mismatch, _system
+
+    links = receipt.get("program_instances") or ()
+    if not links or receipt.get("access_mode") == "replay" or receipt.get("program_instances_complete") is not True:
+        return baseline, channels, [], _unverified_program_review(receipt, tags, baseline, channels)
+    groups = defaultdict(set)
+    instances = defaultdict(list)
+    for link in links:
+        instances[link["instance"].casefold()].append(link)
+        groups[link["old_prefix"].casefold()].add(link["new_prefix"].casefold())
+    targets = defaultdict(list)
+    current = {tag.normalized_key for tag in tags}
+    for tag in tags:
+        if tag.container_kind != "prg":
+            continue
+        for link in instances[tag.container_name.casefold()]:
+            prefix = link["new_prefix"] + "."
+            if tag.symbolic_path[:len(prefix)].casefold() == prefix.casefold():
+                old = link["old_prefix"]
+                key = "ifa::" + (old + tag.symbolic_path[len(prefix)-1:]).casefold()
+                if key != tag.normalized_key:
+                    targets[key].append((tag, link))
+    if not targets:
+        return baseline, channels, [], set()
+
+    tracked = {t.normalized_key: t for t in baseline}
+    slots = defaultdict(list)
+    for i, ch in enumerate(channels):
+        key = ch.canonical_key or ("ifa::" + ch.symbolic_path)
+        slots[key.casefold()].append(i)
+    by_id = {v.var_id: v for v in variables}
+    channel_counts = Counter(ch.hmi_var_id for ch in channels)
+    mapping_counts = Counter(tag.hmi_var_id for tag in baseline)
+    moves, review = [], set()
+    projected = list(channels)
+    for old_key, options in targets.items():
+        if old_key not in slots and old_key not in tracked:
+            continue
+        tag, source = options[0]
+        key = tag.normalized_key
+        prior = tracked.get(old_key)
+        owner = prior or tracked.get(key)
+        ch = channels[slots[old_key][0]] if len(slots[old_key]) == 1 else None
+        variable = by_id.get(ch.hmi_var_id) if ch else None
+        if (len(options) != 1 or len(groups[source["old_prefix"].casefold()]) != 1
+                or source["device"].casefold() != binding.plc_cpu.casefold()
+                or old_key in current or slots.get(key) or (prior and key in tracked)
+                or not ch or ch.occupancy_only or not ch.hmi_channel_path
+                or channel_counts[ch.hmi_var_id] != 1 or mapping_counts[ch.hmi_var_id] != (1 if owner else 0)
+                or (variable and len(variable.bound_channels) > 1)
+                or "ifa::" + ch.symbolic_path.casefold() != old_key
+                or _system(variable) or _mismatch(tag, ch, variable)
+                or owner and (owner.hmi_channel_path != ch.hmi_channel_path
+                              or owner.hmi_var_id != ch.hmi_var_id or owner.hmi_var_name != ch.hmi_var_name
+                              or owner.canonical_type != tag.canonical_type or owner.container_kind != "prg")):
+            review.add(old_key)
+            review.update(t.normalized_key for t, _ in options)
+            continue
+        projected[slots[old_key][0]] = replace(ch, canonical_key=tag.canonical_key,
+                                                symbolic_path=tag.symbolic_path)
+        if prior:
+            # The business object, alias lock, references and channel bytes stay
+            # untouched. Only the PLC-side identity in the ledger changes.
+            migrated = replace(prior, canonical_key=tag.canonical_key, symbolic_path=tag.symbolic_path,
+                               symbol_parts=tag.symbol_parts, container_name=tag.container_name, content_hash="")
+            moves.append((prior, migrated))
+            del tracked[old_key]
+            tracked[key] = migrated
+    if moves:
+        baseline = list(tracked.values())
+    return baseline, projected, moves, review
 
 
 def protect_additions(plan):
@@ -75,7 +217,8 @@ def _score(old: Tag, new: Tag) -> float:
 def _renames(removed: dict[str, Tag], added: dict[str, Tag]):
     """Require a mutual, unambiguous best match. Hold ambiguous adds for review."""
     def group(tag):
-        return tag.platform, tag.container_name.casefold(), tag.container_kind, tag.canonical_type
+        return (tag.platform, tag.unit_name, tuple(tag.folder_path), tag.container_name.casefold(),
+                tag.container_kind, tag.canonical_type)
 
     # Without a shared address/comment, only a declaration-order gap <= 1
     # can reach the threshold. Avoid cross-products across large PLC exports.
@@ -123,8 +266,17 @@ class _Snapshot:
         self.available = channels is not None
         self.by_key = {}
         self.by_path = {}
+        self.reserved = {}
+        self.disputed = set()
         self.channels = list(channels) if self.available else []
         for channel in self.channels:
+            if channel.occupancy_only:
+                self.reserved[channel.hmi_channel_path.casefold()] = channel
+                # A partial match may veto an ADD. Never use it to infer
+                # ownership, authorize a removal or map a nested UDT.
+                parts = tuple(p.casefold() if isinstance(p, str) else p for p in channel.unresolved_parts)
+                self.disputed.update(parts[i:] for i in range(len(parts) - 1) if isinstance(parts[i], str))
+                continue
             for index, key in ((self.by_key, channel.canonical_key),
                                (self.by_path, channel.symbolic_path),
                                (self.by_path, channel.hmi_channel_path)):
@@ -132,12 +284,28 @@ class _Snapshot:
                     raise ValueError(f"HMI 快照存在重复绑定: {key}")
 
     def get(self, tag: Tag) -> Channel | None:
-        return (self.by_key.get(tag.canonical_key.casefold())
+        return (self.reserved.get(tag.hmi_channel_path.casefold())
+                or self.by_key.get(tag.canonical_key.casefold())
                 or self.by_path.get(tag.hmi_channel_path.casefold())
                 or self.by_path.get(tag.symbolic_path.casefold()))
 
+    def disputed_add(self, tag):
+        if not self.disputed:
+            return False
+        parts = []
+        if tag.container_kind.casefold() in ("plc_tag_table", "tag_table", "tagtable"):
+            parts.append(tag.container_name.casefold())
+        for part in tag.symbol_parts:
+            if isinstance(part, (list, tuple)):
+                parts.extend(part)
+            else:
+                parts.append(part.casefold() if isinstance(part, str) else part)
+        return tuple(parts) in self.disputed
+
     @staticmethod
     def invalid(tag: Tag, channel: Channel) -> str:
+        if channel.occupancy_only:
+            return "当前通道的 CPU 或软件单元归属未获核实"
         # Compare the identities reported by the *current* channel. A stale
         # numeric ID or alias in SQLite is never an identity constraint.
         if ((channel.canonical_key and channel.canonical_key.casefold() != tag.normalized_key)
@@ -161,6 +329,9 @@ def _access(old: Tag, new: Tag, channel: Channel | None, native: bool):
               old.platform == "inovance_ifa" and old.external_writable is False and old.rw_dir == 2)
     if new.external_writable is False and new.access in ("RW", "WO"):
         return "PLC 外部可写标记与读写权限不一致", False
+    if (old.platform == "tia_portal" and old.access == "RO" and new.access in ("RW", "WO")
+            and (new.external_writable is not True or new.external_accessible is not True)):
+        return "PLC 未明确授予写权限，保留只读限制", False
     if old.access != new.access:
         return ("PLC 读写权限收紧或改变方向" if new.access != "RW" else "PLC 读写权限放宽"), True
     # A change in export completeness alone does not change MCGS direction.
@@ -214,7 +385,7 @@ def build_plan(baseline_tags: Iterable[Tag], plc_tags: Iterable[Tag],
             note = old.comment if channel is None or channel.comment is None else channel.comment
             plc[key] = replace(new, comment=note, content_hash="")
             baseline[key] = replace(old, comment=note, content_hash="")
-    added = {k: t for k, t in plc.items() if k not in baseline and _eligible(t)}
+    added = {k: t for k, t in plc.items() if k not in baseline and _eligible(t) and not hmi.disputed_add(t)}
     removed = {k: t for k, t in baseline.items() if k not in plc}
     pairs, suspects, ambiguous = _renames({k: t for k, t in removed.items() if k not in invalid}, added)
     items = []
@@ -285,6 +456,12 @@ def build_plan(baseline_tags: Iterable[Tag], plc_tags: Iterable[Tag],
             elif old.comment != new.comment:
                 emit(Action.UPDATE_METADATA, old, new, "PLC 注释更新", safe=True)
 
+    recorded = {t.hmi_channel_path.casefold() for t in baseline.values()}
+    for path, ch in hmi.reserved.items():
+        if ch.native_scope in ("unknown", "unresolved") and path not in recorded:
+            old = Tag(canonical_key=ch.canonical_key, symbolic_path=ch.symbolic_path,
+                      hmi_channel_path=ch.hmi_channel_path, hmi_var_id=ch.hmi_var_id, hmi_var_name=ch.hmi_var_name)
+            emit(Action.CONFLICT_HMI_DRIFT, old, None, "无法确认 CPU、软件单元或分组归属，禁止据此清理")
     for key in sorted(added):
         tag = added[key]
         if hmi.get(tag):
@@ -293,6 +470,27 @@ def build_plan(baseline_tags: Iterable[Tag], plc_tags: Iterable[Tag],
         reason = "存在多个或冲突的重命名候选" if key in suspects else "PLC 新增合规变量"
         emit(Action.ADD, None, tag, reason, safe=key not in suspects)
 
+    if hmi.available:
+        bound = defaultdict(set)
+        protected = {c.hmi_var_id for c in hmi.reserved.values() if c.hmi_var_id is not None}
+        if protected:
+            items = [replace(i, action=Action.CONFLICT_HMI_DRIFT, cleanup_mode="review_only",
+                             execution_tier="require_confirm", reason="其他 CPU 或未核实的分组仍占用该变量")
+                     if i.hmi_var_id in protected and i.action != Action.CONFLICT_HMI_DRIFT else i for i in items]
+        for ch in hmi.channels:
+            if ch.hmi_var_id is not None:
+                bound[ch.hmi_var_id].add(ch.hmi_channel_path or ch.symbolic_path)
+        retired = defaultdict(set)
+        for item in items:
+            if (item.action in (Action.DELETE, Action.VISIBILITY_REVOKED)
+                    and item.old_tag.normalized_key not in ambiguous and item.old_tag.normalized_key not in pairs
+                    and (not item.new_tag or not _visible(item.new_tag)
+                         and item.new_tag.eligibility != "pending_validation")):
+                retired[item.hmi_var_id].add(item.old_tag.hmi_channel_path or item.old_tag.symbolic_path)
+        items = [replace(i, cleanup_mode="review_only", execution_tier="require_confirm",
+                         reason="共享变量仍有存活、未核实或未经授权的通道，不能整组删除")
+                 if i.action in (Action.DELETE, Action.VISIBILITY_REVOKED) and len(bound[i.hmi_var_id]) > 1
+                 and retired[i.hmi_var_id] != bound[i.hmi_var_id] else i for i in items]
     plan = SyncPlan(run_id=run_id, binding_id=binding_id, policy=policy, items=items)
     # Unified planning supplies its unbound ObjData names and explicit user
     # rules after the inventory join. Avoid allocating a preliminary alias.

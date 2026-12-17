@@ -77,7 +77,11 @@ def check_selection(family, device, path, alias, locked, reviewed_path=""):
 
 
 def check_online_budget(platform, items, *, engine_sha256=None, capabilities=None):
-    """A long Pro name needs a live capability before dispatch. Previews need no installation."""
+    """Long names follow the pinned live engine's capability, including compatible older builds.
+
+    The packaged DLL is an installation check only. It cannot attest the running
+    editor. The caller pins the capability receipt to the same editor generation.
+    """
     mode = {"mcgs_pro": "offline_mcp", "mcgs_stu": "offline_mcs"}[platform]
     longest = max((len((item["var_name"] if isinstance(item, dict) else item.hmi_var_name)
                        .encode("utf-16-le")) for item in items), default=0)
@@ -86,6 +90,12 @@ def check_online_budget(platform, items, *, engine_sha256=None, capabilities=Non
                          f"本批最长 {longest} 字节，请关闭工程后使用离线模式 {mode} 保留原名")
     if platform == "mcgs_pro" and longest > 62:
         if capabilities is not None:
+            if engine_sha256 is not None and (
+                    not isinstance(engine_sha256, str) or len(engine_sha256) != 64
+                    or any(ch not in "0123456789abcdef" for ch in engine_sha256)
+                    or not isinstance(capabilities, dict)
+                    or capabilities.get("engine_sha256", engine_sha256) != engine_sha256):
+                raise ValueError(PRO_LEGACY_REASON)
             features = capabilities.get("features", capabilities) if isinstance(capabilities, dict) else {}
             name = "pro-s7plus-name-512/v1"
             feature = features.get(name) if isinstance(features, dict) else None

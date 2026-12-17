@@ -10,10 +10,11 @@ import subprocess
 import tempfile
 
 from mcs_device_s7plus import (
-    AGLINK_HEADER, CodecError, S7PlusChannel, S7PlusSelection, SymbolTree,
+    AGLINK_HEADER, CodecError, S7PlusChannel, S7PlusSelection, SymbolTree, checked_cpu_rename,
     TlvContainer, checked_archive, check_tlv_ids, plc_roots, select_root, selection_cpu, apply_saved_aliases,
+    root_catalog, manifest_cpu_selector,
 )
-from s7plus_aglink import TIA_PROJECT, create_cache, sha256, stage_driver, storage_files
+from s7plus_aglink import TIA_PROJECT, create_cache, sha256, stage_driver
 
 PROBES = Path(__file__).resolve().with_name("s7plus_probes")
 STU_SOURCES = PROBES.parents[2] / "assets" / "stu-native" / "src"
@@ -89,37 +90,46 @@ def _execute(args: list[str], cwd: Path, log: Path, timeout: float, *, metadata=
 
 
 def _read_receipt(receipt_path: Path, tia_project: Path | None, cache_path: Path | None) -> tuple[Path, dict]:
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+    from hashlib import sha256 as digest
+    from s7plus_aglink import normalized_files, project_files, validate_success
+
+    def unique_keys(pairs):
+        obj = dict(pairs)
+        if len(pairs) != len(obj):
+            raise ValueError("Duplicate AGLink receipt fields")
+        return obj
+
+    raw = receipt_path.read_bytes()
+    try:
+        receipt = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_keys)
+        validate_success(receipt)
+    except ValueError as exc:
+        raise CodecError(str(exc)) from exc
     item = receipt["cache"]
     file = Path(item["file"])
     if not file.is_absolute():
         file = receipt_path.parent / file
     if not file.is_file() or sha256(file) != item["sha256"] or file.stat().st_size != item["bytes"]:
         raise CodecError("AGLINK cache bytes differ from its receipt")
+    with file.open("rb") as stream:
+        if stream.read(len(AGLINK_HEADER)) != AGLINK_HEADER:
+            raise CodecError("Invalid AGLINK signature")
     if cache_path is not None and sha256(cache_path) != item["sha256"]:
         raise CodecError("explicit AGLINK cache differs from the receipt cache")
-    source = str(tia_project) if tia_project is not None else receipt.get("source", receipt.get("archive"))
-    matched_source = False
     if tia_project is not None:
-        source_digest = receipt.get("source_sha256", receipt.get("archive_sha256"))
-        if sha256(tia_project) != source_digest:
+        if (tia_project.suffix.casefold() != Path(receipt["source"]).suffix.casefold()
+                or sha256(tia_project) != receipt["source_sha256"]):
             raise CodecError("cache receipt identifies a different TIA metadata/archive SHA")
-        if not tia_project.suffix.casefold().startswith(".zap"):
-            tracked = {key.replace("\\", "/"): value for key, value in receipt["staged_project_pre_post_sha256"].items()}
-            components = {p.relative_to(tia_project.parent).as_posix() for p in storage_files(tia_project.parent)}
-            components.update(k for k in tracked if re.fullmatch(r"System/PEData[^/]*\.(?:plf|idx)", k, re.I))
-            for component in components:
-                if not (tia_project.parent / component).is_file() or sha256(tia_project.parent / component) != tracked.get(component):
-                    raise CodecError(f"cache receipt identifies a different TIA component: {component}")
-        matched_source = True
+        if normalized_files(project_files(tia_project)) != normalized_files(receipt["project_files_sha256"]):
+            raise CodecError("cache receipt identifies a different TIA component or marker")
     return (cache_path or file), {
         "cache_receipt": str(receipt_path),
-        "cache_receipt_sha256": sha256(receipt_path),
-        "cache_source": source,
-        "cache_source_sha256": receipt.get("source_sha256", receipt.get("archive_sha256")),
-        "cache_snapshot_matched": matched_source,
-        "cache_mode": item.get("mode", "receipt"),
-        "staged_project_pre_post_sha256": receipt.get("staged_project_pre_post_sha256", {}),
+        "cache_receipt_sha256": digest(raw).hexdigest(),
+        "cache_source": str(tia_project) if tia_project is not None else receipt["source"],
+        "cache_source_sha256": receipt["source_sha256"],
+        "cache_snapshot_matched": tia_project is not None,
+        "cache_mode": item["mode"],
+        "staged_project_pre_post_sha256": receipt["staged_project_pre_post_sha256"],
         "cache_sha256": item["sha256"],
     }
 
@@ -128,6 +138,7 @@ def prepare_selection(
     *, wd_raw: bytes, work_dir: Path, tia_project: Path | None = None, aglink_cache: Path | None = None,
     cache_receipt: Path | None = None, driver_dir: Path | None = None, tia_plc: str | None = None,
     timeout: int = 60, project_family: str = "Stu", selector=None, manifest=None,
+    approved_cpu_rename=None,
 ) -> S7PlusSelection:
     """Read detached G2 outputs while keeping editor, active project and PLC untouched."""
     archive = checked_archive(wd_raw, project_family=project_family).select(selector=selector)
@@ -194,11 +205,23 @@ def prepare_selection(
     check_tlv_ids(container, (3,))
     tree = SymbolTree.parse(container.get(3).payload)
     declared = (manifest or {}).get("plc") or {}
-    requested = tia_plc or (default if len(plc_roots(tree)) > 1 and not declared else None)
+    requested = manifest_cpu_selector(declared, tia_plc)
+    if not requested and len(plc_roots(tree)) > 1:
+        requested = default
     plc_name = selection_cpu(S7PlusSelection(cache, tree, ()), manifest, requested)
-    selected = select_root(tree, plc_name)
-    allow_rename = bool(tia_plc or declared)
-    prefixes = apply_saved_aliases(owner, tree, plc_name, allow_rename=allow_rename)
+    allow_rename = checked_cpu_rename(owner, cache, approved_cpu_rename, tree)
+    if allow_rename:
+        # Check the saved cache independently of the editable display tree.
+        prior, inner = out / "rename-before.aglink", out / "rename-before.bin"
+        prior.write_bytes(owner.cache)
+        _execute([str(tree_exe), str(run_dir), str(prior), str(inner), "0"],
+                 run_dir, out / "rename_before.log", timeout)
+        from mcs_device_s7plus import _cpu_shapes
+        saved = SymbolTree.parse(TlvContainer.parse(inner.read_bytes()).get(3).payload)
+        if (_cpu_shapes(saved) != _cpu_shapes(owner.tree) or prior.read_bytes() != owner.cache
+                or staged_cache.read_bytes() != cache):
+            raise CodecError("CPU rename saved tree disagrees with the independently decoded cache")
+        evidence["approved_cpu_rename"] = dict(approved_cpu_rename)
     if project_family == "Pro":
         from pro_s7plus_payload import align_tree
         if owner.project_list and not owner.project_list[0].name:
@@ -209,14 +232,18 @@ def prepare_selection(
                      run_dir, out / "saved_tree.log", timeout)
             align_tree(owner, SymbolTree.parse(TlvContainer.parse(inner.read_bytes()).get(3).payload))
             owner.verify_channels(device.channels)
-        tree = align_tree(owner, tree, prefixes, cpu=plc_name, allow_rename=allow_rename, retired=set())
+        prefixes = {}
+        tree = align_tree(owner, tree, prefixes, cpu=plc_name, allow_rename=allow_rename,
+                          retired=set(), manifest=manifest)
+    else:
+        prefixes = apply_saved_aliases(owner, tree, plc_name, allow_rename=allow_rename)
+    selected = select_root(tree, plc_name)
     evidence["projected_prefixes"] = prefixes
     container.set_payload(3, tree.encode())
     adjusted = out / "inner_with_baseline_alias.bin"
     adjusted.write_bytes(container.encode())
 
-    query_paths = [".".join(parts) for parts, typ, _ in tree.iter_members()
-                   if typ is not None and parts[0] == selected.name]
+    query_paths = list(root_catalog(tree, plc_name)[0])
     if len(query_paths) != len(set(query_paths)) or any("\n" in path or "\r" in path for path in query_paths):
         raise CodecError("decoded native tree contains duplicate or unsafe query names")
     query = out / "query_paths.txt"

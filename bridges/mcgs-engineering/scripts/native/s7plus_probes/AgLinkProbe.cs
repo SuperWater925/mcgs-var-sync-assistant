@@ -65,7 +65,8 @@ internal static class AgLinkProbe
 
         string input = Path.GetFullPath(args[2]);
         string output = Path.GetFullPath(args[3]);
-        if (!File.Exists(input) || File.Exists(output) || !SetDllDirectory(Path.GetFullPath(args[1])))
+        if (!File.Exists(input) || File.Exists(output) || Directory.Exists(output) ||
+            !SetDllDirectory(Path.GetFullPath(args[1])))
             throw new IOException("Input/DLL directory missing or output exists.");
 
         IntPtr root;
@@ -77,28 +78,32 @@ internal static class AgLinkProbe
             status = AGL_Symbolic_LoadTIAProjectSymbols(AnsiPath(input), out root, options);
         else
             status = AGL_Symbolic_LoadAGLinkSymbolsFromFile(AnsiPath(input), out root);
-        Console.WriteLine("load=0x{0:X8} root_nonnull={1} name={2}", status, root != IntPtr.Zero, StatusName(status));
-        if (status != 0 || root == IntPtr.Zero)
-            return 3;
-
         try
         {
+            Console.WriteLine("load=0x{0:X8} root_nonnull={1} name={2}", status, root != IntPtr.Zero, StatusName(status));
+            if (status != 0 || root == IntPtr.Zero)
+                return 3;
             uint children;
             uint childStatus = AGL_Symbolic_GetChildCount(root, out children);
             Console.WriteLine("child_count=0x{0:X8} count={1}", childStatus, children);
+            if (childStatus != 0 || children == 0 || File.Exists(output) || Directory.Exists(output))
+                return 4;
             Environment.CurrentDirectory = Path.GetDirectoryName(output);
             uint saveStatus = AGL_Symbolic_SaveAGLinkSymbolsToFile(root, AnsiPath(output));
             FileInfo saveFile = new FileInfo(output);
             Console.WriteLine("save=0x{0:X8} output_exists={1} output_bytes={2}",
                 saveStatus, saveFile.Exists, saveFile.Exists ? saveFile.Length : 0);
-            if (childStatus != 0 || children == 0 || saveStatus != 0 || !saveFile.Exists || saveFile.Length == 0)
+            if (saveStatus != 0 || !saveFile.Exists || saveFile.Length == 0)
                 return 4;
         }
         finally
         {
-            uint freed = AGL_Symbolic_FreeHandle(root);
-            Console.WriteLine("free=0x{0:X8}", freed);
-            if (freed != 0) throw new InvalidDataException("AGLink cache release failed");
+            if (root != IntPtr.Zero)
+            {
+                uint freed = AGL_Symbolic_FreeHandle(root);
+                Console.WriteLine("free=0x{0:X8}", freed);
+                if (freed != 0) throw new InvalidDataException("AGLink cache release failed");
+            }
         }
         return 0;
     }

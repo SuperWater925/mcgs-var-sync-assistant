@@ -101,6 +101,8 @@ def _not_open(open_projects):
 
 
 def _message(source, *, diagnostic=False, tia_code=None, open_projects=None):
+    if isinstance(source, dict):
+        source = json.dumps(source, ensure_ascii=False, default=str)
     text = _ANSI.sub("", _text(source)).strip("\ufeff \t\r\n")
     if not text and not tia_code:
         return _GENERIC
@@ -127,6 +129,18 @@ def _message(source, *, diagnostic=False, tia_code=None, open_projects=None):
         text = exception[1] if exception else tail
         diagnostic = True
     line = re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", text).strip()
+    legacy = _TIA_LEGACY.fullmatch(line)
+    if legacy and not tia_code:
+        tia_code, line = legacy[1], legacy[2] or ""
+    if tia_code == "PROJECT_NOT_OPEN":
+        return _not_open(open_projects)
+    if tia_code in _TIA_HINTS:
+        return _TIA_HINTS[tia_code]
+    if tia_code in _TIA_DETAIL:
+        detail = _summary(line, exception) if line else "请查看引擎日志。"
+        return f"{_TIA_DETAIL[tia_code]}（{tia_code}: {detail}）"
+    if tia_code:
+        return f"博图采集失败（{tia_code}），{_summary(line, exception)}"
     if "Expected exactly one Pro CDevDll S7Plus device" in line or "Select exactly one matching Pro device" in line:
         return "无法唯一确定 McgsPro 设备。请重新查找设备，核对设备名和所在窗口，选择要同步的 S7Plus 设备。"
     if "Uninitialized Pro S7Plus device" in line or "Expected the framed Pro G2" in line:
@@ -148,19 +162,12 @@ def _message(source, *, diagnostic=False, tia_code=None, open_projects=None):
                 + ("执行结果待核实，请核对原请求，禁止重放。" if "禁止重放" in line else ""))
     # Existing sync_runs and watch events contain the old collector text.
     # Translate on read too, without rewriting historical records.
-    legacy = _TIA_LEGACY.fullmatch(line)
     if line == "审批前像会话、保存状态或实时库目录不完整":
         return "未能核实 McgsStu 的保存状态或当前快照，请先保存工程，再点击“仅对比查看”刷新后同步。"
     mismatch = re.search(r"existing S7Plus channel binding '([^'\\/]{1,256})' has a different object ID", line)
     if mismatch:
         return (f"McgsStu 通道绑定与实时库的变量编号不一致（{mismatch[1]}）。"
                 "已停止同步，请勿重复写入，请先核对上一次同步前的独立备份。")
-    if legacy and not tia_code:
-        tia_code, line = legacy[1], legacy[2] or ""
-    if tia_code == "PROJECT_NOT_OPEN":
-        return _not_open(open_projects)
-    if tia_code in _TIA_HINTS:
-        return _TIA_HINTS[tia_code]
     if (re.match(r"^PROJECT_UNSAVED(?:[:：]|$)", line) or
             line == "An unsaved project cannot supply a stable export."):
         return _TIA_HINTS["PROJECT_UNSAVED"]
@@ -182,18 +189,32 @@ def _message(source, *, diagnostic=False, tia_code=None, open_projects=None):
     if re.search(r"inconsistent blocks and PLC data types|"
                  r"(?:TIA|PLC|block|UDT|project).{0,80}(?:not (?:been )?compiled|must be compiled)", line, re.I):
         return _COMPILE
-    if tia_code in _TIA_DETAIL:
-        detail = _summary(line, exception) if line else "请查看引擎日志。"
-        return f"{_TIA_DETAIL[tia_code]}（{tia_code}: {detail}）"
-    if tia_code:
-        return f"博图采集失败（{tia_code}），{_summary(line, exception)}"
     if diagnostic:
         return _summary(line, exception)
     return line or _GENERIC
 
 
+class TiaCollectorError(RuntimeError):
+    """Carry the trusted collector code through scan, ledger and IPC boundaries."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.error_code = code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else None
+
+
 def user_message(exc_or_str) -> str:
     """Return an idempotent one-line message, preserving local validation wording."""
+    if isinstance(exc_or_str, TiaCollectorError):
+        return str(exc_or_str)
+    if isinstance(exc_or_str, (str, RuntimeError, ValueError)):
+        rendered = str(exc_or_str)
+        # SQLite stores the rendered line. Do not reinterpret paths or diagnostic
+        # details inside a message already produced from a structured response.
+        if ((rendered.startswith("博图块") and "尚未编译（不一致状态）" in rendered)
+                or rendered.startswith("未检测到博图已打开该工程。当前博图实际打开的是：")
+                or rendered.startswith("博图采集失败（")
+                or any(rendered.startswith(f"{title}（{code}: ") for code, title in _TIA_DETAIL.items())):
+            return rendered
     if isinstance(exc_or_str, subprocess.TimeoutExpired):
         if "aglink" in str(exc_or_str.cmd).lower():
             return _AGLINK_TIMEOUT

@@ -174,7 +174,9 @@ class PipeTests(unittest.TestCase):
                        sha256=hashlib.sha256(xml.read_bytes()).hexdigest())
             disk = dict(ok=True, schema=SCHEMA, command=command, cpu_name=binding.plc_cpu, raw_root=str(root),
                         project=dict(path=str(self.project), is_modified=False), access_mode="attach",
-                        cache_index={"tag_tables/" + xml.name: row}, capture={"saved_revision_stable": True})
+                        cache_index={"tag_tables/" + xml.name: row}, capture={
+                            "saved_revision_stable": True, "complete": True,
+                            "preview_only": False, "save_state_known": True})
             (root / "collector_receipt.json").write_text(json.dumps(disk), "utf-8")
             if len(calls) == 5:
                 disk["cpu_name"] = "mismatched"

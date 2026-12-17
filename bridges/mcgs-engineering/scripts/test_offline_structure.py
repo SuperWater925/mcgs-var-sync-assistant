@@ -1,4 +1,5 @@
 """Offline structural edit regressions on both unmodified native factory families."""
+from test_factory_data import requires_templates
 import copy
 import json
 import struct
@@ -33,6 +34,7 @@ def controls(data):
 
 
 class OfflineStructureTests(unittest.TestCase):
+    @requires_templates('Stu', 'Pro')
     def test_variable_array_uses_original_naming_and_existing_scalar_layout(self):
         for family in ("Stu", "Pro"):
             with self.subTest(family=family):
@@ -64,6 +66,7 @@ class OfflineStructureTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         m.edit_data(copy.deepcopy(created), {"variable_arrays": [bad]})
 
+    @requires_templates('Pro')
     def test_native_pro_window_click_and_common_slot_share_the_same_framed_trailer(self):
         from mcs_window_archive import WindowArchive, WindowSettings
         from 窗口事件归档 import 窗口事件, 读取公共窗口槽
@@ -119,6 +122,7 @@ class OfflineStructureTests(unittest.TestCase):
         self.assertNotIn('click_event_source', fresh_page)
         self.assertEqual(fresh_page['common_page'], inspected['common_page'])
 
+    @requires_templates('Pro')
     def test_native_pro_window_click_add_remove_and_private_framing(self):
         data = project('Pro')
         source = 'UnboundScalar = 23'
@@ -138,6 +142,7 @@ class OfflineStructureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'dispatch list'):
             m.edit_data(copy.deepcopy(created), {'pages': [{'id': 2, 'events': event_spec}]})
 
+    @requires_templates('Stu')
     def test_native_stu_window_click_preserves_the_three_public_window_slots(self):
         from mcs_button_control import ByteArray
         from mcs_window_archive import Reader, WindowArchive, WindowSettings
@@ -227,6 +232,7 @@ class OfflineStructureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unprotected window settings'):
             m.edit_data(copy.deepcopy(native), {'add_pages': [{'template_page_id': page_id, 'name': 'FreshStu'}]})
 
+    @requires_templates('Stu', 'Pro')
     def test_native_window_mouse_down_preserves_argument_arrays_and_shared_click_declaration(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -318,6 +324,7 @@ class OfflineStructureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unprotected window settings'):
             m.edit_data(copy.deepcopy(data), {'pages': [change]})
 
+    @requires_templates('Stu', 'Pro')
     def test_native_ellipse_and_bitmap_group_geometry_preserve_their_class_body(self):
         from mcs_window_archive import WindowArchive, write_cstring
         from 原生界面样式 import CommonEnvelope
@@ -358,6 +365,7 @@ class OfflineStructureTests(unittest.TestCase):
                            'destination': [], 'insert_at': 1}
                 self.assertEqual(m.edit_data(moved, {'pages': [{'id': 1, 'group_operations': [reverse]}]}), data)
 
+    @requires_templates('Pro')
     def test_existing_native_rectangle_click_preserves_metadata_and_clears_its_cache(self):
         from mcs_window_archive import WindowArchive, write_count
         from 原生界面样式 import CommonEnvelope, GenericMetadata
@@ -402,6 +410,7 @@ class OfflineStructureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'preimage differs'):
             m.edit_data(copy.deepcopy(data), {'pages': [{'id': page['iID'], 'controls': [spec]}]})
 
+    @requires_templates('Stu', 'Pro')
     def test_native_label_and_multi_state_button_click_requires_both_fingerprints(self):
         from control_patch import at_path, replace_path
         from mcs_button_control import ByteArray, CString
@@ -481,6 +490,7 @@ class OfflineStructureTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'argument arrays'):
                         m.control_click_event(raw.to_record())
 
+    @requires_templates('Stu', 'Pro')
     def test_native_history_range_and_visibility_preserve_source_and_every_other_field(self):
         from mcs_window_archive import WindowArchive, write_count, write_cstring
         from 原生界面样式 import CommonEnvelope
@@ -561,6 +571,7 @@ class OfflineStructureTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         m.edit_data(copy.deepcopy(data), visibility_spec(mutations, before))
 
+    @requires_templates('Stu')
     def test_native_history_x_length_edits_only_its_dword_with_original_unit_bounds(self):
         from mcs_window_archive import WindowArchive, write_count, write_cstring
         from 原生界面样式 import CommonEnvelope
@@ -624,6 +635,7 @@ class OfflineStructureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 edit_length(template, 7)
 
+    @requires_templates('Stu', 'Pro')
     def test_native_default_data_group_can_be_added_without_inheriting_a_scalar(self):
         for family in ("Stu", "Pro"):
             with self.subTest(family=family):
@@ -658,6 +670,7 @@ class OfflineStructureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Duplicate variable"):
                     m.edit_data(changed, {"add_variables": [{"name": "emptygroup", "type": "group"}]})
 
+    @requires_templates('Stu', 'Pro')
     def test_delete_default_empty_data_group_preserves_other_groups_and_rejects_conflicts(self):
         for family in ("Stu", "Pro"):
             with self.subTest(family=family):
@@ -692,6 +705,7 @@ class OfflineStructureTests(unittest.TestCase):
                 all_removed = m.edit_data(output, {"delete_data_groups":[{key:keep[key] for key in ("id", "name")}]})
                 self.assertEqual(all_removed, original)
 
+    @requires_templates('Stu', 'Pro')
     def test_data_group_members_uses_existing_scalars_and_rejects_actual_dependencies(self):
         for family in ("Stu", "Pro"):
             with self.subTest(family=family):
@@ -732,6 +746,7 @@ class OfflineStructureTests(unittest.TestCase):
                 removed = m.edit_data(after, {"data_group_members":dict(operation, before=desired, after=[])})
                 self.assertEqual(native.archive(m.system(removed, "ObjData")["lbContext"]), before)
 
+    @requires_templates('Pro')
     def test_first_pro_empty_group_preserves_native_encoding_on_each_side_of_cutoff(self):
         data = m.edit_data(project("Pro"), {"add_variables":[{"name":"SoleGroup", "type":"group"}]})
         slot = m.system(data, "ObjData")
@@ -767,6 +782,7 @@ class OfflineStructureTests(unittest.TestCase):
         cleared = m.edit_data(linked, {"data_group_members":dict(change,before=[member],after=[])})
         self.assertEqual(native.archive(m.system(cleared, "ObjData")["lbContext"]), original)
 
+    @requires_templates('Stu')
     def test_stu_empty_group_directory_can_store_its_first_named_member(self):
         data = m.edit_data(project("Stu"), {"add_variables":[
             {"name":"GroupA", "type":"group"}, {"name":"GroupB", "type":"group"}]})
@@ -785,6 +801,7 @@ class OfflineStructureTests(unittest.TestCase):
         inverse = m.edit_data(linked, {"data_group_members":dict(plan, before=[wanted], after=[])})
         self.assertEqual(m.f.archive(m.system(inverse, "ObjData")["lbContext"]), original)
 
+    @requires_templates('Stu', 'Pro')
     def test_existing_data_group_reorder_preserves_archive_outside_selected_span(self):
         for family in ("Stu", "Pro"):
             with self.subTest(family=family):
@@ -833,6 +850,7 @@ class OfflineStructureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "empty alarm and auxiliary"):
                     m.edit_data(data, {"data_group_orders": [reorder]})
 
+    @requires_templates('Pro')
     def test_bounded_edit_and_structure_share_one_candidate_transaction(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -865,6 +883,7 @@ class OfflineStructureTests(unittest.TestCase):
             self.assertEqual(result['bounded_batch'], {'step_count':1, 'fields':1})
             self.assertEqual(m.sha(source), baseline)
 
+    @requires_templates('Stu')
     def test_binding_assertions_and_reference_aware_rename(self):
         for family in ('Stu', 'Pro'):
             data = project(family)
@@ -883,6 +902,7 @@ class OfflineStructureTests(unittest.TestCase):
             m.edit_data(data,edit({'name':'OtherEntry'}))
             self.assertEqual(controls(data)[-1]['name'],'OtherEntry')
 
+    @requires_templates('Stu', 'Pro')
     def test_variable_rename_updates_only_exact_input_bindings(self):
         from mcs_input_text import InputRecord
         from mcs_window_archive import WindowArchive
@@ -940,6 +960,7 @@ class OfflineStructureTests(unittest.TestCase):
                     new_body.expression_cache=old_body.expression_cache
                     self.assertEqual(new_body.to_bytes(),old_body.to_bytes())
 
+    @requires_templates('Stu')
     def test_page_dimensions_main_retarget_and_scalar_rename(self):
         for family in ('Stu','Pro'):
             data = project(family)
@@ -958,6 +979,7 @@ class OfflineStructureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.edit_data(data,{'pages':[{'id':2,'width':None}]})
 
+    @requires_templates('Stu')
     def test_create_and_initial_edits(self):
         for family in ('Stu','Pro'):
             spec={'pages':[{'name':'Main','width':740,'height':420}],
@@ -972,6 +994,7 @@ class OfflineStructureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.create_data({**spec,'edits':{'source_sha256':'unused'}},family)
 
+    @requires_templates('Stu')
     def test_group_geometry_roundtrip_and_references(self):
         for family in ('Stu', 'Pro'):
             data = project(family)
@@ -988,6 +1011,7 @@ class OfflineStructureTests(unittest.TestCase):
                 'action':'ungroup','member':selector(controls(data)[0])}]}]})
             self.assertEqual(data['WndUser']['rows'][0]['lbObjects'],before)
 
+    @requires_templates('Pro')
     def test_group_factory_and_page_background(self):
         group = {'type':'group','name':'Panel','bounds':[10,20,110,220],
                  'children':[{**rect('Child'),'bounds':[1000,1000,5000,5000]}]}
@@ -1001,6 +1025,7 @@ class OfflineStructureTests(unittest.TestCase):
             props=m.WindowSettings.parse(m.f.window(m.f.archive(row['lbObjects']))[2],identity=(1,'Main'))
             self.assertEqual(props.field('background').value,0x123456)
 
+    @requires_templates('Stu')
     def test_native_group_children(self):
         from control_factory import GroupArchive, CommonEnvelope, record
         for family in ('Stu','Pro'):
@@ -1026,6 +1051,7 @@ class OfflineStructureTests(unittest.TestCase):
             self.assertEqual(result.children[1].payload,records[-1][1])
             self.assertEqual(result.tail,b'kept')
 
+    @requires_templates('Stu', 'Pro')
     def test_original_indexes_and_insertion_point(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -1038,6 +1064,7 @@ class OfflineStructureTests(unittest.TestCase):
                 self.assertEqual([r['name'] for r in after], ['Last', 'Inserted', 'First'])
                 self.assertEqual([after[0]['sha256'], after[2]['sha256']], [before[2]['sha256'], before[0]['sha256']])
 
+    @requires_templates('Pro')
     def test_control_preimages_and_permutation(self):
         data = project('Pro')
         sel = selector(controls(data)[1])
@@ -1048,6 +1075,7 @@ class OfflineStructureTests(unittest.TestCase):
             with self.subTest(order=order), self.assertRaises(ValueError):
                 m.edit_data(copy.deepcopy(data), {'pages': [{'id': 1, 'remove_controls': [sel], 'control_order': order}]})
 
+    @requires_templates('Stu', 'Pro')
     def test_new_pages_inherit_or_override_the_native_description_in_both_copies(self):
         for family in ('Stu','Pro'):
             with self.subTest(family=family):
@@ -1065,6 +1093,7 @@ class OfflineStructureTests(unittest.TestCase):
                 self.assertTrue(pages[3]['description_mirror_matches'])
                 self.assertEqual(pages[3]['description'],'')
 
+    @requires_templates('Stu', 'Pro')
     def test_page_rename_updates_startup_and_inverse_restores_archive(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -1082,6 +1111,7 @@ class OfflineStructureTests(unittest.TestCase):
                 m.edit_data(data, {'delete_pages': [{'id': 3, 'name': 'SparePage'}]})
                 self.assertEqual(data['WndUser']['rows'], baseline['WndUser']['rows'][:2])
 
+    @requires_templates('Stu', 'Pro')
     def test_main_page_lists_replace_preimages_and_remove_registered_pages(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -1123,6 +1153,7 @@ class OfflineStructureTests(unittest.TestCase):
                 self.assertEqual(m.inspect_data(registered)['main_page_lists'], {'startup':[second],'memory':[]})
                 self.assertEqual([p['iID'] for p in registered['WndUser']['rows']], [second['id']])
 
+    @requires_templates('Stu', 'Pro')
     def test_retarget_public_window_preserves_other_pages_and_rejects_cycles(self):
         def change(host, source, target):
             return {'id':host['id'],'common_page':{'owner_name':host['name'],'source':source,'target':target}}
@@ -1148,6 +1179,7 @@ class OfflineStructureTests(unittest.TestCase):
                 m.edit_data(data, {'pages':[change(host,third,None)]})
                 self.assertEqual(data,original)
 
+    @requires_templates('Stu')
     def test_stu_common_window_layers_follow_every_slot_and_allow_shared_targets(self):
         host, branch, path, sink = [
             {'id': ident, 'name': name}
@@ -1197,6 +1229,7 @@ class OfflineStructureTests(unittest.TestCase):
         ]})
         self.assertEqual(data, baseline)
 
+    @requires_templates('Stu', 'Pro')
     def test_named_consumers_on_another_page(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -1210,6 +1243,7 @@ class OfflineStructureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'already exists'):
                     m.edit_data(data, {'rename_pages': [{'source': {'id': 3, 'name': 'SparePage'}, 'name': 'auxiliarypage'}]})
 
+    @requires_templates('Stu', 'Pro')
     def test_variable_deletion_checks_real_consumers(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -1233,6 +1267,7 @@ class OfflineStructureTests(unittest.TestCase):
                 self.assertEqual(m.inspect_data(data)['variables'], [v for v in before if v != variable])
 
 
+    @requires_templates('Stu')
     def test_stu_history_storage_presets_compare_and_restore_exact_native_preimage(self):
         data = m.edit_data(project("Stu"), {"add_variables":[{"type":"group", "name":"HistoryGroup"}]})
         catalog = m.VariableCatalog(data)
@@ -1260,6 +1295,7 @@ class OfflineStructureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verified project release"):
             m.edit_data(pro, enable)
 
+    @requires_templates('Pro')
     def test_pro_current_history_storage_preset_only_uses_original_disk_fields(self):
         data = m.edit_data(project("Pro"), {"add_variables":[{"type":"group", "name":"HistoryGroup"}]})
         variable_row = m.system(data, "ObjData")
@@ -1283,6 +1319,7 @@ class OfflineStructureTests(unittest.TestCase):
         self.assertEqual(new_group, dict(old_group, prefix=bytes(expected)))
         self.assertEqual(m.edit_data(data, {"data_group_storage":dict(group, before="archive", after="default")}), original)
 
+    @requires_templates('Stu', 'Pro')
     def test_edit_group_archive_settings_preserves_members_flags_and_existing_references(self):
         for family, before, after in (
                 ("Pro", {"period_100ms": 100}, {"period_100ms": 30}),
@@ -1344,6 +1381,7 @@ class OfflineStructureTests(unittest.TestCase):
                     capacity_group, = m.inspect_data(m.edit_data(copy.deepcopy(archived), capacity_only))["data_groups"]
                     self.assertEqual(capacity_group["archive_settings"], {"period_100ms": 1, "capacity_kb": 26000})
 
+    @requires_templates('Stu', 'Pro')
     def test_data_group_members_preserves_timed_storage_and_actual_dependency_guard(self):
         for family in ("Stu", "Pro"):
             with self.subTest(family=family):

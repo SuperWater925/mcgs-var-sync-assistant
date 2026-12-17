@@ -20,6 +20,7 @@ $requirements = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 
 $verifier = Join-Path $PSScriptRoot 'Verify-Bundle.ps1'
 if ($Standalone) {
     if (-not $BridgeStagingDir) { throw '全内置构建需要 -BridgeStagingDir。' }
+    . "$PSScriptRoot\Portable-AllowList.ps1"
 } elseif ($BridgeStagingDir) { throw '仅 -Standalone 模式可以指定 -BridgeStagingDir。' }
 
 function Assert-AppRelease {
@@ -156,9 +157,8 @@ try {
     $payload = Join-Path $work 'payload'
     if ($Standalone) {
         & "$PSScriptRoot\New-StandalonePayload.ps1" -WorkDir $work -DesktopPath $app -BridgeStagingDir $BridgeStagingDir
-        $paths += @(Get-ChildItem -LiteralPath $payload -Recurse -Force -File | ForEach-Object {
-            $_.FullName.Substring($payload.Length + 1).Replace('\','/')
-        })
+        $paths += 'packaging/Portable-AllowList.ps1','packaging/Portable-AllowList.json'
+        $paths += @(Get-PortablePayloadAllowList -DesktopPath $app)
     } else {
         $paths += $appFiles
     }
@@ -173,7 +173,7 @@ try {
             else { Join-Path $root $path }
         $target = Join-Path $stage $path
         $inputFile = Get-Item -LiteralPath $source -Force
-        if ($inputFile.Length -le 0 -and $path -in ($appFiles + $requirements.EngineEntryPoints)) { throw "文件为空 $source" }
+        if ($inputFile.Length -le 0 -and $path -in ($appFiles + $engineSources)) { throw "文件为空 $source" }
         if (Test-RedirectedEntry $inputFile) { throw "拒绝打包链接 $source" }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         [IO.File]::Copy($source, $target, $false)

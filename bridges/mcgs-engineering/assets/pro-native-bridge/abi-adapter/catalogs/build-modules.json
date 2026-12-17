@@ -1,6 +1,6 @@
 {
   "schema": "mcgs-portable-build/v1",
-  "source_manifest_sha256": "85a55e77a45b239b11a45401925c95454b2a31682117620149b37e81a112667f",
+  "source_manifest_sha256": "1a6116c7e56e0a10c333d82e0bab9cd9cbf20ae53176bd8b09e8cc9a2e528d77",
   "reference_modules": {
     "editor": {
       "basename": "McgsSetPro.exe"

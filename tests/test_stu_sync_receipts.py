@@ -417,6 +417,14 @@ class StuSyncReceiptTests(unittest.TestCase):
                 self.assertTrue(self.bridge._uncertain)
                 self.assertEqual(self.process.call_count, 1)
 
+    def test_final_l_write_guard_requires_release_before_import(self):
+        self._pinned()
+        for change in (dict(publish_cache_release_error="busy"), dict(publish_detached_release_error="busy"),
+                       dict(publish_disposition="prepared", publish_detached_released=False)):
+            with self.subTest(change=change), patch.dict(self.preflight[-1], change):
+                with self.assertRaisesRegex(RuntimeError, "未确认释放"):
+                    stu_python._pre_write(self.review, self.preflight, self.project)
+
     def test_write_guard_rechecks_approval_and_precise_catalogs(self):
         self._pinned()
         for index, field, value in ((0, "process_id", 999), (1, "devices", []),

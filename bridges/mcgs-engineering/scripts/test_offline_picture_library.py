@@ -1,4 +1,5 @@
 """Offline picture index lifecycle and typed reference checks."""
+from test_factory_data import requires_templates
 import copy
 import hashlib
 import json
@@ -37,6 +38,7 @@ def named_bitmap(reference, name):
 
 
 class PictureLifecycle(unittest.TestCase):
+    @requires_templates('Stu')
     def test_add_rename_delete(self):
         baseline = fixture()
         data = copy.deepcopy(baseline)
@@ -51,6 +53,7 @@ class PictureLifecycle(unittest.TestCase):
         data['System']['rows'] = [r for r in data['System']['rows'] if r['strName'] != LIST]
         self.assertEqual(data, baseline)
 
+    @requires_templates('Stu', 'Pro')
     def test_add_image_file_bytes(self):
         for filename in ('blank-project-stu.json', 'blank-project.json'):
             path = ROOT / 'assets/pro-3.5-cli/assets' / filename
@@ -69,6 +72,7 @@ class PictureLifecycle(unittest.TestCase):
                 edit_picture_library(data, [{'action': 'add', 'name': 'bad', 'image_hex': '00'}])
             self.assertEqual(before, data)
 
+    @requires_templates('Stu')
     def test_native_bitmap_size_image_and_identical_content_under_distinct_names(self):
         data = fixture()
         complete = raster('BMP', (7, 5))
@@ -81,6 +85,7 @@ class PictureLifecycle(unittest.TestCase):
         self.assertEqual([item.payload for item in resources], [complete, complete])
         self.assertEqual(resources[0].identity.value, resources[1].identity.value)
 
+    @requires_templates('Stu')
     def test_native_bitmap_donor_preserves_record_while_renumbering_blank_library(self):
         data = fixture()
         donor = PictureResource.from_raster('Donor BMP', raster('BMP'))
@@ -96,6 +101,7 @@ class PictureLifecycle(unittest.TestCase):
         self.assertEqual([name.value for name in names], ['Before', 'After'])
         self.assertEqual(resources[1].to_bytes(), after)
 
+    @requires_templates('Pro')
     def test_native_rectangle_vector_adds_one_editable_shape(self):
         path = ROOT / 'assets/pro-3.5-cli/assets/blank-project.json'
         data = json.loads(path.read_text(encoding='utf-8-sig'))
@@ -137,6 +143,7 @@ class PictureLifecycle(unittest.TestCase):
         canonical_payload = q.payload[:99] + struct.pack('<4i', 0, 0, 100, 100) + q.payload[115:]
         self.assertEqual(q.identity.value, hashlib.md5(struct.pack('<4I', 16, q.width, q.height, len(q.payload)) + canonical_payload).hexdigest())
 
+    @requires_templates('Stu', 'Pro')
     def test_native_line_vector_preserves_directed_endpoints_and_archive(self):
         for filename in ('blank-project-stu.json', 'blank-project.json'):
             path = ROOT / 'assets/pro-3.5-cli/assets' / filename
@@ -173,6 +180,7 @@ class PictureLifecycle(unittest.TestCase):
                     edit_picture_library(data, [dict(keys, name='Invalid', bounds=bounds, endpoints=points)])
             self.assertEqual(data, original)
 
+    @requires_templates('Stu')
     def test_typed_refs_and_opaque_use(self):
         data = fixture()
         edit_picture_library(data, [add('Picture1')])
@@ -197,6 +205,7 @@ class PictureLifecycle(unittest.TestCase):
             edit_picture_library(data, [{'action': 'rename', 'name': 'Picture1 changed', 'new_name': 'Next'}])
         self.assertEqual(data, before)
 
+    @requires_templates('Stu')
     def test_static_bitmap_rename_and_one_control_redirect_use_complete_native_names(self):
         data = fixture()
         edit_picture_library(data, [add('Picture2'), add('Picture21', '1' * 32)])
@@ -225,6 +234,7 @@ class PictureLifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'resolve'):
             edit_control(expected, {'bitmap_picture': {'reference': 'Missing'}}, picture_references={'Overview'})
 
+    @requires_templates('Stu', 'Pro')
     def test_static_bitmap_public_project_edit_uses_existing_picture_catalog(self):
         import mcgs_file as project
 
@@ -248,6 +258,7 @@ class PictureLifecycle(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'resolve'):
                     project.edit_data(copy.deepcopy(data), {'pages': [{'id': 1, 'controls': [change]}]})
 
+    @requires_templates('Stu')
     def test_compound_operation_atomic_on_bad_input(self):
         data = fixture()
         before = copy.deepcopy(data)
@@ -267,6 +278,7 @@ class PictureLifecycle(unittest.TestCase):
         with self.assertRaises(ValueError):
             edit_picture_library(data, [{'action': 'delete', 'name': 'Two'}])
 
+    @requires_templates('Stu', 'Pro')
     def test_nonterminal_delete_preserves_identity_and_raster_bytes(self):
         for filename in ('blank-project-stu.json', 'blank-project.json'):
             data = json.loads((ROOT / 'assets/pro-3.5-cli/assets' / filename).read_text(encoding='utf-8-sig'))
@@ -282,6 +294,7 @@ class PictureLifecycle(unittest.TestCase):
             self.assertEqual(identities(), {PREFIX + str(i): before[PREFIX + str(old)]
                                             for i, old in enumerate((0, 2, 3))})
 
+    @requires_templates('Stu', 'Pro')
     def test_nonterminal_delete_accepts_exact_factory_vector_and_checks_full_archive(self):
         for filename in ('blank-project-stu.json', 'blank-project.json'):
             with self.subTest(filename=filename):
@@ -306,6 +319,7 @@ class PictureLifecycle(unittest.TestCase):
                 self.assertEqual(names, ['RectVectorB'])
                 self.assertIn(expected, data['System']['rows'])
 
+    @requires_templates('Stu', 'Pro')
     def test_grouped_factory_shapes_remain_editable_and_move_slots_without_reencoding(self):
         for filename in ('blank-project-stu.json', 'blank-project.json'):
             with self.subTest(filename=filename):
@@ -334,6 +348,7 @@ class PictureLifecycle(unittest.TestCase):
                 edit_picture_library(data, [{'action': 'delete', 'name': 'InitialImageA'}])
                 self.assertIn(dict(survivor, strName=PREFIX + '0'), data['System']['rows'])
 
+    @requires_templates('Stu')
     def test_original_picture_trailer_survives_crossing_the_current_count(self):
         data = fixture()
         edit_picture_library(data, [add(name, str(i) * 32) for i, name in

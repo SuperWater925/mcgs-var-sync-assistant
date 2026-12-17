@@ -16,6 +16,44 @@ def integer(value, low=0, high=0xffffffff):
     return type(value) is int and low <= value <= high
 
 
+def tag_driver(uid):
+    return (isinstance(uid, str) and "\0" not in uid and not any(ord(c) < 32 for c in uid)
+            and PureWindowsPath(uid).suffix.casefold() == ".ui"
+            and re.search(r"s7[ _.-]*(?:plus|\+)", PureWindowsPath(uid).name, re.I) is not None)
+
+
+def mark_status(devices, variables, target, probe):
+    """Resolve the embedded SChlInfo of every leaf, independently of the selected driver."""
+    by_id = {v["native_id"]: v for v in variables.values()}
+    complete = True
+    for row in devices["devices"]:
+        if row.get("owned_child_completes"):
+            continue
+        fields = row["native_fields"]
+        bindings = []
+        if "embedded_record" in fields:
+            slot = fields["embedded_record"]
+            words = bytes.fromhex(slot["scalar_uint32_bytes"])
+            require(len(slot["strings"]) == 4 and len(words) == 16, "Incomplete Pro status binding")
+            bindings.append((slot["strings"][1], struct.unpack_from("<I", words)[0]))
+        for source in (fields, row, probe if row is target and probe is not row else {}):
+            if "status_variable_name" in source or "status_variable_id" in source:
+                bindings.append((source.get("status_variable_name", ""), source.get("status_variable_id")))
+        if not bindings:
+            require(row is target and len(devices["devices"]) == 1, "Incomplete Pro peer status binding")
+            complete = False
+        for name, ident in bindings:
+            require(isinstance(name, str) and integer(ident) and ident == bindings[0][1],
+                    "Inconsistent Pro status binding")
+            if ident == 0xffffffff and not name:
+                continue
+            variable = by_id.get(ident)
+            require(variable and (not name or variables.get(name.casefold()) is variable),
+                    "Pro status binding differs from the variable catalog")
+            variable["is_system"] = True
+    return complete
+
+
 def data_records(data):
     rows = data.get("records")
     require(data.get("module_id") == 2 and isinstance(rows, list)
@@ -56,7 +94,7 @@ def target_device(catalog, device, identity=None):
         if ((not device or device.casefold() in (name.casefold(), "/".join(path).casefold()))
                 and (identity is None or key == (tuple(p.casefold() for p in identity["path"]),
                                                 identity["uid"].casefold()))
-                and re.search(r"s7[ _.-]*(?:plus|\+).*\.ui$", PureWindowsPath(actual["uid"]).name, re.I)):
+                and tag_driver(uid)):
             matches.append((row, actual))
         else:
             others.append((path, fields, row.get("channels")))
@@ -96,6 +134,10 @@ def channels(row, typed, variables):
                  == (ident, item["var_type"])), f"Invalid Pro ObjData binding for {tag}")
         result[tag] = {k: item[k] for k in (
             "vector_index", "ch_index", "scalar_index", "var_name", "var_id", "var_type", "data_type", "rw_dir")}
+        if "project_key" in item:
+            require(isinstance(item["project_key"], str) and item["project_key"].strip(),
+                    "Missing native Pro scalar project key")
+            result[tag]["project_key"] = item["project_key"]
     return result
 
 
@@ -106,8 +148,17 @@ class Catalog:
     fields: dict
     channels: dict
     variables: dict
+    store: dict | None = None
+    status_complete: bool = True
 
     def check(self, after, plan):
+        require(self.status_complete == after.status_complete, "Pro status coverage changed")
+        if self.store is not None:
+            require(after.store and all(self.store[key] == after.store[key] for key in
+                    ("uid", "file_version", "image_sha256")), "Pro STORE driver identity changed")
+        require({k: v for k, v in self.variables.items() if v.get("is_system")} ==
+                {k: v for k, v in after.variables.items() if v.get("is_system")},
+                "Protected Pro status objects changed")
         require(self.target == after.target and self.peers == after.peers, "Pro device identity or peer changed")
         for key in self.fields.keys() | after.fields.keys():
             if key not in ("records", "driver_configuration_blob_hex"):
@@ -132,7 +183,7 @@ class Catalog:
             actual = after.channels[tag]
             require(actual["var_type"] == planned["native_type"]
                     and all(actual[key] == planned[key] for key in ("data_type", "rw_dir", "var_name"))
-                    and all(actual[key] == planned[key] for key in ("var_id", "ch_index") if key in planned),
+                    and all(actual.get(key) == planned[key] for key in ("var_id", "ch_index", "project_key") if key in planned),
                     f"Pro channel readback differs from plan: {tag}")
         return {"readback_ok": True, "channel_count": len(after.channels), "variable_count": len(after.variables),
                 "bound_channels": sum(bool(row["var_name"]) for row in after.channels.values())}

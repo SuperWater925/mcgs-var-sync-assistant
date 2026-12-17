@@ -9,7 +9,7 @@ import sqlite3
 import threading
 
 from engine.ir.models import BindingConfig, CanonicalTagIR, SyncPlan, encode, utc_now
-from .errors import user_message
+from .errors import TiaCollectorError, user_message
 from .execution import evidence, public_evidence
 
 SCHEMA = """
@@ -88,10 +88,10 @@ class RegistryDB:
                 "project_bindings": {"hmi_mode": "TEXT NOT NULL DEFAULT 'auto'",
                                      "hmi_options_json": "TEXT NOT NULL DEFAULT '{}'",
                                      "hmi_driver": "TEXT NOT NULL DEFAULT 'auto'"},
-                "sync_runs": {"raw_root": "TEXT", "scan_context_json": "TEXT",
+                "sync_runs": {"error_code": "TEXT", "raw_root": "TEXT", "scan_context_json": "TEXT",
                               "resolved_cpu": "TEXT NOT NULL DEFAULT ''", "evidence_json": "TEXT"},
                 "backups": {"bak_sha256": "TEXT", "published_sha256": "TEXT", "execution_mode": "TEXT",
-                            "connection_sha256": "TEXT"},
+                            "connection_sha256": "TEXT", "investigation_only": "INTEGER NOT NULL DEFAULT 0"},
                 "ui_events": {"evidence_json": "TEXT"},
             }.items():
                 columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -100,6 +100,12 @@ class RegistryDB:
                 for name, definition in additions.items():
                     if name not in columns:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            # Legacy failed publications were only marked archived. A missing
+            # publication digest cannot establish a committed rollback source.
+            conn.execute("""UPDATE backups SET investigation_only=1 WHERE execution_mode='archived'
+                            AND (COALESCE(published_sha256,'')='' OR EXISTS (
+                                SELECT 1 FROM sync_runs r WHERE r.backup_id=backups.backup_id
+                                AND r.binding_id=backups.binding_id AND r.status='failed'))""")
             # An old watch never authorized a production write. Archive the
             # previous identities in place, retaining the audit history.
             for row in conn.execute(f"SELECT binding_id, name, auto_watch_enabled FROM project_bindings WHERE {legacy}").fetchall():
@@ -241,6 +247,18 @@ class RegistryDB:
                 conn.executemany("DELETE FROM pending_aliases WHERE binding_id=? AND normalized_key=?",
                                  ((binding_id, key) for key in consumed))
 
+    def migrate_program_keys(self, binding_id, moves):
+        """Atomically re-key only the exact mappings observed before the scan."""
+        with self.transaction() as conn:
+            snapshot = self.list_mappings(binding_id)
+            actual = {t.normalized_key: t for t in snapshot}
+            for old, new in moves:
+                if (actual.get(old.normalized_key) != old or new.normalized_key in actual
+                        or new.normalized_key in snapshot.pending_aliases):
+                    raise ValueError("程序实例迁移与现有映射冲突，请重新扫描")
+                self.delete_mapping(binding_id, old.canonical_key)
+                self.save_mappings(binding_id, [new])
+
     def delete_mapping(self, binding_id, key):
         with self.transaction() as conn:
             conn.execute("DELETE FROM tag_mappings WHERE binding_id=? AND normalized_key=?",
@@ -322,6 +340,21 @@ class RegistryDB:
         if set(json.loads(row["applied_json"])) != applied_ids:
             raise ValueError("已有其他客户端提交，需刷新计划")
 
+    # Advance only when a previous plan lacks proof required by the current
+    # executor. Never backfill this marker while upgrading an existing ledger.
+    # v1 could authorize cross-station, renamed-table or replay-only deletions.
+    PLAN_SAFETY_VERSION = 2
+
+    @classmethod
+    def require_safe_plan(cls, row):
+        context = row["context"]
+        version = context.get("plan_safety_version")
+        plan = row["plan"]
+        if (type(version) is not int or version != cls.PLAN_SAFETY_VERSION
+                or context.get("partial_export") is not False or context.get("preview_only") is not False
+                or not plan or plan.run_id != row["run_id"] or plan.binding_id != row["binding_id"]):
+            raise ValueError("扫描计划缺少当前版本的完整性与通道归属证据，请重新扫描")
+
     def save_plan(self, plan: SyncPlan, status, snapshot_sha256, *, raw_root=None, context=None, resolved_cpu=""):
         with self.transaction() as conn:
             self.assert_current(plan.binding_id, plan.run_id)
@@ -333,8 +366,10 @@ class RegistryDB:
 
     def fail_run(self, binding_id, run_id, error):
         with self.transaction() as conn:
-            conn.execute("""UPDATE sync_runs SET status='failed',finished_at=?,error_message=?
-                            WHERE binding_id=? AND run_id=?""", (utc_now(), user_message(error), binding_id, run_id))
+            conn.execute("""UPDATE sync_runs SET status='failed',finished_at=?,error_message=?,error_code=?
+                            WHERE binding_id=? AND run_id=?""",
+                         (utc_now(), user_message(error),
+                          error.error_code if isinstance(error, TiaCollectorError) else None, binding_id, run_id))
 
     def record_preflight(self, binding_id, run_id, applied_ids, error=None, *, uncertain=False):
         """Keep a reviewed plan for read-only failures, invalidate ambiguous requests."""
@@ -345,9 +380,9 @@ class RegistryDB:
             if current["status"] in ("failed", "superseded"):
                 return
             if uncertain:
-                self.fail_run(binding_id, run_id, message)
+                self.fail_run(binding_id, run_id, error)
             elif message != current["error_message"]:
-                conn.execute("UPDATE sync_runs SET error_message=? WHERE run_id=?", (message, run_id))
+                conn.execute("UPDATE sync_runs SET error_message=?,error_code=NULL WHERE run_id=?", (message, run_id))
             if message and (uncertain or message != current["error_message"]):
                 self.add_event(binding_id, run_id, "preflight_failed", "Stu 写入预检未通过", message)
 
@@ -355,14 +390,14 @@ class RegistryDB:
         with self.transaction() as conn:
             binding_id = self._one("SELECT binding_id FROM sync_runs WHERE run_id=?", (run_id,))["binding_id"]
             self.assert_current(binding_id, run_id)
-            conn.execute("""UPDATE sync_runs SET status=?,applied_json=?,backup_id=COALESCE(?,backup_id),error_message=NULL,
+            conn.execute("""UPDATE sync_runs SET status=?,applied_json=?,backup_id=COALESCE(?,backup_id),error_message=NULL,error_code=NULL,
                             snapshot_sha256=?,finished_at=? WHERE run_id=?""",
                          (status, encode(sorted(applied_ids)), backup_id, snapshot_sha256, utc_now(), run_id))
 
     def get_run(self, binding_id, run_id):
         row = self._one("SELECT * FROM sync_runs WHERE binding_id=? AND run_id=?", (binding_id, run_id))
         row.update(json.loads(row.pop("evidence_json") or "{}"))
-        if row.get("error_message"):
+        if row.get("error_message") and not row.get("error_code"):
             row["error_message"] = user_message(row["error_message"])
         row["summary"] = json.loads(row.pop("summary_json") or "null")
         payload = row.pop("plan_json")
@@ -378,7 +413,7 @@ class RegistryDB:
             if not info:
                 info = public_evidence(vars(SyncPlan()))
             row.update(info)
-            if row.get("error_message"):
+            if row.get("error_message") and not row.get("error_code"):
                 row["error_message"] = user_message(row["error_message"])
             row.pop("snapshot_sha256")
             row.pop("raw_root")
@@ -408,13 +443,14 @@ class RegistryDB:
         with self.transaction() as conn:
             self.add_backup(binding_id, backup, baseline, execution_mode="archived",
                             connection_sha256=connection_digest)
+            conn.execute("UPDATE backups SET investigation_only=1 WHERE backup_id=?", (backup["backup_id"],))
             conn.execute("""UPDATE sync_runs SET backup_id=COALESCE(backup_id,?)
                             WHERE binding_id=? AND run_id=? AND status='failed'""",
                          (backup["backup_id"], binding_id, run_id))
 
     def list_backups(self, binding_id):
         return self._all("""SELECT backup_id,binding_id,source_path,backup_path,source_sha256,bak_path,
-                            created_at,restored_at FROM backups WHERE binding_id=? AND execution_mode IS NOT 'archived'
+                            created_at,restored_at FROM backups WHERE binding_id=? AND investigation_only=0 AND execution_mode IS NOT 'archived'
                             ORDER BY rowid DESC""",
                          (binding_id,))
 

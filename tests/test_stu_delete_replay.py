@@ -171,7 +171,9 @@ class DeleteReplay(unittest.TestCase):
         self.assertEqual(plan.summary["by_action"], {"DELETE": 1})
         db.begin_run(b, plan.run_id, "watch")
         db.save_plan(plan, "scanned", self.original, raw_root=str(root), resolved_cpu=b.plc_cpu,
-                     context={"source_pin": orchestrator._source_evidence(b)})
+                     context={"plan_safety_version": db.PLAN_SAFETY_VERSION,
+                              "partial_export": False, "preview_only": False,
+                              "source_pin": orchestrator._source_evidence(b)})
         def inspect(work, command, *args):
             self.assertEqual(command, "native-engineering")
             self.assertIn("inspect", args)

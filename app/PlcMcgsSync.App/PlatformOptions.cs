@@ -105,7 +105,7 @@ internal static class DriverCatalog
 // Validate path syntax here. The engine checks actual files and their lock state.
 internal sealed record PlatformOptions(
     string Gvls = "", bool UseOpenApi = false, string IfaAddress = PlatformOptions.LocalAddress,
-    string Vendor = "", string Prefixes = "", string IfaTool = "")
+    string Vendor = "", string Prefixes = "")
 {
     public const string Tia = "tia_portal";
     public const string Ifa = "inovance_ifa";
@@ -160,16 +160,29 @@ internal sealed record PlatformOptions(
 
         return binding.PlcPlatform switch
         {
-            Ifa => new(Read("include_gvls"), Read("ifa_mode").Equals("openapi", StringComparison.OrdinalIgnoreCase),
-                Read("ifa_addr") is { Length: > 0 } address ? address : LocalAddress, IfaTool: Read("ifa_tool", "ifa_tool_path")),
+            Ifa => new(Read("include_gvls"), IsOpenApi(binding.PlcPlatform, binding.PlcFilter),
+                Read("ifa_addr") is { Length: > 0 } address ? address : LocalAddress),
             Table or Xml => new(Vendor: Read("include_vendors", "vendors", "vendor"),
                 Prefixes: Read("include_prefixes", "prefixes", "prefix")),
             _ => new()
         };
     }
 
+    internal static bool IsOpenApi(string platform, Dictionary<string, JsonElement> filter) =>
+        platform == Ifa && filter.TryGetValue("ifa_mode", out var mode) &&
+        mode.ValueKind == JsonValueKind.String && "openapi".Equals(mode.GetString()?.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    internal static Dictionary<string, JsonElement> PublicFilter(BindingInfo binding, bool dropRawRoot = false) =>
+        BindingOptions.PublicCopy(binding.PlcFilter, dropRawRoot || IsOpenApi(binding.PlcPlatform, binding.PlcFilter));
+
     public static bool HasRawRoot(BindingInfo binding) =>
+        !IsOpenApi(binding.PlcPlatform, binding.PlcFilter) &&
         binding.PlcFilter.TryGetValue("raw_root", out var value) && !string.IsNullOrWhiteSpace(value.ToString());
+
+    // Only the original, persisted OpenAPI binding may keep its empty project path.
+    internal bool CanKeepEmptyPath(BindingInfo original, string platform) =>
+        platform == Ifa && UseOpenApi && !string.IsNullOrWhiteSpace(original.BindingId) &&
+        original.PlcProjectPath == "" && IsOpenApi(original.PlcPlatform, original.PlcFilter);
 
     public PlatformIssue? Prepare(BindingInfo original, BindingInfo draft, out BindingInfo result)
     {
@@ -184,11 +197,11 @@ internal sealed record PlatformOptions(
             PlcCpu = draft.PlcCpu.Trim(),
             HmiDriver = driverId,
             HmiMode = mode,
-            HmiOptions = new(draft.HmiOptions),
+            HmiOptions = BindingOptions.PublicCopy(draft.HmiOptions),
             HmiProjectPath = draft.HmiProjectPath.Trim().Trim('"'),
             HmiDevice = draft.HmiDevice.Trim()
         };
-        var error = Validate(candidate);
+        var error = Validate(original, candidate);
         if (error is not null) return error;
         return PrepareFilter(original, candidate, out result);
     }
@@ -198,32 +211,25 @@ internal sealed record PlatformOptions(
     {
         var candidate = original with { PlcPlatform = platform, PlcProjectPath = path.Trim().Trim('"'), PlcCpu = "" };
         source = original;
-        var issue = ValidateSource(candidate);
+        var issue = ValidateSource(original, candidate);
         if (issue != null) return issue;
-        issue = PrepareFilter(original, candidate, out source);
-        if (issue != null) return issue;
-        // HTTP allows iFA tools, but never replaces the server's bridge or collector.
-        foreach (var key in source.PlcFilter.Keys.ToArray())
-            if (key.TrimStart('-').Replace('-', '_').ToLowerInvariant()
-                is "raw_root" or "tool" or "tool_path" or "collector_path" or "skill_root")
-                source.PlcFilter.Remove(key);
-        return null;
+        return PrepareFilter(original, candidate, out source, cpuProbe: true);
     }
 
-    private PlatformIssue? PrepareFilter(BindingInfo original, BindingInfo candidate, out BindingInfo result)
+    private PlatformIssue? PrepareFilter(BindingInfo original, BindingInfo candidate, out BindingInfo result, bool cpuProbe = false)
     {
         result = original;
         bool changed = original.PlcPlatform != candidate.PlcPlatform;
         var previous = changed ? new PlatformOptions() : FromBinding(original);
-        var filter = new Dictionary<string, JsonElement>(original.PlcFilter);
-        if (changed || (candidate.PlcPlatform == Ifa && UseOpenApi != previous.UseOpenApi) ||
+        var address = string.IsNullOrWhiteSpace(IfaAddress) ? previous.IfaAddress : IfaAddress.Trim();
+        var filter = PublicFilter(original, dropRawRoot: cpuProbe || changed ||
             candidate.PlcCpu != original.PlcCpu ||
-            !EngineApiClient.SamePath(candidate.PlcProjectPath, original.PlcProjectPath))
-            filter.Remove("raw_root");
+            !EngineApiClient.SamePath(candidate.PlcProjectPath, original.PlcProjectPath) ||
+            candidate.PlcPlatform == Ifa && (UseOpenApi || address != previous.IfaAddress));
         if (changed)
         {
             // Remove only known source-specific settings. Keep any extension keys.
-            foreach (var key in new[] { "ifa_mode", "ifa_addr", "ifa_tool", "ifa_tool_path", "ifa_device_id", "no_inoapp",
+            foreach (var key in new[] { "ifa_mode", "ifa_addr", "ifa_device_id", "no_inoapp",
                 "include_gvls", "exclude_gvls", "vendor", "default_vendor", "include_prefixes", "exclude_prefixes",
                 "path_prefix", "include_containers", "exclude_containers", "include_vendors",
                 "vendors", "exclude_vendors", "prefix", "prefixes", "include_groups", "exclude_groups", "groups", "group" })
@@ -241,19 +247,10 @@ internal sealed record PlatformOptions(
         if (candidate.PlcPlatform == Ifa)
         {
             SetList("include_gvls", Gvls, previous.Gvls);
-            var address = string.IsNullOrWhiteSpace(IfaAddress) ? previous.IfaAddress : IfaAddress.Trim();
             if (UseOpenApi && (!Uri.TryCreate(address, UriKind.Absolute, out var endpoint) ||
                 endpoint.Scheme is not ("http" or "https") || endpoint.Host.Length == 0 || endpoint.Port == 0))
                 return new(nameof(IfaAddress), "请填写有效的 HTTP 或 HTTPS 接口地址。");
-            if (UseOpenApi && (address != previous.IfaAddress || IfaTool != previous.IfaTool))
-                filter.Remove("raw_root");
             filter["ifa_addr"] = JsonSerializer.SerializeToElement(address);
-            if (IfaTool != previous.IfaTool)
-            {
-                filter.Remove("ifa_tool_path");
-                if (string.IsNullOrWhiteSpace(IfaTool)) filter.Remove("ifa_tool");
-                else filter["ifa_tool"] = JsonSerializer.SerializeToElement(IfaTool.Trim().Trim('"'));
-            }
             filter["ifa_mode"] = JsonSerializer.SerializeToElement(UseOpenApi ? "openapi" : "offline");
         }
         if (candidate.PlcPlatform is Table or Xml)
@@ -299,10 +296,11 @@ internal sealed record PlatformOptions(
         if (last.Length > 0) yield return last;
     }
 
-    private static PlatformIssue? ValidateSource(BindingInfo binding)
+    private PlatformIssue? ValidateSource(BindingInfo original, BindingInfo binding)
     {
         if (binding.PlcPlatform is not (Tia or Ifa or Table or Xml))
             return new(nameof(binding.PlcPlatform), "请选择 PLC 软件或文件类型。");
+        if (binding.PlcProjectPath == "" && CanKeepEmptyPath(original, binding.PlcPlatform)) return null;
         return IsFullPath(binding.PlcProjectPath) ? null :
             new(nameof(binding.PlcProjectPath), "请填写 PLC 工程或变量文件的完整路径。");
     }
@@ -323,10 +321,10 @@ internal sealed record PlatformOptions(
         return expected ? Hint(platform) : "文件扩展名不常见，读取时将由服务检查格式。" + Hint(platform);
     }
 
-    private static PlatformIssue? Validate(BindingInfo binding)
+    private PlatformIssue? Validate(BindingInfo original, BindingInfo binding)
     {
         if (binding.Name.Length == 0) return new(nameof(binding.Name), "请填写工程名称。");
-        if (ValidateSource(binding) is { } issue) return issue;
+        if (ValidateSource(original, binding) is { } issue) return issue;
         if (binding.HmiPlatform is not ("mcgs_stu" or "mcgs_pro"))
             return new(nameof(binding.HmiPlatform), "请选择触摸屏组态软件。");
         if (!IsFullPath(binding.HmiProjectPath))

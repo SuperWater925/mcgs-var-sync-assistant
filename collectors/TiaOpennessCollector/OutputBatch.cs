@@ -40,6 +40,26 @@ namespace TiaOpennessCollector
             if (preserve) recover.Add(relative);
         }
 
+        // Publish a separate snapshot without replacing even the root receipt.
+        internal void PublishPreview(string destination, IEnumerable<string> collections)
+        {
+            Isolation.RequireChild(root, destination);
+            foreach (string dir in collections) Directory.CreateDirectory(Path.Combine(staging, dir));
+            // A Windows reader can briefly keep a just-closed child open.
+            // Retry only a failed rename, never the capture or file writes.
+            for (int attempt = 0; ; attempt++)
+            {
+                try { Directory.Move(staging, destination); break; }
+                catch (IOException ex) when (attempt < 4 &&
+                    (ex.HResult & 0xffff) is 5 or 32 or 33 &&
+                    Directory.Exists(staging) && !Directory.Exists(destination))
+                {
+                    System.Threading.Thread.Sleep(20 << attempt);
+                }
+            }
+            retain = true;
+        }
+
         internal void Commit()
         {
             var undo = new Stack<Action>();

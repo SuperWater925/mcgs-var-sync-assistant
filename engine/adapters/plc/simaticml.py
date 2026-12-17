@@ -136,8 +136,12 @@ def _ir(row, ordinal, modified, selected):
 
     flags = row["external_flags"]
     writable = flags["ExternalWritable"]
-    input_tag = row["is_input"]
-    allow_write = flags["ExternalAccessible"] is not False and writable is not False and not input_tag
+    # Preserve the three source flags even when the effective direction is RO.
+    # Array/UDT leaves can inherit an input area without a leaf byte address.
+    if row["is_input"] and area is None:
+        area = "I"
+    allow_write = (row["recommended_access"] == "readwrite" and flags["ExternalAccessible"] is True
+                   and writable is True and not row["is_input"])
     eligibility, reasons = row["support_status"], row["support_reasons"]
     if row.get("container_kind", "").casefold() in ("technology_object", "technological_object"):
         eligibility, reasons = "excluded", ["system_or_technology_type"]
@@ -149,6 +153,7 @@ def _ir(row, ordinal, modified, selected):
     return CanonicalTagIR(
         canonical_key=f"tia::{symbol}", platform="tia_portal", addressing_mode="symbolic",
         symbolic_path=symbol, symbol_parts=row["symbol_parts"], container_name=row["gvl"],
+        unit_name=row.get("unit_name"), folder_path=list(row.get("folder_path", ())),
         container_kind=row["container_kind"], member_order=ordinal, logical_address=address,
         db_number=row.get("db_number"), db_bit_offset=offset, address_area=area,
         byte_offset=byte, bit_offset=bit, iec_type=iec, canonical_type=canonical,
@@ -178,6 +183,7 @@ def _clone_tag(tag):
     # without recomputing seven thousand identical semantic hashes.
     result = copy(tag)
     result.symbol_parts = [part.copy() if isinstance(part, list) else part for part in tag.symbol_parts]
+    result.folder_path = tag.folder_path.copy()
     result.comments_by_locale = tag.comments_by_locale.copy()
     result.exclusion_reasons = tag.exclusion_reasons.copy()
     result.array_dimensions = deepcopy(tag.array_dimensions) if tag.array_dimensions else []
@@ -273,7 +279,7 @@ class SimaticML:
         tags, keys, order = [], set(), Counter()
         for source in data["tags"]:
             _, row = rules.normalize_tag(source)
-            group = row.get("unit_name"), row["container_kind"], row["gvl"]
+            group = row.get("unit_name"), tuple(row.get("folder_path", ())), row["container_kind"], row["gvl"]
             order[group] += 1
             tag = _ir(row, order[group], modified[row["source"]], selected)
             if tag.normalized_key in keys:

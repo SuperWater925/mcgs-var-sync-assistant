@@ -12,7 +12,8 @@ import zipfile
 
 AGLINK_HEADER = b"AGLINK\0\0"
 PROBE_SOURCE = Path(__file__).resolve().with_name("s7plus_probes") / "AgLinkProbe.cs"
-TIA_PROJECT = re.compile(r"\.(ap|als|ams|zap)(\d+)(?:_\d+)?", re.I)
+TIA_PROJECT = re.compile(r"\.(ap|als|ams|zap)([0-9]+)(?:_[0-9]+)?", re.I)
+STORAGE = re.compile(r"System/PEData[^/:]*\.(?:plf|idx)", re.I)
 
 
 def tia_major(path):
@@ -54,6 +55,137 @@ def storage_files(project):
 def sha256(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def project_files(source: Path) -> dict:
+    """Read the actual marker and all sibling PEData, independently of the probe copies."""
+    if not source.suffix.casefold().startswith(".zap"):
+        return {p.relative_to(source.parent).as_posix(): sha256(p)
+                for p in (source, *storage_files(source.parent))}
+    with zipfile.ZipFile(source) as package:
+        entries = [(PurePosixPath(item.filename), item) for item in package.infolist() if not item.is_dir()]
+        projects = [(path, item) for path, item in entries if TIA_PROJECT.fullmatch(path.suffix)
+                    and not path.suffix.casefold().startswith(".zap")]
+        if len(projects) != 1:
+            raise ValueError("Expected one TIA marker in the archive")
+        marker, metadata = projects[0]
+        selected = [(marker.name, metadata)]
+        for path, item in entries:
+            if path.parent.parent == marker.parent and STORAGE.fullmatch(f"{path.parent.name}/{path.name}"):
+                selected.append(("System/" + path.name, item))
+        if len({key.casefold() for key, _ in selected}) != len(selected):
+            raise ValueError("Duplicate storage in TIA archive")
+        result = {}
+        for key, item in selected:
+            with package.open(item) as stream:
+                result[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+        return result
+
+
+def normalized_files(files):
+    if not isinstance(files, dict):
+        raise ValueError("Missing TIA fingerprints")
+    result = {}
+    for name, digest in files.items():
+        if not isinstance(name, str):
+            raise ValueError("Invalid TIA fingerprint name")
+        key = name.replace("\\", "/").casefold()
+        if key in result or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("Invalid or duplicate TIA fingerprint")
+        result[key] = digest
+    return result
+
+
+def _marker(files):
+    markers = [key for key in files if not STORAGE.fullmatch(key)]
+    if (len(markers) != 1 or "/" in markers[0] or not TIA_PROJECT.fullmatch(Path(markers[0]).suffix)
+            or Path(markers[0]).suffix.startswith(".zap")):
+        raise ValueError("Missing or ambiguous TIA project marker")
+    return markers[0]
+
+
+def expected_staging(files, alias, archive=None):
+    """Only verified byte-identical probe names may supplement the input snapshot."""
+    result = normalized_files(files)
+    marker = _marker(result)
+    result["s7plusinput" + Path(marker).suffix] = result[marker]
+    if alias:
+        result["s7plusinput.ap20"] = result[marker]
+    if archive is not None:
+        outer = normalized_files(archive)
+        if len(outer) != 1:
+            raise ValueError("Expected exactly one TIA archive fingerprint")
+        name = next(iter(outer))
+        if ("/" in name or ":" in name or _reserved(name)
+                or not re.fullmatch(r"\.zap[0-9]+(?:_[0-9]+)?", Path(name).suffix)):
+            raise ValueError("Invalid TIA archive fingerprint name")
+        result.update(outer)
+    return result
+
+
+def _probe_record(result, output):
+    return dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
+                output_exists=os.path.lexists(output))
+
+
+def _probe_lines(record, exit_code, suffix):
+    if (not isinstance(record, dict) or "error" in record or type(record.get("returncode")) is not int
+            or record["returncode"] != exit_code or not isinstance(record.get("stdout"), str)
+            or record.get("stderr") != ""):
+        return []
+    lines = record["stdout"].splitlines()
+    if lines and (header := re.fullmatch(r"mode=project input=(.+) options=0", lines[0])):
+        if PureWindowsPath(header[1]).name.casefold() != "s7plusinput" + suffix.casefold():
+            return []
+        lines = lines[1:]
+    return lines
+
+
+def _can_retry_alias(marker, record):
+    lines = _probe_lines(record, 3, Path(marker).suffix)
+    return (tia_major(marker) >= 21 and len(lines) == 1 and record.get("output_exists") is False
+            and re.fullmatch(r"load=0xFFFA0075 root_nonnull=False(?: name=[^=]*)?", lines[0], re.I) is not None)
+
+
+def validate_success(receipt):
+    """Apply the same branch, snapshot and native completion checks before publish and reuse."""
+    if not isinstance(receipt, dict) or receipt.get("success") is not True or "error" in receipt:
+        raise ValueError("AGLink receipt does not attest success")
+    item = receipt.get("cache")
+    if (not isinstance(item, dict) or item.get("exists") is not True or not isinstance(item.get("file"), str)
+            or type(item.get("bytes")) is not int or item["bytes"] <= len(AGLINK_HEADER)
+            or not isinstance(item.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", item["sha256"])):
+        raise ValueError("Missing or invalid AGLink output evidence")
+    files = normalized_files(receipt.get("project_files_sha256"))
+    marker = _marker(files)
+    source = receipt.get("source")
+    if not isinstance(source, str) or not TIA_PROJECT.fullmatch(Path(source).suffix):
+        raise ValueError("Missing TIA source")
+    source_name = PureWindowsPath(source).name.casefold()
+    archive = None
+    if Path(source_name).suffix.startswith(".zap"):
+        archive = {source_name: receipt.get("source_sha256")}
+    elif source_name != marker or receipt.get("source_sha256") != files[marker]:
+        raise ValueError("AGLink source does not match the project marker")
+    mode = item.get("mode")
+    direct = "direct_" + Path(marker).suffix[1:]
+    alias = mode == "alias_ap20"
+    if (mode not in (direct, "alias_ap20") or {k for k in receipt if k.startswith("direct_")} != {direct}
+            or (alias and not _can_retry_alias(marker, receipt[direct]))
+            or (not alias and receipt.get("alias_ap20") is not None)):
+        raise ValueError("Inconsistent AGLink branch evidence")
+    if normalized_files(receipt.get("staged_project_pre_post_sha256")) != expected_staging(files, alias, archive):
+        raise ValueError("AGLink staged TIA component fingerprints differ")
+    record = receipt.get(mode)
+    lines = _probe_lines(record, 0, ".ap20" if alias else Path(marker).suffix)
+    if (len(lines) != 4 or record.get("output_exists") is not True
+            or not re.fullmatch(r"load=0x00000000 root_nonnull=True(?: name=[^=]*)?", lines[0])
+            or not (count := re.fullmatch(r"child_count=0x00000000 count=([1-9][0-9]{0,9})", lines[1]))
+            or int(count[1]) > 0xFFFFFFFF
+            or lines[2] != f"save=0x00000000 output_exists=True output_bytes={item['bytes']}"
+            or lines[3] != "free=0x00000000"):
+        raise ValueError("Incomplete or failed AGLink load, children, save or release")
+
 
 def _reserved(part):
     if hasattr(os.path, "isreserved"):
@@ -140,15 +272,20 @@ def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -
         with original.open("rb") as reader, original_safe_name.open("xb") as writer:
             shutil.copyfileobj(reader, writer)
 
-    tracked = tuple(dict.fromkeys((original, original_safe_name, *storage_files(project))))
-    preimage = {str(path.relative_to(project)): sha256(path) for path in tracked}
-    if source_hash != preimage[str(original.relative_to(project))] and not archive:
-        raise RuntimeError("Source metadata changed while the isolated project was copied.")
-    source_storage = {} if archive else {
-        item.relative_to(source.parent): sha256(item) for item in storage_files(source.parent)}
-    for component, source_digest in source_storage.items():
-        if source_digest != sha256(project / component):
-            raise RuntimeError(f"Source {component} changed while the isolated project was copied.")
+    files = project_files(source)
+    tracked = [original, original_safe_name]
+
+    def staged_files():
+        result = {path.relative_to(project).as_posix(): sha256(path)
+                  for path in dict.fromkeys((*tracked, *storage_files(project)))}
+        if archive:
+            result[source.name] = sha256(source)
+        return result
+
+    preimage = staged_files()
+    if (normalized_files(preimage) != expected_staging(files, False, {source.name: source_hash} if archive else None)
+            or not archive and files[original.name] != source_hash):
+        raise RuntimeError("Source or staged input bytes changed during the isolated copy.")
 
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework/v4.0.30319/csc.exe"
     probe = workspace / "AgLinkProbe.exe"
@@ -156,58 +293,73 @@ def create_cache(source: Path, vendor_dir: Path, work_dir: Path, timeout: int) -
     if compile_result.returncode != 0:
         raise RuntimeError(f"Failed to build probe: {compile_result.stdout}{compile_result.stderr}")
 
-    output = workspace / "latest.aglink"
-    direct = run_command([str(probe), "project", str(staged_driver), str(original_safe_name), str(output), "0"], workspace, timeout)
+    output = workspace / "candidate.aglink"
+
+    def invoke(marker):
+        result = run_command([str(probe), "project", str(staged_driver), str(marker), str(output), "0"],
+                             workspace, timeout)
+        return _probe_record(result, output)
+
+    direct = invoke(original_safe_name)
     compatible = None
     mode = direct_mode = "direct_" + direct_suffix[1:]
-    if (tia_major(original) >= 21 and direct.returncode and not output.exists()
-            and "0xfffa0075" in (direct.stdout + direct.stderr).casefold()):
+    if _can_retry_alias(original, direct):
         alias = project / "S7PlusInput.ap20"
         with original_safe_name.open("rb") as reader, alias.open("xb") as writer:
             shutil.copyfileobj(reader, writer)
         preimage[alias.name] = sha256(alias)
-        tracked += (alias,)
-        if preimage[alias.name] != preimage[original_safe_name.name]:
+        tracked.append(alias)
+        if preimage[alias.name] != files[original.name] or staged_files() != preimage:
             raise ValueError("Alias metadata hash differs from source.")
         mode = "alias_ap20"
-        compatible = run_command([str(probe), "project", str(staged_driver), str(alias), str(output), "0"], workspace, timeout)
-    actual = compatible if compatible is not None else direct
-    postimage = {str(path.relative_to(project)): sha256(path) for path in tracked}
-    if (sha256(source) != source_hash or preimage != postimage
-            or any(sha256(source.resolve().parent / component) != source_digest
-                   for component, source_digest in source_storage.items())):
-        raise RuntimeError("Source or staged input bytes changed during the vendor probe.")
+        compatible = invoke(alias)
+    exists = not output.is_symlink() and output.is_file()
     receipt = {
+        "success": True,
         "source": str(source.resolve()),
         "source_sha256": source_hash,
+        "project_files_sha256": files,
         "workspace": str(workspace),
         "aglink_dll_sha256": dll_hash, "driver_files_sha256": dll_hashes,
         "staged_project_pre_post_sha256": preimage,
-        direct_mode: {
-            "returncode": direct.returncode, "stdout": direct.stdout, "stderr": direct.stderr,
-        },
-        "alias_ap20": {"returncode": compatible.returncode, "stdout": compatible.stdout, "stderr": compatible.stderr} if compatible is not None else None,
+        direct_mode: direct,
+        "alias_ap20": compatible,
         "cache": {
             "mode": mode,
             "file": str(output),
-            "exists": output.is_file(),
-            "sha256": sha256(output) if output.is_file() else None,
-            "bytes": output.stat().st_size if output.is_file() else None,
+            "exists": exists,
+            "sha256": sha256(output) if exists else None,
+            "bytes": output.stat().st_size if exists else None,
         },
     }
-    (workspace / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    native_succeeded = actual.returncode == 0
-    if not native_succeeded or not output.is_file():
-        if actual.returncode == 124:
+    try:
+        validate_success(receipt)
+        if staged_files() != preimage or (not archive and project_files(source) != files):
+            raise ValueError("Source or staged input bytes changed during the vendor probe.")
+        with output.open("rb") as cache:
+            if cache.read(len(AGLINK_HEADER)) != AGLINK_HEADER:
+                raise ValueError("Invalid AGLINK signature")
+    except (ValueError, OSError) as error:
+        diagnostic = workspace / "failure.json"
+        receipt.update(success=False, error=str(error))
+        if exists:
+            try:
+                receipt["cache"]["file"] = str(output.rename(workspace / "failed.bin"))
+            except OSError as exc:
+                receipt["quarantine_error"] = str(exc)
+        diagnostic.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if receipt[mode]["returncode"] == 124:
             raise RuntimeError(
                 f"AGLink helper timed out; the runtime can wait on an Activation dialog. "
                 f"Use a previously authorized --cache-receipt for the same project snapshot. "
-                f"Read {workspace / 'receipt.json'}"
-            )
-        raise RuntimeError(f"Native cache generation failed. Read {workspace / 'receipt.json'}")
-    with output.open("rb") as cache:
-        if cache.read(len(AGLINK_HEADER)) != AGLINK_HEADER:
-            raise RuntimeError(f"Invalid AGLINK signature at {output}")
+                f"Read {diagnostic}"
+            ) from error
+        raise RuntimeError(f"Native cache generation failed. {error}. Read {diagnostic}") from error
+    published = output.rename(workspace / "latest.aglink")
+    receipt["cache"]["file"] = str(published)
+    pending = workspace / "receipt.tmp"
+    pending.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending.rename(workspace / "receipt.json")
     return receipt
 
 if __name__ == "__main__":

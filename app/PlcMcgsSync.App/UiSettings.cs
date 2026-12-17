@@ -147,7 +147,7 @@ internal sealed class UiSettings
                 writer.WriteBoolean(OnTopKey, values.OnTop);
                 writer.WriteEndObject();
             }
-            File.Move(temp, path, overwrite: true);
+            AtomicFile.Replace(temp, path);
             pending = null;
         }
         finally

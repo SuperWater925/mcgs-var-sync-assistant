@@ -6,6 +6,7 @@ import hashlib
 import json
 from itertools import product
 import math
+import os
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
@@ -89,20 +90,33 @@ def comments(node):
 
 def flag_values(candidates):
     result = {}
-    for name, value in candidates.items():
+    pairs = candidates.items() if isinstance(candidates, dict) else candidates
+    for name, value in pairs:
         flag = FLAG_ALIASES.get(name.casefold())
-        value = str(value).lower()
-        if flag is not None and value in {"true", "false", "1", "0"}:
-            result[flag] = value in {"true", "1"}
+        value = str(value).strip().lower()
+        if flag is not None:
+            parsed = {"true": True, "1": True, "false": False, "0": False}.get(value)
+            previous = result.get(flag, True)
+            result[flag] = False if False in (previous, parsed) else None if previous is None else parsed
     return result
 
 
 def declared_flags(node):
-    return flag_values(dict(node.attrib) | properties(node))
+    # Preserve all occurrences. A dict merge would overwrite an explicit
+    # denial when a later BooleanAttribute repeats the same field.
+    evidence = list(node.attrib.items())
+    for group in node:
+        if local(group) == "AttributeList":
+            evidence.extend((child.get("Name", local(child)), text(child))
+                            for child in group if not len(child))
+    return flag_values(evidence)
 
 
-def flag_path(chain, declared, path):
-    return {flag: chain[flag] + [(path, declared.get(flag))] for flag in FLAGS}
+def flag_path(chain, declared, path, *, overlay=False):
+    # A declaration must establish each permission. Sparse index/instance
+    # overrides add evidence only for the fields they actually specify.
+    return {flag: chain[flag] if overlay and flag not in declared
+            else chain[flag] + [(path, declared.get(flag))] for flag in FLAGS}
 
 
 def effective_flags(chain):
@@ -187,6 +201,7 @@ class Member:
     bit_offset: int | None
     children: list
     subelements: dict
+    inherited_permissions: tuple = ()
 
     def declaration(self):
         return {
@@ -208,7 +223,12 @@ def read_member(node, section, source):
     subelements = {}
     for child in node:
         if local(child) == "Subelement" and child.get("Path") is not None:
-            subelements[child.get("Path")] = {
+            path = child.get("Path").strip()
+            if re.fullmatch(r"[+-]?\d+(?:\s*,\s*[+-]?\d+)*", path):
+                path = ",".join(str(int(index)) for index in path.split(","))
+            if path in subelements:
+                raise ValueError(f"重复的数组子项路径: {source} {path}")
+            subelements[path] = {
                 "attributes": properties(child) | {local(attr): text(attr) for attr in child
                                                    if local(attr) in {"StartValue", "DefaultValue"}},
                 "comments": comments(child), "external_flags": declared_flags(child),
@@ -272,14 +292,24 @@ def xml_inputs(root):
     if root.is_file():
         yield root.name, root
         return
-    for path in sorted(root.rglob("*")):
+    ignored = (".recovered-", ".stage-")
+
+    def fail(error):
+        raise error  # An unreadable production subtree invalidates the inventory.
+
+    paths = []
+    for parent, dirs, files in os.walk(root, topdown=True, onerror=fail):
+        # Prune before descending. Even opening a private preview can fail.
+        dirs[:] = [d for d in dirs if not d.casefold().startswith(ignored)
+                   and not re.fullmatch(r"\.preview-[0-9a-f]{32}", d)]
+        for name in files:
+            if name.casefold().endswith(".xml"):
+                paths.append(Path(parent) / name)
+    for path in sorted(paths):
         relative = path.relative_to(root)
-        if relative.parts[0].casefold().startswith((".recovered-", ".stage-")):
-            continue
-        if path.suffix.casefold() == ".xml" and path.is_file():
-            if not path.resolve().is_relative_to(root):
-                raise ValueError(f"导出文件位于 raw_root 外部: {relative}")
-            yield relative.as_posix(), path
+        if not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f"导出文件位于 raw_root 外部: {relative}")
+        yield relative.as_posix(), path
 
 
 def export_index(entries):
@@ -288,6 +318,11 @@ def export_index(entries):
         rel = name.replace("\\", "/")
         if not isinstance(entry, dict) or rel in result or ".." in rel.split("/") or rel.startswith("/") or ":" in rel:
             raise ValueError(f"采集回执中的 XML 路径无效或重复: {rel}")
+        unit, folders = entry.get("unit_name"), entry.get("folder_path", [])
+        if (unit is not None and (not isinstance(unit, str) or not unit.strip() or "\0" in unit)
+                or not isinstance(folders, list)
+                or any(not isinstance(p, str) or not p.strip() or "\0" in p for p in folders)):
+            raise ValueError(f"采集回执中的软件单元或分组路径无效: {rel}")
         result[rel] = entry
     return result
 
@@ -428,6 +463,12 @@ class Manifest:
         }
         if entry.get("unit_name"):
             info["unit_name"] = entry["unit_name"]
+        # The export files have opaque storage names. Never infer engineering
+        # groups from their location or split a literal dot inside a group.
+        if "folder_path" in entry:
+            info["folder_path"] = list(entry["folder_path"])
+            # Both readers have already compared these XML bytes with the index.
+            info["source_xml_sha256"] = entry["sha256"].lower()
         if entry.get("name") and entry["name"] != name:
             info["cache_name"] = entry["name"]
         if kind == "plc_tag_table":
@@ -517,7 +558,9 @@ class Manifest:
                 continue
             merged.append(replace(
                 override, datatype=override.datatype or default.datatype,
-                flags=default.flags | override.flags, attributes=default.attributes | override.attributes,
+                inherited_permissions=(*default.inherited_permissions, (default.flags, default.subelements),
+                                       *override.inherited_permissions),
+                attributes=default.attributes | override.attributes,
                 comments=default.comments | override.comments,
                 children=self.merge_overrides(default.children, override.children),
                 subelements=default.subelements | override.subelements,
@@ -525,7 +568,7 @@ class Manifest:
         return merged + list(pending.values())
 
     def expand(self, info, parts, member, chain, depth=0, seen=(), array_index=None,
-               parent_offset=0, root_logical_address=None, array_dimensions=()):
+               parent_offset=0, root_logical_address=None, array_dimensions=(), *, indexed=False):
         source = member.source
         symbol = symbol_name(parts)
         datatype = member.datatype or ""
@@ -539,18 +582,26 @@ class Manifest:
             return
         if len(self.tags) >= self.max_symbols:
             return
-        override = member.subelements.get(array_index, {})
-        local_flags = member.flags | override.get("external_flags", {})
+        match = ARRAY.fullmatch(datatype)
+        # A scalar member of an array of structures can itself carry sparse
+        # overrides. Nested arrays consume their own indices instead.
+        override = {} if match else member.subelements.get(array_index, {})
+        frame = chain
+        for flags, defaults in member.inherited_permissions:
+            frame = flag_path(frame, flags, symbol)
+            if not match and array_index in defaults and defaults[array_index] is not override:
+                frame = flag_path(frame, defaults[array_index]["external_flags"], symbol, overlay=True)
+        frame = flag_path(frame, member.flags, symbol, overlay=indexed or bool(member.inherited_permissions))
+        if override:
+            frame = flag_path(frame, override["external_flags"], symbol, overlay=True)
         local_comments = member.comments | override.get("comments", {})
         attributes = member.attributes | override.get("attributes", {})
-        frame = flag_path(chain, local_flags, symbol)
         local_offset = override.get("bit_offset")
         if local_offset is None:
             local_offset = member.bit_offset
         absolute_offset = (
             parent_offset + local_offset if parent_offset is not None and local_offset is not None else None
         )
-        match = ARRAY.fullmatch(datatype)
         if match:
             bounds = self.array_bounds(match[1], info.get("unit_name"))
             if bounds is None:
@@ -576,11 +627,18 @@ class Manifest:
                 offset = entry.get("bit_offset")
                 if offset is None and indexes == lower_indexes:
                     offset = 0
+                child_parts = parts + (indexes,)
+                child_chain = frame
+                for _, defaults in member.inherited_permissions:
+                    if path in defaults and defaults[path] is not entry:
+                        child_chain = flag_path(child_chain, defaults[path]["external_flags"],
+                                                symbol_name(child_parts), overlay=True)
                 element = replace(member, datatype=match[2], bit_offset=offset,
-                                  flags=local_flags | entry.get("external_flags", {}),
+                                  flags=entry.get("external_flags", {}),
+                                  inherited_permissions=(), subelements={},
                                   comments=local_comments | entry.get("comments", {}),
                                   attributes=attributes | entry.get("attributes", {}))
-                self.expand(info, parts + (indexes,), element, chain, depth + 1, seen, path,
+                self.expand(info, child_parts, element, child_chain, depth + 1, seen, path, indexed=True,
                             parent_offset=absolute_offset, root_logical_address=root_logical_address,
                             array_dimensions=dimensions)
             return
@@ -670,6 +728,7 @@ class Manifest:
         alias = re.sub(r"[^\w]+", "_", symbol, flags=re.UNICODE).strip("_")
         self.tags.append({
             **({"unit_name": info["unit_name"]} if info.get("unit_name") else {}),
+            **({"folder_path": info["folder_path"].copy()} if "folder_path" in info else {}),
             "plc_tag": symbol, "hmi_name": alias or "Tag", "iec_type": iec, "typeclass": typeclass,
             "mcgs_kind": kind, "access": access, "gvl": info["name"], "container_kind": info["kind"],
             "size": size, "declared_datatype": datatype, "symbol_parts": list(parts),
@@ -705,8 +764,12 @@ class Manifest:
             flags = declared_flags(item)
             annotation = comments(item)
             evidence = info["source"]
+            chain = {flag: [] for flag in FLAGS}
             if isinstance(readback, dict):
                 native_readback = flag_values(readback)
+                # An explicit XML denial must survive a contradictory sidecar.
+                for flag in flags.keys() & native_readback.keys():
+                    chain[flag].append((f"{evidence}#{name}", flags[flag]))
                 flags = flags | native_readback
                 if native_readback:
                     self.tags_with_sidecar += 1
@@ -714,16 +777,15 @@ class Manifest:
                 extra = readback.get("comments")
                 if isinstance(extra, dict):
                     annotation = annotation | extra
-            empty_chain = {flag: [] for flag in FLAGS}
             address = scalar(item, "LogicalAddress")
             first = len(self.tags)
             if datatype and (ARRAY.fullmatch(datatype) or self.resolve_type(
                     datatype, info["namespace"], info.get("unit_name"))[0]):
                 member = replace(read_member(item, None, info["source"]), flags=flags, comments=annotation)
-                self.expand(info, (name,), member, empty_chain, parent_offset=None,
+                self.expand(info, (name,), member, chain, parent_offset=None,
                             root_logical_address=address)
             else:
-                chain = flag_path(empty_chain, flags, f"{evidence}#{name}")
+                chain = flag_path(chain, flags, f"{evidence}#{name}")
                 self.add_leaf(info, (name,), datatype, chain, annotation, properties(item),
                               logical_address=address)
             if duplicates[name.casefold()] > 1:

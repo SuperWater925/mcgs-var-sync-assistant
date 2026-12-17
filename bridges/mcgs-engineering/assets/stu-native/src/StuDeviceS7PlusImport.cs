@@ -119,14 +119,15 @@ namespace McgsInternalBridge {
                             result["operation_phase"] = "build_channel_plan";
                             var plan = BuildS7PlusPlan(request, detached.Channels, target.Channels, variables);
                             WriteS7PlusPlan(result, plan, detached);
-                            if (!plan.CanApply) {
+                            bool projection = !plan.CanApply;
+                            if (projection) {
                                 result["status"] = "plan_conflicts";
                                 result["apply_unavailable_reason"] = "The S7Plus plan has conflicts or unsupported channel types.";
                                 if (write) {
                                     result["ok"] = false;
                                     result["error"] = result["apply_unavailable_reason"];
                                 }
-                                return;
+                                if (write || !CanProjectS7PlusReplacement(request, plan, persistedKey)) return;
                             }
                             string projectKey = SelectS7PlusProjectKey(request, plan, persistedKey);
                             result["live_project_key"] = projectKey;
@@ -146,9 +147,24 @@ namespace McgsInternalBridge {
                                     Path.Combine(runtimeRoot, "s7plus-publish"), result, persistedKey, projectKey);
                             } catch (InvalidOperationException error) {
                                 if (write) throw;
-                                result["status"] = "planned";
+                                if (!projection) result["status"] = "planned";
                                 result["apply_unavailable_reason"] = error.Message;
-                                result["operation_phase"] = "complete";
+                                result["operation_phase"] = projection ? "build_channel_plan" : "complete";
+                                return;
+                            }
+                            if (projection) {
+                                // Never publish a conflicting plan. Attest the live owner, ABI and
+                                // detached preparation before a caller can retire any old edges.
+                                using (lease) {
+                                    VerifyFeature(Abi, S7PlusImportAction);
+                                    S7PlusCheckWriteRoles(target, deviceManager, document, dataManager, true, false);
+                                    context.RequireProject();
+                                }
+                                result["operation_phase"] = "build_channel_plan";
+                                result["replacement_apply_available"] =
+                                    Object.Equals(GetS7PlusOption(result, "publish_detached_released"), true)
+                                    && !result.ContainsKey("publish_cache_release_error")
+                                    && !result.ContainsKey("publish_detached_release_error");
                                 return;
                             }
                             using (lease) {
@@ -209,15 +225,25 @@ namespace McgsInternalBridge {
                 return target;
             }
 
+            private static bool CanProjectS7PlusReplacement(S7PlusRequest request, S7PlusPlan plan, string persistedKey) {
+                if (plan.Items.Count == 0 || plan.Unsupported.Count != 0 || plan.Conflicts.Count == 0) return false;
+                foreach (object problem in plan.Conflicts) {
+                    var row = problem as Dictionary<string, object>;
+                    string reason = row == null ? null : GetS7PlusOption(row, "reason") as string;
+                    if (reason != "new_tree_would_orphan_channel" && reason != "existing_channel_type_mismatch") return false;
+                }
+                string owner = S7PlusTypeTree.SelectKey(request.Aliases.Keys, persistedKey);
+                if (owner == null || owner != SelectS7PlusProjectKey(request, plan, persistedKey)) return false;
+                foreach (var item in plan.Items) if (item.Leaf.ProjectKey != owner) return false;
+                return true;
+            }
+
             private static string SelectS7PlusProjectKey(S7PlusRequest options, S7PlusPlan plan, string existing) {
                 string cpu = S7PlusTypeTree.SelectKey(options.Aliases.Keys, options.Cpu);
                 if (cpu != null) return cpu;
                 string prior = S7PlusTypeTree.SelectKey(options.Aliases.Keys, existing);
                 var roots = new HashSet<string>(StuNameComparer.Instance);
-                foreach (var item in plan.Items) {
-                    string key = S7PlusTypeTree.ProjectForPath(options.Aliases, item.Leaf.Path);
-                    if (key != null) roots.Add(key);
-                }
+                foreach (var item in plan.Items) roots.Add(item.Leaf.ProjectKey);
                 if (roots.Count == 1) foreach (string key in roots) return key;
                 if (prior != null) return prior;
                 if (options.Aliases.Count == 1) foreach (string key in options.Aliases.Keys) return key;
@@ -397,13 +423,6 @@ namespace McgsInternalBridge {
                 return requested >= 0 && requested <= 2 && (native == requested || native == 2);
             }
 
-            private static string S7PlusSection(string path, string alias) {
-                if (alias != null) return path.Substring(alias.Length + 1);
-                // Also support a leaf catalog supplied without a tree by a managed caller.
-                var match = Regex.Match(path, @"(?:^|\.)(Tags|Blocks|UDTs)\.", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-                return match.Success ? path.Substring(match.Groups[1].Index) : path;
-            }
-
             private static S7PlusPlan BuildS7PlusPlan(S7PlusRequest options, IList<StuS7PlusNative.Channel> leaves,
                 List<ChannelRecord> current, Dictionary<string, VariableRecord> variableRecords) {
                 var plan = new S7PlusPlan();
@@ -435,9 +454,12 @@ namespace McgsInternalBridge {
                         continue;
                     }
                     all.Add(leaf.Path, leaf);
-                    string root = S7PlusTypeTree.ProjectForPath(options.Aliases, leaf.Path);
+                    string root = leaf.ProjectKey;
+                    Require(!String.IsNullOrEmpty(root) && options.Aliases.ContainsKey(root) &&
+                        leaf.Path.StartsWith(options.Aliases[root] + ".", StringComparison.Ordinal),
+                        "Missing or inconsistent S7Plus tree owner: " + leaf.Path);
                     if (selected != null && !comparer.Equals(root, selected)) continue;
-                    string section = S7PlusSection(leaf.Path, root == null ? null : options.Aliases[root]);
+                    string section = leaf.Path.Substring(options.Aliases[root].Length + 1);
                     if (S7PlusBelow(section, "Tags")) plan.TagsCount++;
                     if (S7PlusBelow(section, "Blocks")) plan.BlocksCount++;
                     if (S7PlusBelow(section, "UDTs") && !options.IncludeUdts) {
@@ -451,7 +473,7 @@ namespace McgsInternalBridge {
                     matched.Add(leaf.Path);
                     if (leaf.NativeType < 1 || leaf.NativeType > 3 || leaf.DataType < 0 || !S7PlusAccess(leaf.RwDir, leaf.RwDir)) {
                         (named ? plan.Unsupported : plan.Warnings).Add(new Dictionary<string, object> {
-                            {"tag", leaf.Path}, {"var_name", leaf.Alias}, {"reason", "unsupported_native_type"},
+                            {"tag", leaf.Path}, {"project_key", root}, {"var_name", leaf.Alias}, {"reason", "unsupported_native_type"},
                             {"native_type", leaf.NativeType}, {"data_type", leaf.DataType}, {"rw_dir", leaf.RwDir}
                         });
                         continue;
@@ -582,13 +604,18 @@ namespace McgsInternalBridge {
                 result["unsupported_types"] = plan.Unsupported;
                 result["warnings"] = plan.Warnings;
                 var rows = new List<object>(plan.Items.Count);
+                var keys = new List<string>();
+                var seenKeys = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var item in plan.Items) {
+                    if (seenKeys.Add(item.Leaf.ProjectKey)) keys.Add(item.Leaf.ProjectKey);
                     rows.Add(new Dictionary<string, object> {
+                        {"project_key", item.Leaf.ProjectKey}, {"native_rw_dir", item.Leaf.RwDir},
                         {"tag", item.Leaf.Path}, {"var_name", item.Variable}, {"native_type", item.Leaf.NativeType},
                         {"data_type", item.Leaf.DataType}, {"rw_dir", item.Direction},
                         {"existing_channel", item.Existing}, {"create_variable", item.Create}
                     });
                 }
+                result["selected_project_keys"] = keys;
                 result["channels"] = rows;
             }
 

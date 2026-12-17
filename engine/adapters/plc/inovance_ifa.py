@@ -20,7 +20,6 @@ import os
 from pathlib import Path
 import re
 import runpy
-import shutil
 import stat
 import struct
 import subprocess
@@ -70,8 +69,8 @@ _BOOTSTRAP = (
 _LIVE_BOOTSTRAP = (
     "import pathlib,sys;sys.argv.pop(0);"
     "sys.path.insert(0,sys.argv.pop(0));"
-    "from engine.adapters.plc.inovance_ifa import _export_live;"
-    "sys.path.insert(0,str(pathlib.Path(sys.argv[0]).parent));"
+    "from engine.adapters.plc.inovance_ifa import _export_live,_live_root;"
+    "sys.path.insert(0,str(_live_root()/'scripts'));"
     "import plc_export_tags;raise SystemExit(_export_live(plc_export_tags,sys.argv[1:]))"
 )
 
@@ -169,7 +168,8 @@ def _tags(manifest, source, options, baseline):
     rows = manifest.get("tags")
     if not isinstance(rows, list):
         raise ValueError("FreeTag 清单缺少 tags 数组")
-    if manifest.get("summary", {}).get("flat_tag_count", len(rows)) != len(rows):
+    count = manifest.get("summary", {}).get("flat_tag_count", len(rows))
+    if type(count) is not int or count != len(rows):
         raise ValueError("FreeTag 清单的平铺数量与实际标签数不符")
     _bounds(rows)
     select = _filters(options)
@@ -219,7 +219,7 @@ def _tags(manifest, source, options, baseline):
             comment, comments = previous.comment, previous.comments_by_locale.copy()
         tags.append(CanonicalTagIR(
             platform="inovance_ifa", addressing_mode="symbolic", canonical_key="ifa::" + symbol,
-            symbolic_path=symbol, symbol_parts=parts, container_name=group,
+            symbolic_path=symbol, symbol_parts=parts, container_name=group, logical_address=row.get("logical_address"),
             container_kind=(row.get("container_kind") or "GVL").casefold(), member_order=order[group],
             iec_type=iec, canonical_type=canonical, mcgs_kind=kind, string_length=length,
             array_dimensions=row["array_dimensions"], access=access or "RO", external_accessible=accessible,
@@ -231,14 +231,47 @@ def _tags(manifest, source, options, baseline):
     return tags
 
 
-def _xml(path):
+class _SymbolTree(ET.TreeBuilder):
+    incomplete = False
+
+    def comment(self, text):
+        if text.strip() == 'plc-export complete="false"':
+            self.incomplete = True
+
+
+def _xml(path, *, target=None):
     try:
-        root = ET.parse(path).getroot()
+        root = ET.parse(path, parser=ET.XMLParser(target=target)).getroot()
     except ET.ParseError as exc:
         raise ValueError(f"无效的汇川 XML: {exc}") from exc
     for node in root.iter():
         node.tag = node.tag.rsplit("}", 1)[-1]
     return root
+
+
+def _check_symbol_identity(symbols, cpu="", project=None):
+    """Check the actual XML header before handing any symbols to FreeTag."""
+    if symbols.tag != "Symbolconfiguration":
+        raise ValueError("汇川导出 XML 格式错误")
+    headers = symbols.findall("Header/ProjectInfo")
+    if len(headers) > 1:
+        raise ValueError("FreeTag 符号 XML 包含多个工程标识")
+    info = {}
+    for key, value in (headers[0].items() if headers else ()):
+        if key.casefold() in info:
+            raise ValueError("FreeTag 符号 XML 包含重复工程标识")
+        info[key.casefold()] = value.strip()
+    device = info.get("devicename", "")
+    project = project or {}
+    for expected in (cpu, project.get("device_name")):
+        if expected and (not isinstance(expected, str) or expected.strip().casefold() != device.casefold()):
+            raise ValueError("FreeTag 符号 XML 与绑定或导出清单的控制器不一致")
+    for field, key in (("name", "name"), ("app_name", "appname"), ("identity", "identity"),
+                       ("code_id", "codeid"), ("data_id", "dataid")):
+        value = project.get(field)
+        if value and info.get(key) and str(value).strip().casefold() != info[key].casefold():
+            raise ValueError(f"FreeTag 符号 XML 与清单的工程标识不一致: {field}")
+    return device
 
 
 def _symbol_manifest(xml, options=None):
@@ -248,12 +281,15 @@ def _symbol_manifest(xml, options=None):
     max_depth = int(options.get("max_depth", 128))
     if min(max_elements, max_depth) <= 0:
         raise ValueError("FreeTag 展开上限必须为正整数")
-    root = _xml(xml)
+    tree = _SymbolTree()
+    root = _xml(xml, target=tree)
     if root.tag != "Symbolconfiguration":
         raise ValueError("需要 FreeTag Symbolconfiguration XML")
     definitions = {node.get("name", "").casefold(): node for node in root.findall("./TypeList/*")
                    if node.get("name")}
     rows, warnings = [], []
+    if tree.incomplete:
+        warnings.append("FreeTag 符号 XML 已标记为不完整导出")
     device = root.find("./Header/ProjectInfo")
     info = {k.casefold(): v for k, v in device.attrib.items()} if device is not None else {}
 
@@ -263,8 +299,10 @@ def _symbol_manifest(xml, options=None):
         _, kind, _ = normalize_iec(name)
         if kind is None:
             warnings.append(f"未知的 FreeTag 类型 {name}: {prefix}")
+        # Symbolconfiguration has no PRG/GVL discriminator. _tags keeps the
+        # legacy GVL display default, but it is not proof of a GVL on replay.
         rows.append(dict(plc_tag=prefix, iec_type=name, access=access, mcgs_kind=kind,
-                         gvl=group, container_kind="GVL", comment=comment))
+                         gvl=group, comment=comment))
 
     def walk_type(key, prefix, group, access, stack, comment):
         key = key.strip()
@@ -307,6 +345,8 @@ def _symbol_manifest(xml, options=None):
             walk_type(base or ("INT" if tag == "typeenum" else name),
                       prefix, group, access, stack, comment)
         elif tag in ("typeuserdef", "typestruct", "typeunion"):
+            if node.find("UserDefElement") is None:
+                warnings.append(f"FreeTag 类型没有可展开成员 {name}: {prefix}")
             for child in node.findall("UserDefElement"):
                 walk_node(child, prefix, access, stack, group, comment)
         elif tag == "typearray":
@@ -341,18 +381,32 @@ def _symbol_manifest(xml, options=None):
 
     for node in root.findall("./NodeList/Node"):
         walk_node(node)
-    return {"source": f"freetag:{xml.name}", "summary": {"flat_tag_count": len(rows), "warnings": warnings},
+    return {"source": f"freetag:{xml.name}", "xml_sha256": _digest(xml),
+            "summary": {"flat_tag_count": len(rows), "warnings": warnings, "complete": bool(rows) and not warnings},
             "tags": rows, "project": {"device_name": info.get("devicename"), "name": info.get("name"),
                                       "app_name": info.get("appname")}}
 
 
-def _plcopen_comments(source, data):
+def _plcopen_comments(source, data, select_scope=None):
     # The native exporter preserves symbols and offsets but omits documentation.
     root = _xml(source)
+    if select_scope is None:
+        select_scope = _exporter(bridge_root())["select_plcopen_scope"]
+    instances, issues, unresolved = [], [], []
+    select_scope(root, data.get("project", {}).get("device_name"),
+                 instances=instances, issues=issues, unresolved=unresolved)
+    if (data.get("program_instances", []) != instances
+            or data.get("unresolved_program_instances", []) != unresolved):
+        raise ValueError("PLCopen 程序实例与导出清单不一致")
+    if issues:
+        summary = data.setdefault("summary", {})
+        summary["complete"] = data["program_instances_complete"] = False
+        warnings = summary.setdefault("warnings", [])
+        warnings.extend(problem for problem in issues if problem not in warnings)
     definitions = {node.get("name", "").casefold(): node.find("baseType")
-                   for node in root.findall("./types/dataTypes/dataType")}
+                   for node in root.findall(".//dataTypes/dataType")}
     groups = {}
-    for group in root.findall(".//globalVars") + root.findall("./types/pous/pou"):
+    for group in root.findall(".//globalVars") + root.findall(".//pous/pou"):
         name = group.get("name", "").casefold()
         if group.get("pouType", "").casefold() == "functionblock":
             definitions[name] = group.find("interface")
@@ -442,7 +496,7 @@ def _export_live(exporter, args):
         exporter.load_model_from_plcopen_xml = parse
     if not result and source is not None:
         data = json.loads(manifest.read_text("utf-8-sig"))
-        _plcopen_comments(StringIO(source.lstrip("\ufeff")), data)
+        _plcopen_comments(StringIO(source.lstrip("\ufeff")), data, exporter.select_plcopen_scope)
         manifest.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
     return result
 
@@ -477,36 +531,6 @@ def _local_file(path):
         return False
 
 
-def _fields(data):
-    """Decode only the four primitive protobuf wire types used in iFA solutions."""
-    pos = 0
-
-    def integer():
-        nonlocal pos
-        value = 0
-        for shift in range(0, 70, 7):
-            byte = data[pos]
-            pos += 1
-            value |= (byte & 127) << shift
-            if byte < 128:
-                return value
-        raise ValueError("无效的 .fasln 变长整数")
-
-    while pos < len(data):
-        number, wire = divmod(integer(), 8)
-        if not number or wire not in (0, 1, 2, 5):
-            raise ValueError("无效的 .fasln 字段")
-        if wire == 0:
-            integer()
-            continue
-        size = integer() if wire == 2 else (8 if wire == 1 else 4)
-        if pos + size > len(data):
-            raise ValueError("不完整的 .fasln 字段")
-        if wire == 2:
-            yield number, data[pos:pos + size]
-        pos += size
-
-
 def _read_limited(stream, label):
     # read(n) on a gzip stream may reserve all n bytes up front.
     limit = int(os.environ.get("MCGS_IFA_MAX_BYTES", 512 * 1024 * 1024))
@@ -521,32 +545,8 @@ def _read_limited(stream, label):
 
 
 def _solution_devices(solution):
-    # Field 3 carries an identifier inside a recorded path. Never join any
-    # part of that value to a local path or use it to open another file.
-    devices = {}
     with solution.open("rb") as stream:
-        data = _read_limited(stream, ".fasln")
-    try:
-        for key, entry in _fields(data):
-            if key != 2:
-                continue
-            for field, record in _fields(entry):
-                if field != 2:
-                    continue
-                props = dict(_fields(record))
-                path = props.get(3, b"").decode("utf-8").strip().rstrip("/\\")
-                ident = ntpath.basename(path).casefold()
-                if not ident or ident in (".", "..") or "\0" in ident:
-                    continue
-                name = props.get(4, b"").decode("utf-8").strip() or ntpath.basename(path)
-                if ident in devices and name != devices[ident]:
-                    raise ValueError(".fasln 中存在相同标识的不同控制器")
-                devices[ident] = name
-    except (IndexError, UnicodeError) as exc:
-        raise ValueError("汇川 .fasln 设备清单损坏") from exc
-    duplicates = Counter(name.casefold() for name in devices.values())
-    return {key: name if duplicates[name.casefold()] == 1 else f"{name}/{key}"
-            for key, name in devices.items()}
+        return _exporter(bridge_root())["solution_devices"](_read_limited(stream, ".fasln"))
 
 
 _BUILD = re.compile(r"[^.]+\.(.+)\.[0-9a-f]{8}\.[0-9a-f]{8}", re.I)
@@ -569,43 +569,22 @@ def _build_identity(path):
     return (match[1] if match else path.stem).casefold()
 
 
-def _controller_name(path, root, devices):
-    parents = path.parent.relative_to(root).parts
-    for part in reversed(parents):
-        if part.casefold() in devices:
-            return devices[part.casefold()]
-    if len(devices) == 1:
-        return next(iter(devices.values()))
-    # Without a solution mapping, use the compiler's own device metadata
-    # before displaying a directory/app name. A failed inventory parse does
-    # not replace the detailed diagnostic of the actual reader/exporter.
+def _controller_identity(path, root, devices):
+    """Return solution key and actual name before adding any UI qualifiers."""
+    parser = _exporter(bridge_root())
     raw, reported = b"", ""
     try:
         _, raw = _compiled_data(path)
-        parser = _exporter(bridge_root())
         model = parser["InoAppReader"](raw).parse()
-        reported = parser["_metadata"](model, "DeviceName", "PLCName", "Device")
     except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, RecursionError, struct.error):
+        # Leave corrupt build diagnostics to the actual reader.
         pass
-    if devices:
-        # Some versions store the application GUID in the directory and the
-        # device identity as a message_guid in the compressed build.
-        lower = raw.lower()
-        names = [name for key, name in devices.items()
-                 if (reported and reported.casefold() == name.casefold())
-                 or (re.fullmatch(r"[a-f0-9-]{36}", key) and key.encode() in lower)]
-        if len(names) == 1:
-            return names[0]
-        raise ValueError(f"无法唯一匹配控制器 {'、'.join(devices.values())} 与 {path.name}，请直接选择 .inoapp")
-    if reported:
-        return reported
-    if parents and not re.fullmatch(r"[a-f0-9-]{36}", parents[-1], re.I):
-        return parents[-1]
-    match = _BUILD.fullmatch(path.stem)
-    return match[1] if match else path.stem
+    else:
+        reported = parser["compiled_device_name"](model)
+    return parser["match_compiled_device"](path, root, devices, reported, raw)
 
 
-def _controllers(source: Path) -> dict[str, Path | None]:
+def _controllers(source: Path, *, identities=None) -> dict[str, Path | None]:
     """Index the newest build per application within its own solution."""
     source = _local_path(source, allow_missing=True)
     direct = not source.is_dir() and source.suffix.casefold() == ".inoapp"
@@ -638,13 +617,23 @@ def _controllers(source: Path) -> dict[str, Path | None]:
             raise ValueError("同一目录有多个汇川解决方案，请直接选择 .fasln")
         devices[directory] = _solution_devices(choices[0])
 
-    applications = {}
+    applications, labels = {}, {}
     for directory, names in devices.items():
-        for name in names.values():
-            applications[directory, name] = []
+        duplicates = Counter(name.casefold() for name in names.values())
+        for key, name in names.items():
+            label = name if duplicates[name.casefold()] == 1 else f"{name}/{key}"
+            labels[directory, key] = label
+            applications[directory, label] = []
     for (parent, _), (_, path) in sorted(builds.items()):
         owner = next((p for p in (parent, *parent.parents) if p in devices), root)
-        name = _controller_name(path, owner, devices.get(owner, {}))
+        key, device = _controller_identity(path, owner, devices.get(owner, {}))
+        if identities is not None:
+            identities[path] = device
+        name = labels.get((owner, key), device)
+        if not name:
+            match = _BUILD.fullmatch(path.stem)
+            name = (parent.name if parent != owner and not re.fullmatch(r"[a-f0-9-]{36}", parent.name, re.I)
+                    else match[1] if match else path.stem)
         applications.setdefault((owner, name), []).append(path)
 
     result = {}
@@ -679,11 +668,13 @@ def _select_cpu(names, requested):
 
 
 def _resolve_build(source, requested):
-    controllers = _controllers(source)
+    identities = {}
+    controllers = _controllers(source, identities=identities)
     cpu = _select_cpu(controllers, requested)
-    if controllers[cpu] is None:
+    path = controllers[cpu]
+    if path is None:
         raise FileNotFoundError(f"汇川控制器 {cpu} 未找到 .inoapp，请先在 iFA 中编译")
-    return controllers, cpu
+    return path, cpu, identities[path]
 
 
 @lru_cache(maxsize=1)
@@ -709,7 +700,7 @@ def _cpu_summary(name, path):
         return dict(name=name, db_count=0, tag_table_count=0, udt_count=0, summary="未找到对应的 .inoapp，请先编译")
     payload, _ = _compiled_data(path)
     try:
-        model = _inoapp_loader()(BytesIO(payload), device_name=name)
+        model = _inoapp_loader()(BytesIO(payload))
         return _model_summary(name, model)
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError, RecursionError, struct.error) as exc:
         raise ValueError(f"无法解析汇川编译文件 {path.name}") from exc
@@ -749,28 +740,34 @@ def _address(options):
     return value
 
 
+def reject_ifa_tool_overrides(options):
+    # Stored bindings and watcher callbacks need the same boundary as HTTP.
+    for key in options:
+        if str(key).strip().casefold().lstrip("-").replace("-", "_") in (
+                "ifa_tool", "ifa_tool_path", "ifa_tool_sha256", "mcgs_ifa_tool", "mcgs_ifa_tool_sha256"):
+            raise ValueError("plc_filter 禁止指定 ifa_tool 或 ifa_tool_path，请由本机进程配置 MCGS_IFA_TOOL")
+
+
+def _live_root(explicit=None):
+    # The code checking the executable must itself come from this engine's
+    # distribution. Never run a verifier selected by an environment redirect.
+    base = Path(__file__).resolve().parents[3]
+    root = base / "bridges/mcgs-engineering"
+    for candidate in (explicit, os.environ.get("MCGS_ENGINEERING_ROOT")):
+        if candidate and Path(candidate) != root:
+            raise ValueError("iFA 实时采集仅允许当前引擎随附的桥接目录")
+    scripts = root / "scripts"
+    for path in (root.parent, root, scripts, scripts / "plc_export_tags.py",
+                 scripts / "plc_export_tia_tags.py", scripts / "tia_manifest_model.py"):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("iFA 实时桥接目录或脚本禁止重解析")
+    return root
+
+
 def _tool(options, explicit=None):
-    # Only the process owner can configure an alternative executable. An
-    # HTTP binding may choose an iFA tool path, never a shell or command.
-    standard = "iFA接口工具.exe"
-    requested = options.get("ifa_tool") or options.get("ifa_tool_path")
-    if explicit:
-        return str(explicit)
-    trusted = os.environ.get("MCGS_IFA_TOOL")
-    if requested:
-        if not isinstance(requested, str) or ntpath.basename(requested).casefold() != standard.casefold():
-            raise ValueError("ifa_tool 须指定 iFA接口工具.exe 文件，不可包含命令或参数")
-        if ntpath.basename(requested) != requested:
-            path = _local_path(requested, allow_missing=True)
-            if path.name.casefold() != standard.casefold():
-                raise ValueError("ifa_tool 路径未指向 iFA接口工具.exe")
-            return str(path)
-    if trusted and not requested:
-        return trusted
-    tool = shutil.which(standard)
-    if not tool:
-        raise ValueError("请指定 ifa_tool、MCGS_IFA_TOOL 或将 iFA接口工具.exe 加入 PATH")
-    return tool
+    reject_ifa_tool_overrides(options)
+    return _exporter(_live_root())["configured_ifa_tool"](explicit)
 
 
 def _read_api(options, action, ifa_tool=None):
@@ -778,7 +775,7 @@ def _read_api(options, action, ifa_tool=None):
         raise ValueError("仅显式 OpenApi 模式可读取设备与工程摘要")
     addr = _address(options)
     tool = _tool(options, ifa_tool)
-    cli = _exporter(bridge_root())["_run_ifa_cli"]
+    cli = _exporter(_live_root())["_run_ifa_cli"]
     raw = cli(tool, [action], addr, timeout=5) if action == "summary" else cli(tool, [action], addr)
     response = json.loads(raw)
     if isinstance(response, str):
@@ -791,6 +788,7 @@ def _read_api(options, action, ifa_tool=None):
 def make_ifa_probe(plc_filter: dict, *, ifa_tool=None):
     """Create a read-only revision callback. Calling the factory does no I/O."""
     options = dict(plc_filter)
+    reject_ifa_tool_overrides(options)
     if options.get("ifa_mode") != "openapi":
         raise ValueError("工程摘要探测需要 OpenApi 模式")
     return lambda: _read_api(options, "summary", ifa_tool)
@@ -820,6 +818,7 @@ def inspect_ifa_cpus(project: Path | str | None = None, *, plc_filter: dict | No
     options = {} if plc_filter is None else plc_filter
     if not isinstance(options, dict):
         raise ValueError("plc_filter 必须为对象")
+    reject_ifa_tool_overrides(options)
     mode = options.get("ifa_mode", "offline")
     if mode == "openapi":
         devices = _read_api(options, "devices", ifa_tool) or []
@@ -846,12 +845,18 @@ def inspect_ifa_cpus(project: Path | str | None = None, *, plc_filter: dict | No
         if source.suffix.casefold() == ".json":
             return [_manifest_summary(json.loads(source.read_text("utf-8-sig")), source)]
         if source.suffix.casefold() == ".xml":
-            if _xml(source).tag == "Symbolconfiguration":
+            root = _xml(source)
+            if root.tag == "Symbolconfiguration":
                 return [_manifest_summary(_symbol_manifest(source, options), source)]
-            model = _exporter(bridge_root())["load_model_from_plcopen_xml"](
-                source.read_text("utf-8-sig"), source_label=f"plcopen:{source}",
-                app_name=options.get("app_name"), project_name=options.get("project_name"))
-            return [_model_summary(model.device_name or model.project_name or source.stem, model)]
+            exporter = _exporter(bridge_root())
+            text = source.read_text("utf-8-sig")
+            result = []
+            for cpu in exporter["plcopen_targets"](root):
+                model = exporter["load_model_from_plcopen_xml"](
+                    text, device_name=cpu, source_label=f"plcopen:{source}",
+                    app_name=options.get("app_name"), project_name=options.get("project_name"))
+                result.append(_model_summary(model.device_name or model.project_name or source.stem, model))
+            return result
     cpus = _controllers(source)
     result = []
     for name, path in cpus.items():
@@ -863,6 +868,116 @@ def inspect_ifa_cpus(project: Path | str | None = None, *, plc_filter: dict | No
             result.append(dict(name=name, db_count=0, tag_table_count=0, udt_count=0,
                                summary=f"无法读取编译信息：{exc}"))
     return result
+
+
+def _paired_symbols(source):
+    root = source.parent
+    xml = root / _SYMBOLS
+    if xml.resolve().is_relative_to(root) and _local_file(xml):
+        return xml
+    candidates = [p for p in root.iterdir() if re.fullmatch(r"generated_plc\..+\.xml", p.name, re.I)
+                  and p.resolve().is_relative_to(root) and p.is_file()]
+    if len(candidates) > 1:
+        raise ValueError("FreeTag 清单无法唯一匹配符号 XML")
+    return candidates[0] if candidates else None
+
+
+def _paired_manifest(xml):
+    if xml.name.casefold() != _SYMBOLS and not re.fullmatch(r"generated_plc\..+\.xml", xml.name, re.I):
+        return None
+    for name in (_MANIFEST, "manifest.json"):
+        path = xml.with_name(name)
+        if path.resolve().is_relative_to(xml.parent) and _local_file(path) and _paired_symbols(path) == xml:
+            return path
+    return None
+
+
+def _read_manifest(path):
+    data = json.loads(path.read_text("utf-8-sig"))
+    if (not isinstance(data, dict) or not isinstance(data.get("summary", {}), dict)
+            or not isinstance(data.get("project", {}), dict) or not isinstance(data.get("tags"), list)):
+        raise ValueError("无效的汇川标签清单")
+    return data
+
+
+def _export_warnings(data):
+    warnings = []
+    for record in (data.get("summary", {}), data):
+        entries = record.get("warnings", [])
+        warnings.extend(entries if isinstance(entries, list) else [str(entries)])
+    return warnings
+
+
+def _inventory_reasons(data, warnings, *, paired):
+    summary = data.get("summary", {})
+    reasons = []
+    if not data["tags"]:
+        reasons.append("empty_source")
+    if warnings:
+        reasons.append("export_warnings")
+    if data.get("unresolved_program_instances"):
+        reasons.append("unresolved_program_instance")
+    evidence = [record["complete"] for record in (data, summary) if "complete" in record]
+    if any(value is not True for value in evidence) or any(
+            record.get(key) for record in (data, summary)
+            for key in ("partial_export", "incomplete_reasons", "skipped_blocks", "skipped_count",
+                        "filtered_count", "invalid_count", "catalog_errors")):
+        reasons.append("incomplete_export")
+    # Legacy inventories without an explicit verdict need independent XML
+    # coverage as well as the exporter's count and empty warning list.
+    if not evidence and not (paired and "flat_tag_count" in summary and summary.get("warnings") == []):
+        reasons.append("missing_completeness_evidence")
+    return reasons
+
+
+def check_ifa_symbol_source(xml, cpu, *, source=None):
+    """Verify the staged bytes against the selected CPU and original sibling manifest."""
+    companion = _paired_manifest(source or xml)
+    data = _read_manifest(companion) if companion else {}
+    tree = _SymbolTree()
+    _check_symbol_identity(_xml(xml, target=tree), cpu, data.get("project"))
+    if tree.incomplete:
+        raise ValueError("FreeTag 符号 XML 已标记为不完整导出")
+    if "xml_sha256" in data and data["xml_sha256"] != _digest(xml):
+        raise ValueError("FreeTag 符号 XML 与清单的来源摘要不一致")
+
+
+def _check_inventory_pair(data, inventory):
+    rows = data["tags"]
+    count = data.get("summary", {}).get("flat_tag_count", len(rows))
+    if type(count) is not int or count != len(rows):
+        raise ValueError("FreeTag 清单的平铺数量与实际标签数不符")
+    if Counter(t["plc_tag"] for t in rows) != Counter(t["plc_tag"] for t in inventory["tags"]):
+        raise ValueError("FreeTag 符号 XML 与清单的变量清单不一致")
+
+
+def _program_hints(data):
+    """Untrusted replay names can require review, never authorize a move."""
+    rows = data.get("program_instances", data.get("program_instance_hints"))
+    if not isinstance(rows, list):
+        return []
+    return [dict(program_type=row["program_type"], instance=row["instance"]) for row in rows
+            if isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip()
+                                             for k in ("program_type", "instance"))]
+
+
+def _program_evidence(data, mode, device, xml_cpu, reasons):
+    # A replayed manifest alone does not prove which declaration an instance
+    # came from. Only the scoped PLCopen tree (including a live snapshot) can.
+    if mode not in ("plcopen", "openapi") or not xml_cpu or xml_cpu.casefold() != device.casefold():
+        return [], False
+    app = data.get("project", {}).get("app_name")
+    if not isinstance(app, str) or not app.strip():
+        return [], False
+    instances = []
+    for row in data.get("program_instances", []):
+        program, instance = row["program_type"], row["instance"]
+        if not all(isinstance(name, str) and name.strip() for name in (program, instance)):
+            return [], False
+        instances.append(dict(device=device, app_name=app, program_type=program, instance=instance,
+                              old_prefix=f"{app}.{program}", new_prefix=f"{app}.{instance}"))
+    verified = data.get("program_instances_complete") is True and not reasons
+    return instances, verified
 
 
 def _raw_source(root):
@@ -884,6 +999,7 @@ def _raw_source(root):
 
 
 def _source(binding, raw_root):
+    reject_ifa_tool_overrides(binding.plc_filter)
     if raw_root is None:
         mode = binding.plc_filter.get("ifa_mode", "offline")
         if mode == "openapi":
@@ -927,23 +1043,33 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
         # Unconfigured discovery instances stay inactive until the first successful scan.
         self.capabilities = replace(self.capabilities, implemented=any(
             option is not None for option in (db, cache_root, skill_root, ifa_tool)))
-        self.script = bridge_root(skill_root) / "scripts/plc_export_tags.py"
+        self.skill_root = skill_root
         self.ifa_tool = ifa_tool
-        self.last_receipt = {}
+        self.last_receipt = {"ok": False, "complete": False}
         self._cached = {}
         self._temp = None
+
+    @property
+    def script(self) -> Path:
+        """Offline discovery only. Live commands independently verify the bundled bridge."""
+        return bridge_root(self.skill_root) / "scripts/plc_export_tags.py"
 
     def build_command(self, binding: BindingConfig, out_dir: str | Path, *, raw_root=None) -> list[str]:
         """Build a read-only CLI invocation without writing anything or contacting iFA."""
         mode, source = _source(binding, raw_root)
-        if mode == "project" or (mode == "inoapp" and not source.exists()):
-            controllers, cpu = _resolve_build(source, binding.plc_cpu)
-            # Pin the exact file we inspected. Re-discovery by the exporter
-            # could otherwise silently pick a different device's newer build.
-            mode, source = "inoapp", controllers[cpu]
+        device = ""
+        if mode in ("project", "inoapp"):
+            source, _, device = _resolve_build(source, binding.plc_cpu)
+            mode = "inoapp"
+        return self._export_command(binding, out_dir, mode, source, device)
+
+    def _export_command(self, binding, out_dir, mode, source, device):
+        # Pin both the inspected file and the device, never a qualified UI label.
         out = Path(out_dir).resolve()
+        root = _live_root(self.skill_root) if mode == "openapi" else bridge_root(self.skill_root)
+        script = root / "scripts/plc_export_tags.py"
         entry = [_LIVE_BOOTSTRAP, str(Path(__file__).resolve().parents[3])] if mode == "openapi" else [_BOOTSTRAP]
-        command = [sys.executable, "-I", "-B", "-X", "utf8", "-c", *entry, str(self.script),
+        command = [sys.executable, "-I", "-B", "-X", "utf8", "-c", *entry, str(script),
                    "--driver", "inovance-freetag", "--out-dir", str(out),
                    "--xml-out", str(out / _SYMBOLS), "--manifest-out", str(out / _MANIFEST),
                    "--device-prefix=" + binding.hmi_device]
@@ -951,6 +1077,12 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
         for key in ("app_name", "project_name"):
             if options.get(key):
                 command.append(f"--{key.replace('_', '-')}={options[key]}")
+        if mode == "inoapp" and device:
+            command.append("--expected-device-name=" + device)
+        if mode == "plcopen":
+            targets = _exporter(root)["plcopen_targets"](_xml(source))
+            if "" not in targets:
+                command.append("--device-name=" + _select_cpu(targets, binding.plc_cpu))
         if mode in ("inoapp", "plcopen"):
             return [*command, "--" + mode, str(source)]
         if mode != "openapi":
@@ -969,8 +1101,7 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
                 selected = project
             elif project.is_dir() or (project.is_file() and project.suffix.casefold() == ".fasln"):
                 try:
-                    controllers, cpu = _resolve_build(project, binding.plc_cpu)
-                    selected = controllers[cpu]
+                    selected, _, _ = _resolve_build(project, binding.plc_cpu)
                 except (ValueError, OSError):
                     # Unavailable/ambiguous local enrichment never changes
                     # which controller is queried on the live endpoint.
@@ -1005,7 +1136,7 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
     def collect(self, binding: BindingConfig, *, raw_root: str | Path | None = None,
                 force_full: bool = False, baseline_tags=()) -> list[CanonicalTagIR]:
         start = monotonic()
-        self.last_receipt = {}
+        self.last_receipt = {"ok": False, "complete": False}
         if binding.plc_platform != "inovance_ifa":
             raise ValueError("需要汇川 iFA 绑定")
         mode, source = _source(binding, raw_root)
@@ -1013,35 +1144,58 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
             raise FileNotFoundError(f"汇川数据源不存在: {source}")
         resolved_cpu = ""
         actual = source
-        export_root = raw_root
+        compiled_device = ""
         if mode in ("project", "inoapp"):
-            controllers, resolved_cpu = _resolve_build(source, binding.plc_cpu)
-            actual = controllers[resolved_cpu]
-            export_root = actual
+            actual, resolved_cpu, compiled_device = _resolve_build(source, binding.plc_cpu)
         fingerprint = _digest(actual) if actual else None
         export_options = tuple(binding.plc_filter.get(k) for k in
                                ("app_name", "project_name", "max_elements", "max_depth"))
+        if mode == "plcopen":
+            export_options += (binding.plc_cpu.strip().casefold(),)
+        companion = _paired_manifest(source) if mode == "freetag" else None
+        if companion:
+            companion_digest = _digest(companion)
+            export_options += (companion_digest,)
         key = (binding.binding_id, mode, actual, fingerprint, binding.hmi_device, resolved_cpu, export_options)
         cached = self._cached.get(binding.binding_id)
+        paired_xml = _paired_symbols(source) if mode == "manifest" else None
         hit = (not force_full and actual is not None and cached is not None and cached[0] == key and
+               (mode != "manifest" or paired_xml == cached[3]) and
                all(_local_file(path) and _digest(path) == digest for path, digest in cached[1].items()))
         if hit:
             manifest, xml = cached[2:]
         elif mode == "manifest":
-            manifest = source
-            xml = source.with_name(_SYMBOLS)
-            if not xml.resolve().is_relative_to(source.parent) or not _local_file(xml):
-                candidates = [p for p in source.parent.iterdir() if re.fullmatch(r"generated_plc\..+\.xml", p.name, re.I)
-                              and p.resolve().is_relative_to(source.parent) and p.is_file()]
-                xml = candidates[0] if len(candidates) == 1 else None
+            manifest, xml = source, paired_xml
         elif mode == "freetag":
             out = self._output(binding)
             xml, manifest = out / _SYMBOLS, out / _MANIFEST
             xml.write_bytes(source.read_bytes())
-            manifest.write_text(json.dumps(_symbol_manifest(xml, binding.plc_filter), ensure_ascii=False), "utf-8")
+            inventory = _symbol_manifest(xml, binding.plc_filter)
+            if companion:
+                # Replaying the XML directly must not erase exporter omissions.
+                original = _read_manifest(companion)
+                project = original.get("project", {})
+                device = _check_symbol_identity(_xml(xml), binding.plc_cpu, project)
+                if "xml_sha256" in original and original["xml_sha256"] != inventory["xml_sha256"]:
+                    raise ValueError("FreeTag 符号 XML 与清单的来源摘要不一致")
+                _check_inventory_pair(original, inventory)
+                kinds = {row["plc_tag"]: row.get("container_kind") for row in original["tags"]}
+                for row in inventory["tags"]:
+                    kind = kinds[row["plc_tag"]]
+                    if isinstance(kind, str) and kind.casefold() in ("prg", "gvl"):
+                        row["container_kind"] = kind
+                inventory["program_instance_hints"] = _program_hints(original)
+                warnings = _export_warnings(original)
+                if _inventory_reasons(original, warnings, paired=bool(device)):
+                    inventory["summary"]["complete"] = False
+                    inventory["summary"]["warnings"].extend(warnings)
+                if project.get("multi_controller") is True:
+                    inventory["project"]["multi_controller"] = True
+            manifest.write_text(json.dumps(inventory, ensure_ascii=False), "utf-8")
         else:
             out = self._output(binding)
-            command = self.build_command(binding, out, raw_root=export_root)
+            command = self._export_command(binding, out, "inoapp" if mode == "project" else mode,
+                                           actual, compiled_device)
             result = self.runner(command, cwd=out, capture_output=True, encoding="utf-8", errors="replace",
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if result.returncode:
@@ -1052,18 +1206,26 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
                 raise ValueError("汇川导出结果缺少清单或符号 XML")
             if mode == "plcopen":
                 data = json.loads(manifest.read_text("utf-8-sig"))
-                _plcopen_comments(source, data)
+                _plcopen_comments(source, data, _exporter(bridge_root(self.skill_root))["select_plcopen_scope"])
                 manifest.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
 
-        if xml and _xml(_local_path(xml)).tag != "Symbolconfiguration":
-            raise ValueError("汇川导出 XML 格式错误")
-        data = json.loads(manifest.read_text("utf-8-sig"))
-        if (not isinstance(data, dict) or not isinstance(data.get("summary", {}), dict)
-                or not isinstance(data.get("project", {}), dict)):
-            raise ValueError("无效的汇川标签清单")
-        warnings = data.get("summary", {}).get("warnings") or data.get("warnings") or []
-        if not isinstance(warnings, list):
-            warnings = [str(warnings)]
+        digests = {path: _digest(path) for path in (manifest, xml) if path}
+        symbols = _xml(_local_path(xml)) if xml else None
+        data = _read_manifest(manifest)
+        project = data.get("project", {})
+        if compiled_device and str(project.get("device_name") or "").strip().casefold() != compiled_device.casefold():
+            raise ValueError(".inoapp 与导出清单的控制器不一致")
+        xml_cpu = ""
+        if symbols is not None:
+            expected = binding.plc_cpu if mode == "manifest" else compiled_device
+            # Older non-replay exporters sometimes omit the entire header.
+            if compiled_device or mode in ("manifest", "plcopen") or symbols.find("Header/ProjectInfo") is not None:
+                xml_cpu = _check_symbol_identity(symbols, expected, project)
+            elif symbols.tag != "Symbolconfiguration":
+                raise ValueError("汇川导出 XML 格式错误")
+            if "xml_sha256" in data and data["xml_sha256"] != digests[xml]:
+                raise ValueError("FreeTag 符号 XML 与清单的来源摘要不一致")
+        warnings = _export_warnings(data)
         device_id = None
         if mode == "openapi":
             addr = _address(binding.plc_filter)
@@ -1085,25 +1247,59 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
                     or binding.plc_cpu and binding.plc_cpu.casefold() != name.casefold()):
                 raise ValueError("iFA OpenApi 设备或地址与采集请求不符")
             resolved_cpu = name
-        elif not resolved_cpu:
+        elif mode == "plcopen":
             project = data.get("project", {})
-            if not project.get("device_name") and binding.plc_cpu:
+            if not project.get("device_name"):
+                raise ValueError("PLCopen 导出清单缺少控制器名称")
+            resolved_cpu = _select_cpu([_replay_cpu(project, actual)], binding.plc_cpu)
+        elif not resolved_cpu:
+            if xml_cpu:
+                resolved_cpu = _select_cpu([xml_cpu], binding.plc_cpu)
+            elif not project.get("device_name") and binding.plc_cpu:
                 resolved_cpu = binding.plc_cpu
             else:
                 resolved_cpu = _select_cpu([_replay_cpu(project, actual)], binding.plc_cpu)
         baseline = {t.canonical_key.casefold(): t for t in baseline_tags}
-        tags = _tags(data, actual or manifest, binding.plc_filter, baseline)
-        if warnings and baseline:
+        # FreeTag keys contain only the symbol. A baseline from a shared
+        # document cannot prove which CPU supplied a comment or missing leaf.
+        shared = data.get("project", {}).get("multi_controller") is True
+        tags = _tags(data, actual or manifest, binding.plc_filter, {} if shared else baseline)
+        if mode == "manifest" and xml:
+            # Old exports have no file digest. A matching device name alone
+            # does not bind a list of symbols to a particular project revision.
+            inventory = _symbol_manifest(xml, binding.plc_filter)
+            _check_inventory_pair(data, inventory)
+            warnings.extend(inventory["summary"]["warnings"])
+        reasons = _inventory_reasons(data, warnings, paired=bool(xml_cpu))
+        filtered = sum("binding_filter" in t.exclusion_reasons for t in tags)
+        if filtered:
+            reasons.append("binding_filter")
+        instances, verified = _program_evidence(data, mode, resolved_cpu, xml_cpu, reasons)
+        unresolved = data.get("unresolved_program_instances", []) if mode in ("plcopen", "openapi") else []
+        if reasons and baseline:
             # A partial export is usable, but an omitted leaf is not evidence
             # of a deletion. Keep its identity visible for manual review.
             present = {t.canonical_key.casefold() for t in tags}
-            tags.extend(replace(t, eligibility="pending_validation", exclusion_reasons=["incomplete_export"],
-                                content_hash="") for key, t in baseline.items() if key not in present)
-        digests = {path: _digest(path) for path in (manifest, xml) if path}
+            if shared:
+                # A selected task can prove its declaration is missing, but
+                # cannot prove ownership of arbitrary rows in a shared file.
+                # Leave pending baseline rows to the binding-aware orchestrator.
+                app = project.get("app_name")
+                omitted = tuple(f"ifa::{app}.{name}.".casefold() for row in unresolved
+                                for name in (row["instance"], row["program_type"]) if name)
+                if any(baseline[key].container_kind != "prg" or not key.startswith(omitted)
+                       for key in baseline.keys() - present):
+                    raise ValueError("PLCopen 多控制器导出不完整，无法核实缺失变量的控制器归属")
+            else:
+                tags.extend(replace(t, eligibility="pending_validation", exclusion_reasons=["incomplete_export"],
+                                    content_hash="") for key, t in baseline.items() if key not in present)
+        if (any(_digest(path) != digest for path, digest in digests.items())
+                or companion and _digest(companion) != companion_digest):
+            raise ValueError("采集期间汇川清单或符号 XML 发生变化，请重新扫描")
         if actual and ((mode == "project" and _controllers(source).get(resolved_cpu) != actual)
                        or _digest(_local_path(actual)) != fingerprint):
             raise ValueError("采集期间汇川工程发生变化，请重新扫描")
-        if self.db is not None:
+        if self.db is not None and not reasons:
             self.db.replace_blocks(binding.binding_id, [dict(
                 collection="ifa", block_name="FreeTag",
                 modified_utc=datetime.fromtimestamp((actual or manifest).stat().st_mtime, timezone.utc).isoformat(),
@@ -1117,7 +1313,15 @@ class InovanceIfaAdapter(IPlcSourceAdapter):
             access_mode="openapi" if mode == "openapi" else "replay" if mode in ("freetag", "manifest") else "offline",
             exported_count=int(not hit), reused_count=int(hit), xml_cache_hits=int(hit), removed_count=0,
             support_counts=dict(Counter(t.eligibility for t in tags)),
-            warnings=warnings, complete=not warnings, ifa_device_id=device_id, elapsed_ms=round((monotonic() - start) * 1000),
+            warnings=warnings, complete=not reasons, partial_export=bool(reasons), incomplete_reasons=reasons,
+            program_instances=instances, program_instances_complete=verified,
+            app_name=project.get("app_name") or "",
+            program_instance_hints=_program_hints(data) if mode in ("manifest", "freetag") else [],
+            program_kinds_known=all(str(row.get("container_kind")).casefold() in ("prg", "gvl")
+                                    for row in data["tags"]),
+            unresolved_program_instances=unresolved,
+            filtered_count=filtered,
+            ifa_device_id=device_id, elapsed_ms=round((monotonic() - start) * 1000),
         )
         # Never emit sidecars next to an input manifest or inside the installed skill.
         if self.root is not None:

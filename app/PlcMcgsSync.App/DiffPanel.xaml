@@ -234,7 +234,21 @@
                     </ToggleButton>
                     <ScrollViewer x:Name="ReferenceScroll" MaxHeight="78" VerticalScrollBarVisibility="Auto"
                                   Visibility="{Binding IsChecked,ElementName=DetailToggle,Converter={StaticResource VisibleIf}}">
-                        <TextBlock x:Name="ReferenceLines" Margin="16,1,16,9" TextWrapping="Wrap" FontSize="12" LineHeight="19"/>
+                        <StackPanel Margin="16,1,16,9">
+                            <TextBlock x:Name="ReferenceLines" TextWrapping="Wrap" FontSize="12" LineHeight="19"/>
+                            <TextBlock x:Name="ChannelDetails" Text="{Binding ChannelSummary}"
+                                       TextWrapping="Wrap" FontSize="12" LineHeight="19">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ChannelSummary}" Value="">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </StackPanel>
                     </ScrollViewer>
                 </StackPanel>
             </Border>

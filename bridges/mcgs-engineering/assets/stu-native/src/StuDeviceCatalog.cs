@@ -77,6 +77,9 @@ namespace McgsInternalBridge {
                             var list = new List<object>(Channels.Count);
                             foreach (var ch in Channels) list.Add(ch.Value());
                             row["channels"] = list;
+                            // Kept separate from stable channel metadata because a
+                            // verified data save may compact the ObjData IDs.
+                            row["channel_obj_ids"] = Channels.ConvertAll(ch => ch.ObjId);
                         }
                     }
                     return row;
@@ -142,6 +145,7 @@ namespace McgsInternalBridge {
                     if (fullPath != null && !SameParts(path, fullPath, path.Length)) return false;
                     if (parentPath != null && !SameParts(path, parentPath, path.Length - 1)) return false;
                     if (String.IsNullOrEmpty(Device) || StuNameComparer.Instance.Equals(row.Name, Device)) return true;
+                    if (fullPath != null && StuNameComparer.Instance.Equals(String.Join("/", path), Device)) return true;
                     if (Device.IndexOf('/') < 0) return false;
                     var parts = Device.Split('/');
                     if (parts.Length > path.Length) return false;
@@ -162,14 +166,18 @@ namespace McgsInternalBridge {
                     var options = rawOptions == null ? new Dictionary<string, object>() : StuNativeProfile.Map(rawOptions);
                     var filter = DeviceSelector.Read(options);
                     bool includeChannels = !options.ContainsKey("include_channels") || ReadBoolOption(options, "include_channels", true);
+                    bool includeIds = ReadBoolOption(options, "include_native_ids", false);
 
                     IntPtr manager = DeviceManager();
                     IntPtr devDoc = DeviceDocument(manager);
                     var all = EnumerateDevices(devDoc, includeChannels);
                     var output = new List<object>();
                     foreach (var dev in all) {
-                        if (filter.Matches(dev))
-                            output.Add(dev.Value(includeChannels));
+                        if (!filter.Matches(dev)) continue;
+                        var row = dev.Value(includeChannels);
+                        if (includeIds && dev.IsTagDevice)
+                            row["native_id"] = TagDeviceId(dev);
+                        output.Add(row);
                     }
                     if (filter.Specified && output.Count == 0)
                         throw new InvalidOperationException("Requested Stu device path was not found.");

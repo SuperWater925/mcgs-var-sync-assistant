@@ -1,5 +1,6 @@
 """Regress the read-only CAniVisible preview on native control archives."""
 
+from test_factory_data import requires_templates
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
@@ -69,6 +70,7 @@ def run_preview(export, output, *values_paths):
 
 
 class OfflineVisibilityPreview(unittest.TestCase):
+    @requires_templates('Pro')
     def test_five_overlapping_native_labels_use_selected_state_only(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -104,6 +106,7 @@ class OfflineVisibilityPreview(unittest.TestCase):
                 self.assertEqual(colors & label_colors, {(0x17, 0xA1, 0x57)})
             self.assertEqual(hashlib.sha256((export / 'window.bin').read_bytes()).hexdigest(), initial)
 
+    @requires_templates('Pro')
     def test_unknown_child_conditions_are_reported_and_remain_drawn(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -125,6 +128,7 @@ class OfflineVisibilityPreview(unittest.TestCase):
             self.assertEqual((unknown['control_path'], unknown['reason']), ([0, 1], 'unsupported_expression'))
             self.assertEqual((hidden['control_path'], hidden['result']), ([0, 2], 'hidden'))
 
+    @requires_templates('Pro')
     def test_batch_reuses_export_and_names_duplicate_stems_by_position(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

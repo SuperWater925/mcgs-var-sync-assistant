@@ -18,6 +18,19 @@ HINT = "博图工程存在未保存更改，请先在博图按 Ctrl+S 保存后�
 
 
 class TiaErrorTranslation(unittest.TestCase):
+    def test_error_code_precedes_arbitrary_keywords_in_path_or_detail(self):
+        from engine.core.errors import report_tia_error, user_message
+        import json
+        for text in ("Expected exactly one Pro PLC", "AGLink timeout", "WinError 32",
+                     "PROJECT_UNSAVED", "S7Plus driver not found"):
+            path = f"X:/{text}/Branch.ap24"
+            for msg in (report_tia_error("export", "PROJECT_NOT_OPEN", text, 7, open_projects=[path]),
+                        user_message(json.dumps(dict(error_code="PROJECT_NOT_OPEN", error=text, open_projects=[path])))):
+                self.assertIn(path, msg)
+                self.assertIn("实际打开", msg)
+            self.assertIn("权限不足", report_tia_error("export", "TIA_ACCESS_DENIED", text, 3))
+
+
     def failure(self, code, detail, command="export"):
         payload = json.dumps(dict(ok=False, error_code=code, error=detail))
         response = CompletedProcess([], 1, payload, "")

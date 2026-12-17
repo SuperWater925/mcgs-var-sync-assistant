@@ -46,7 +46,7 @@ namespace McgsInternalBridge {
         private static extern uint GetACP();
 
         internal sealed class Channel {
-            internal string Path, Alias, Comment;
+            internal string Path, Alias, Comment, ProjectKey;
             internal int NativeType, DataType, RwDir;
         }
 
@@ -166,7 +166,7 @@ namespace McgsInternalBridge {
                 result.RootAliases = tree.RootAliases;
                 if (tree.Paths.Count == 0) result.Channels = new List<Channel>();
                 else using (var controller = OpenDetached(roles, tree.Inner))
-                    result.Channels = ReadChannels(roles, controller, tree.Paths);
+                    result.Channels = ReadChannels(roles, controller, tree);
                 return result;
             } finally {
                 try {
@@ -290,7 +290,8 @@ namespace McgsInternalBridge {
         }
 
         private static List<Channel> ReadChannels(StuS7PlusRoleBinding roles, DetachedController controller,
-            List<string> paths) {
+            S7PlusTypeTree tree) {
+            var paths = tree.Paths;
             var addSelected = Bind<Int1>(roles.AddSelectedPath);
             var constructName = Bind<Ptr0>(roles.MfcCStringConstruct);
             var assignName = Bind<WideAssign>(roles.MfcCStringAssign);
@@ -329,7 +330,8 @@ namespace McgsInternalBridge {
                         int index = Marshal.ReadInt32(row, 4);
                         Check(index >= 0 && indices.Add(index) && path == fullPath && pending.Remove(path),
                             "Native S7Plus selected DTO identity or path disagrees with the symbol tree.");
-                        var item = new Channel { Path = path, Alias = WideText(row, 0x28), Comment = WideText(row, 0x2c) };
+                        var item = new Channel { Path = path, ProjectKey = tree.ProjectKeys[path],
+                            Alias = WideText(row, 0x28), Comment = WideText(row, 0x2c) };
                         item.NativeType = Marshal.ReadInt32(row, 0x20);
                         item.DataType = Marshal.ReadInt32(row, 0x18);
                         item.RwDir = Marshal.ReadInt32(row, 0x1c);
@@ -411,7 +413,8 @@ namespace McgsInternalBridge {
         internal readonly List<string> Paths = new List<string>();
         internal readonly Dictionary<string, string> RootAliases = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, Definition> definitions = new Dictionary<string, Definition>(StringComparer.Ordinal);
-        private readonly HashSet<string> pathsSeen = new HashSet<string>(StringComparer.Ordinal);
+        // Path text is ambiguous when a root alias contains a section name.
+        internal readonly Dictionary<string, string> ProjectKeys = new Dictionary<string, string>(StringComparer.Ordinal);
         private int nodes;
 
         internal static string SelectKey(IEnumerable<string> keys, string selector) {
@@ -430,18 +433,6 @@ namespace McgsInternalBridge {
                 }
             }
             return matches == 1 ? match : null;
-        }
-
-        internal static string ProjectForPath(IDictionary<string, string> aliases, string path) {
-            string found = null;
-            int length = 0;
-            foreach (var pair in aliases) {
-                if (pair.Value.Length <= length ||
-                    !path.StartsWith(pair.Value + ".", StringComparison.OrdinalIgnoreCase)) continue;
-                found = pair.Key;
-                length = pair.Value.Length;
-            }
-            return found;
         }
 
         internal static S7PlusTypeTree Read(byte[] inner, IDictionary<string, string> aliases, string cpu = null,
@@ -604,7 +595,7 @@ namespace McgsInternalBridge {
                         writer.Write(encodedName);
                         offset = project.NameEnd;
                     }
-                    if (expand) Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0);
+                    if (expand) Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0, null);
                     if (offset == 0) return bytes;
                     writer.Write(bytes, offset, bytes.Length - offset);
                     return rewritten.ToArray();
@@ -612,7 +603,7 @@ namespace McgsInternalBridge {
             }
         }
 
-        private void Walk(string type, string path, HashSet<string> active, int depth) {
+        private void Walk(string type, string path, HashSet<string> active, int depth, string projectKey) {
             Check(depth <= 256 && ++nodes <= MaxNodes && path.Length <= 32768, "Oversized S7Plus symbol tree.");
             if (type.Length == 0) {
                 EmptySkipped++;
@@ -621,12 +612,15 @@ namespace McgsInternalBridge {
             Definition definition;
             Check(definitions.TryGetValue(type, out definition) && active.Add(type), "Missing or cyclic S7Plus type: " + type);
             if (definition.Kind == 0) {
-                Check(path.Length > 0 && pathsSeen.Add(path), "Duplicate or empty S7Plus channel path.");
+                Check(projectKey != null && path.Length > 0 && !ProjectKeys.ContainsKey(path),
+                    "Duplicate or unowned S7Plus channel path.");
+                ProjectKeys.Add(path, projectKey);
                 Paths.Add(path);
             } else if (definition.Kind == 2) {
                 foreach (Member member in definition.Members) {
                     Check(member.Name.Length > 0, "Empty S7Plus symbol name.");
-                    Walk(member.Type, path.Length == 0 ? member.Name : path + "." + member.Name, active, depth + 1);
+                    Walk(member.Type, path.Length == 0 ? member.Name : path + "." + member.Name, active, depth + 1,
+                        depth == 0 ? member.Type : projectKey);
                 }
             } else {
                 long combinations = 1;
@@ -636,19 +630,19 @@ namespace McgsInternalBridge {
                     combinations *= width;
                 }
                 Check(definition.Element.Length > 0, "Unresolved S7Plus array element type.");
-                Expand(definition, 0, path, active, depth);
+                Expand(definition, 0, path, active, depth, projectKey);
             }
             active.Remove(type);
         }
 
-        private void Expand(Definition definition, int rank, string path, HashSet<string> active, int depth) {
+        private void Expand(Definition definition, int rank, string path, HashSet<string> active, int depth, string projectKey) {
             if (rank == definition.Dimensions.Count) {
-                Walk(definition.Element, path, active, depth + 1);
+                Walk(definition.Element, path, active, depth + 1, projectKey);
                 return;
             }
             Axis axis = definition.Dimensions[rank];
             for (long i = axis.First; i <= axis.Last; i++)
-                Expand(definition, rank + 1, path + "[" + i.ToString(CultureInfo.InvariantCulture) + "]", active, depth);
+                Expand(definition, rank + 1, path + "[" + i.ToString(CultureInfo.InvariantCulture) + "]", active, depth, projectKey);
         }
 
         private static int Count(BinaryReader reader, int minimumSize) {

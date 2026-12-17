@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from difflib import SequenceMatcher
 from enum import StrEnum
+import hashlib
 import json
 import re
 from typing import Any
@@ -54,9 +55,31 @@ class _LocatedChannel(HmiChannelSnapshot):
     logical_address: str | None = None
 
 
+@dataclass
+class IndexedStuChannel(HmiChannelSnapshot):
+    """An absent member is evidence only for the PLC index actually queried."""
+    manifest_sha256: str = ""
+    # These PLC keys may veto ADD/DELETE, never authorize an inferred binding.
+    disputed_table_keys: list[str] = field(default_factory=list)
+
+
+def stu_index_digest(rows):
+    def identity(row):
+        if isinstance(row, CanonicalTagIR):
+            return (row.symbolic_path, row.container_kind, row.container_name, row.db_number,
+                    row.unit_name, row.folder_path, row.symbol_parts)
+        return (row["plc_tag"], row["container_kind"], row.get("gvl"), row.get("db_number"),
+                row.get("unit_name"), row.get("folder_path", []), row["symbol_parts"])
+
+    keys = sorted(json.dumps(identity(r), ensure_ascii=False, separators=(",", ":")) for r in rows)
+    return hashlib.sha256("\n".join(keys).encode("utf-8")).hexdigest()
+
+
 def _as_channel(value):
     if not isinstance(value, dict):
         return value
+    if "manifest_sha256" in value:
+        return IndexedStuChannel.from_dict(value)
     if {"container_name", "db_bit_offset", "logical_address"} & value.keys():
         return _LocatedChannel.from_dict(value)
     return HmiChannelSnapshot.from_dict(value)
@@ -76,11 +99,30 @@ class ReconcileItem(JsonModel):
     reason: str = ""
     confidence: float = 1.0
     rename_modes: tuple[str, ...] = ()
+    approved_channel_paths: tuple[str, ...] = ()
     hmi_var_name: str = ""
+    # An approved set alone says nothing about *why* each peer retired.
+    missing_channel_paths: tuple[str, ...] = ()
+    revoked_by_path: dict[str, CanonicalTagIR] = field(default_factory=dict)
 
     def __post_init__(self):
         self.action = ReconcileAction(self.action)
         self.rename_modes = tuple(self.rename_modes)
+        paths = self.approved_channel_paths
+        if (not isinstance(paths, (list, tuple)) or any(not isinstance(p, str) or not p.strip() for p in paths)
+                or len({p.casefold() for p in paths}) != len(paths)):
+            raise ValueError("获准退役的路径无效或重复")
+        self.approved_channel_paths = tuple(paths)
+        missing = self.missing_channel_paths
+        if (not isinstance(missing, (list, tuple)) or any(not isinstance(p, str) or not p for p in missing)
+                or len(set(missing)) != len(missing) or not isinstance(self.revoked_by_path, dict)):
+            raise ValueError("逐通道退役证据无效或重复")
+        self.missing_channel_paths = tuple(missing)
+        self.revoked_by_path = {p: CanonicalTagIR.from_dict(t) if isinstance(t, dict) else t
+                                for p, t in self.revoked_by_path.items()}
+        if any(not isinstance(p, str) or not p.strip() or not isinstance(t, CanonicalTagIR)
+               for p, t in self.revoked_by_path.items()):
+            raise ValueError("逐通道撤权证据无效")
         self.channel = _as_channel(self.channel)
         for name, cls in (("variable", HmiVariableRecord), ("plc_tag", CanonicalTagIR)):
             value = getattr(self, name)
@@ -233,15 +275,15 @@ def validate_cleanup_references(variable: HmiVariableRecord, channel: HmiChannel
         if len({p.casefold() for p in paths}) != len(paths) or any(p not in paths for p in allowed):
             raise ValueError("联动删除的设备通道重复或缺少目标通道")
         allowed = paths
+    if allowed and not _get(reference, "device_channels"):
+        raise ValueError("引用清单缺少设备通道绑定")
     sources = [variable.bound_channels, _get(reference, "device_channels")]
     if bound_channels is not None:
         sources.append(bound_channels)
     for source in sources:
         paths = _paths(source, variable)
-        if paths and Counter(paths) != Counter(allowed):
+        if Counter(paths) != Counter(allowed):
             raise ValueError("变量仍绑定其他设备通道或存在重复绑定")
-    if allowed and not _get(reference, "device_channels"):
-        raise ValueError("引用清单缺少设备通道绑定")
 
 
 def linked_channel_paths(variable, channels, *, manual=False):
@@ -307,6 +349,23 @@ def _reference_labels(channel, variable, ref, bindings, *, group_delete=False):
 def _eligible(tag):
     return (tag.eligibility == "eligible" and tag.external_accessible is not False
             and tag.external_visible is not False)
+
+
+def _native_owner_key(channels, binding):
+    """Resolve once across all observed owners, including occupied siblings."""
+    from engine.adapters.hmi.stu_bindings import cpu_key
+    keys = {ch.native_cpu for ch in channels if ch.native_cpu}
+    if not keys:
+        return None
+    return cpu_key(keys, _get(binding, "plc_cpu"))
+
+
+def _native_owner_matches(ch, binding, *, owner=None):
+    if ch.occupancy_only or ch.unresolved_parts:
+        return False
+    if not ch.native_cpu:
+        return True
+    return ch.native_cpu == (owner if owner is not None else _native_owner_key([ch], binding))
 
 
 def observed_tier(policy, ch, var, ref, bound):
@@ -453,10 +512,15 @@ def reconcile(plc_tags, hmi_channels, hmi_variables, reference_map=None, policy=
         variables[name] = by_id[var.var_id] = var
 
     channels = [_as_channel(ch) for ch in hmi_channels]
+    native_owner = _native_owner_key(channels, binding) or ""
     bindings = defaultdict(list)
     peers = defaultdict(list)
     keys, matches = [], Counter()
     disputed = set()
+    occupied = set()
+    manifest_sha = None
+    incomplete_index = False
+    disputed_tables = set()
     for idx, ch in enumerate(channels):
         # Even a broken binding protects *both* its claimed ID and name
         # from being falsely classified as unused internal variables.
@@ -467,6 +531,24 @@ def reconcile(plc_tags, hmi_channels, hmi_variables, reference_map=None, policy=
         for var_id in ids:
             bindings[var_id].append(_path(ch))
             peers[var_id].append(ch)
+        indexed = isinstance(ch, IndexedStuChannel)
+        if indexed and manifest_sha is None:
+            manifest_sha = stu_index_digest(plc.values())
+        raw_stu = (ch.native_scope == "selected" and _get(binding, "hmi_mode") == "offline_mcs"
+                   and ch.symbolic_path == ch.hmi_channel_path and not indexed)
+        if (raw_stu or not _native_owner_matches(ch, binding, owner=native_owner)
+                or indexed and ch.manifest_sha256 != manifest_sha):
+            # Retain all of the edges above, but never match, adopt or grant
+            # cleanup rights to a foreign or unresolved native member.
+            occupied.add(idx)
+            if (indexed and ch.disputed_table_keys and ch.native_scope == "unresolved"
+                    and native_owner and ch.native_cpu == native_owner and ch.manifest_sha256 == manifest_sha):
+                disputed_tables.update(ch.disputed_table_keys)
+            elif ch.native_scope in ("selected", "unknown", "unresolved"):
+                incomplete_index = True
+            disputed.add(idx)
+            keys.append("")
+            continue
         key = ch.canonical_key.casefold()
         candidates = symbols.get(_symbol(ch).casefold(), [])
         if not key and len(candidates) == 1:
@@ -485,6 +567,19 @@ def reconcile(plc_tags, hmi_channels, hmi_variables, reference_map=None, policy=
     missing = {i: (ch, by_id.get(ch.hmi_var_id)) for i, ch in enumerate(channels)
                if i not in disputed and keys[i] not in plc and _symbol(ch) and matches[keys[i]] == 1}
     pairs, ambiguous_old, ambiguous_new = _pair_renames(missing, added)
+    # Keep any competing rename clues ambiguous on both sides.
+    pairs = {i: pair for i, pair in pairs.items() if pair[0] not in disputed_tables}
+    # Prove retirement over the complete peer set before coalescing an ID.
+    # A missing point cannot speak for its live, pending or disputed siblings.
+    retirement = {}
+    for idx, ch in enumerate(channels):
+        tag = plc.get(keys[idx])
+        if (idx in missing and idx not in pairs and idx not in ambiguous_old or
+                tag and idx not in disputed and matches[keys[idx]] == 1
+                and tag.eligibility != "pending_validation"
+                and tag.symbolic_path.casefold() == _symbol(ch).casefold()
+                and (tag.external_accessible is False or tag.external_visible is False)):
+            retirement[id(ch)] = tag
     grouped = set()
     destinations = set()
     items = []
@@ -494,6 +589,8 @@ def reconcile(plc_tags, hmi_channels, hmi_variables, reference_map=None, policy=
 
     ordinary = "auto_apply" if policy == "option_a" else "require_confirm"
     for idx, ch in enumerate(channels):
+        if idx in occupied:
+            continue
         key = keys[idx]
         tag = plc.get(key)
         var = by_id.get(ch.hmi_var_id) or variables.get(ch.hmi_var_name.casefold())
@@ -546,18 +643,24 @@ def reconcile(plc_tags, hmi_channels, hmi_variables, reference_map=None, policy=
             try:
                 if idx in ambiguous_old:
                     raise ValueError("存在未确定的重命名候选，需先核对")
+                if any(id(peer) not in retirement for peer in peers[ch.hmi_var_id]):
+                    raise ValueError("仍有存活或未核实的共享通道，禁止整组删除")
                 linked = linked_channel_paths(var, peers[ch.hmi_var_id])
                 validate_cleanup_references(var, ch, ref, bound_channels=bound, linked_paths=linked)
                 if var.var_id in grouped:
                     continue
                 grouped.add(var.var_id)
                 mode = "delete_channel_and_variable"
+                proof = {_path(peer): retirement[id(peer)] for peer in peers[var.var_id]}
+                record.update(missing_channel_paths=tuple(p for p, t in proof.items() if t is None),
+                              revoked_by_path={p: t for p, t in proof.items() if t is not None})
                 labels = []
                 if len(linked) > 1:
                     reason += f"，将联动删除全部 {len(linked)} 条关联通道及实时库变量"
             except ValueError as error:
                 reason += f"，{error}"
             emit(ReconcileAction.PLC_DELETED_CHANNEL, reason, cleanup_mode=mode,
+                 approved_channel_paths=tuple(linked) if mode == "delete_channel_and_variable" else (),
                  execution_tier=ordinary if mode == "delete_channel_and_variable" else "require_confirm",
                  blocked_by_references=bool(labels), hmi_references=labels, **record)
 
@@ -572,6 +675,14 @@ def reconcile(plc_tags, hmi_channels, hmi_variables, reference_map=None, policy=
             continue  # Report the precise validation error on the item below.
     reserved.update(name for name, count in targets.items() if count > 1)
     for key, tag in sorted(added.items()):
+        if key in disputed_tables:
+            emit(ReconcileAction.PLC_ONLY_NEW, "变量表已变化，请核实原通道与 PLC 符号的对应关系",
+                 plc_tag=tag, cleanup_mode="review_only")
+            continue
+        if incomplete_index and tag.platform == "tia_portal":
+            emit(ReconcileAction.PLC_ONLY_NEW, "设备归属或 PLC 清单未核实，不能推断为新增",
+                 plc_tag=tag, cleanup_mode="review_only")
+            continue
         try:
             alias = planned_name(binding, tag, root=root)
             if protected_name(alias):

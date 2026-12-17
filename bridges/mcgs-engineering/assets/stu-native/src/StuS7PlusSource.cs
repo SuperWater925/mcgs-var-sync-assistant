@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -46,6 +47,9 @@ namespace McgsInternalBridge {
         private delegate int LoadProjectFn(IntPtr file, ref IntPtr root, uint flags);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int ChildCountFn(IntPtr root, out uint count);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int SaveCacheFn(IntPtr root, IntPtr file);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -82,27 +86,34 @@ namespace McgsInternalBridge {
                 CultureInfo.InvariantCulture, out major) && major >= 21;
         }
 
-        internal static string CopyProjectInputs(string path, string stageDirectory) {
+        private static IEnumerable<string> StorageFiles(string folder) {
+            string system = Path.Combine(folder, "System");
+            if (!Directory.Exists(system)) yield break;
+            foreach (string part in Directory.GetFiles(system, "PEData*", SearchOption.TopDirectoryOnly)) {
+                string name = Path.GetFileName(part);
+                if (name.StartsWith("PEData", StringComparison.OrdinalIgnoreCase) &&
+                    (name.EndsWith(".idx", StringComparison.OrdinalIgnoreCase) ||
+                     name.EndsWith(".plf", StringComparison.OrdinalIgnoreCase)))
+                    yield return part;
+            }
+        }
+
+        internal static string CopyProjectInputs(string path, string stageDirectory,
+                Dictionary<string, string> hashes = null) {
             if (!IsProjectFile(path)) throw new InvalidOperationException("Unsupported TIA project, archive or session name.");
             string dst = Path.Combine(stageDirectory, "project" + Path.GetExtension(path));
-            string fromSystem = Path.Combine(Path.GetDirectoryName(path), "System");
             string toSystem = Path.Combine(stageDirectory, "System");
-            CopyVerified(path, dst);
-            if (Directory.Exists(fromSystem)) {
-                Directory.CreateDirectory(toSystem);
-                foreach (string part in Directory.GetFiles(fromSystem, "PEData*", SearchOption.TopDirectoryOnly)) {
-                    string name = Path.GetFileName(part);
-                    if (name.Equals("PEData.idx", StringComparison.OrdinalIgnoreCase) ||
-                        name.Equals("PEData.plf", StringComparison.OrdinalIgnoreCase) ||
-                        (name.StartsWith("PEData-", StringComparison.OrdinalIgnoreCase) &&
-                         name.EndsWith(".plf", StringComparison.OrdinalIgnoreCase)))
-                        CopyVerified(part, Path.Combine(toSystem, name));
+            CopyVerified(path, dst, hashes);
+            if (!Path.GetExtension(path).StartsWith(".zap", StringComparison.OrdinalIgnoreCase)) {
+                foreach (string part in StorageFiles(Path.GetDirectoryName(path))) {
+                    Directory.CreateDirectory(toSystem);
+                    CopyVerified(part, Path.Combine(toSystem, Path.GetFileName(part)), hashes);
                 }
             }
             return dst;
         }
 
-        private static void CopyVerified(string input, string output) {
+        private static void CopyVerified(string input, string output, Dictionary<string, string> hashes) {
             using (var source = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read)) {
                 long expectedLength = source.Length;
                 using (var target = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -110,18 +121,33 @@ namespace McgsInternalBridge {
                 source.Position = 0;
                 using (var check = new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.Read))
                 using (var algorithm = SHA256.Create()) {
-                    if (check.Length != expectedLength ||
-                        !String.Equals(Hex(algorithm.ComputeHash(source)), Hex(algorithm.ComputeHash(check)), StringComparison.Ordinal))
+                    string digest = Hex(algorithm.ComputeHash(source));
+                    if (check.Length != expectedLength || digest != Hex(algorithm.ComputeHash(check)))
                         throw new IOException("The isolated TIA input copy differs: " + Path.GetFileName(input));
+                    if (hashes != null) hashes.Add(output, digest);
+                }
+            }
+        }
+
+        private void CheckInputs(Dictionary<string, string> hashes) {
+            foreach (string part in StorageFiles(StageDirectory))
+                if (!hashes.ContainsKey(part)) throw new InvalidOperationException("Unexpected staged PEData component.");
+            using (var algorithm = SHA256.Create()) {
+                foreach (var item in hashes) {
+                    using (var stream = File.OpenRead(item.Key))
+                        if (Hex(algorithm.ComputeHash(stream)) != item.Value)
+                            throw new InvalidOperationException("Staged TIA inputs changed during AGLink load.");
                 }
             }
         }
 
         internal byte[] Read() {
             if (cache != null) return ReadCache(cache);
-            string isolatedPath = CopyProjectInputs(project, StageDirectory);
+            var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string isolatedPath = CopyProjectInputs(project, StageDirectory, hashes);
             string cachePath = Path.Combine(StageDirectory, "symbols.aglink");
             var loader = Export<LoadProjectFn>("LoadTIAProjectSymbols");
+            var children = Export<ChildCountFn>("GetChildCount");
             var writer = Export<SaveCacheFn>("SaveAGLinkSymbolsToFile");
             var release = Export<FreeRootFn>("FreeHandle");
             IntPtr root = IntPtr.Zero;
@@ -129,29 +155,37 @@ namespace McgsInternalBridge {
                 int status;
                 using (var input = new AgLinkPath(isolatedPath))
                     status = loader(input.Pointer, ref root, 0);
-                if (NeedsCompatibilityAlias(isolatedPath, status)) {
-                    if (root != IntPtr.Zero) {
-                        IntPtr failedRoot = root;
-                        root = IntPtr.Zero;
-                        int released = release(failedRoot);
-                        if (released != 0) throw new S7PlusAgLinkException("release rejected project", released);
-                    }
+                if (NeedsCompatibilityAlias(isolatedPath, status) && root == IntPtr.Zero &&
+                    !File.Exists(cachePath) && !Directory.Exists(cachePath)) {
                     string alias = Path.ChangeExtension(isolatedPath, ".ap20");
-                    CopyVerified(isolatedPath, alias);
+                    CheckInputs(hashes);
+                    CopyVerified(isolatedPath, alias, hashes);
+                    if (hashes[alias] != hashes[isolatedPath])
+                        throw new InvalidOperationException("AP20 alias differs from the staged project.");
                     AliasUsed = true;
                     using (var input = new AgLinkPath(alias))
                         status = loader(input.Pointer, ref root, 0);
                 }
                 if (status != 0) throw new S7PlusAgLinkException("project symbol load", status);
                 if (root == IntPtr.Zero) throw new InvalidOperationException("AGLink symbol loader returned no root.");
+                uint count;
+                status = children(root, out count);
+                if (status != 0) throw new S7PlusAgLinkException("symbol child count", status);
+                if (count == 0) throw new InvalidOperationException("AGLink symbol root is empty.");
+                if (File.Exists(cachePath) || Directory.Exists(cachePath))
+                    throw new InvalidOperationException("Unexpected AGLink output before cache save.");
                 using (var output = new AgLinkPath(cachePath)) {
                     status = writer(root, output.Pointer);
                     if (status != 0) throw new S7PlusAgLinkException("symbol cache save", status);
                 }
-                return ReadCache(cachePath);
             } finally {
-                if (root != IntPtr.Zero) release(root);
+                if (root != IntPtr.Zero) {
+                    int released = release(root);
+                    if (released != 0) throw new S7PlusAgLinkException("symbol root release", released);
+                }
             }
+            CheckInputs(hashes);
+            return ReadCache(cachePath);
         }
 
         private T Export<T>(string suffix) where T : class {

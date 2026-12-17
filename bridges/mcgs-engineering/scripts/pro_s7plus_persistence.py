@@ -4,8 +4,10 @@ The caller binds the editor, scope and request IDs and retains the raw receipts.
 Each callback submits once. A failed receipt may follow a real native write.
 """
 import hashlib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+
+from pro_s7plus_catalog import tag_driver
 
 
 ROOT85 = "project-check-original-root85"
@@ -108,11 +110,36 @@ def _direct(receipt, actions, project):
     return results
 
 
+def verify_store(target, configuration, probe):
+    """New UI names require a live STORE preflight from the same device and build."""
+    uid = target["uid"]
+    _require(tag_driver(uid), "unsupported Pro S7Plus STORE driver")
+    proof = probe.get("store_preflight")
+    if "store_preflight" not in probe and PureWindowsPath(uid).name.casefold() == "siemens_s7plus_1200_1500_tag.ui":
+        # Older engines have a literal STORE allowlist containing only this filename.
+        _require(probe.get("uid", uid) == uid and probe.get("configuration_sha256", configuration) == configuration,
+                 "legacy STORE driver or configuration mismatch")
+        return None
+    _expect(proof, uid=uid, configuration_sha256=_sha(configuration), supported=True, write_attempted=False)
+    path = probe.get("driver_path")
+    _require(probe.get("uid") == uid and probe.get("configuration_sha256") == configuration
+             and isinstance(proof.get("file_version"), str)
+             and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", proof["file_version"])
+             and any(int(n) for n in proof["file_version"].split("."))
+             and tag_driver(path) and PureWindowsPath(path).name.casefold() == PureWindowsPath(uid).name.casefold()
+             and (not PureWindowsPath(uid).is_absolute() or PureWindowsPath(path) == PureWindowsPath(uid)),
+             "invalid S7Plus STORE version, configuration or UID")
+    _sha(proof.get("image_sha256"))
+    return proof
+
+
 def save_project(execute, project: Path, *, populated=None) -> dict:
     """Flush both modules, save the root once and independently hash its output."""
     before = _file(project)
     actions = save_actions()
     if populated is not None:
+        _require(tag_driver(populated.get("uid")), "unsupported Pro S7Plus STORE driver")
+        _sha(populated.get("configuration_sha256"))
         actions[0]["after"]["verify_populated_s7plus"] = {
             **populated, "project_sha256": before["project_sha256"]}
     receipt = execute("save", actions)

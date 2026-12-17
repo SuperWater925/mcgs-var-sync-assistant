@@ -145,9 +145,11 @@ def validate_delete_spec(operation, text):
     if spec.get('save'):
         raise DeleteSpecError('compile_and_readback_required')
     if operation == DEVICE_CHANNEL_DELETE_COMMAND:
-        if spec.keys() - {'device', 'channels', 'save'} or not {'device', 'channels'} <= spec.keys():
+        if spec.keys() - {'device', 'full_path', 'channels', 'save'} or not {'device', 'channels'} <= spec.keys():
             raise DeleteSpecError('bad_fields')
         _delete_label(spec['device'])
+        if 'full_path' in spec and not _qualified_path_matches(spec):
+            raise DeleteSpecError('bad_name')
         targets = spec['channels']
     elif operation == DATA_DELETE_BATCH_COMMAND:
         if spec.keys() - {'variables', 'delete_bound_channels', 'force_referenced', 'save'} or 'variables' not in spec:
@@ -590,6 +592,54 @@ def valid_s7plus_text(value, maximum):
         return False
 
 
+def _qualified_path_matches(options, receipt=None):
+    path = options['full_path']
+    if not _freetag_path(path):
+        return False
+    device = options.get('device') or path[-1]
+    if not isinstance(device, str) or device.casefold() not in (path[-1].casefold(), '/'.join(path).casefold()):
+        return False
+    if receipt is None:
+        return True
+    actual = receipt.get('full_path')
+    return (_freetag_path(actual) and actual[-1] == receipt.get('device')
+            and [s.casefold() for s in path] == [s.casefold() for s in actual])
+
+
+def _s7plus_project_rows_match(options, result):
+    cpu = options.get('cpu')
+    rows = result.get('channels')
+    roots = result.get('root_aliases')
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return False
+    if not cpu and roots is None and not any('project_key' in r for r in rows):
+        return 'selected_project_keys' not in result
+    if (not isinstance(roots, dict) or not roots
+            or any(not valid_s7plus_text(x, 32767) for pair in roots.items() for x in pair)
+            or len({k.casefold() for k in roots}) != len(roots)
+            or len({a.casefold() for a in roots.values()}) != len(roots)):
+        return False
+    expected = None
+    if cpu:
+        folded = cpu.casefold()
+        exact = [k for k in roots if k.casefold() == folded]
+        matches = exact or [k for k in roots if ('/' not in k or '/' not in cpu)
+                            and k.casefold().split('/')[-1] == folded.split('/')[-1]]
+        if len(matches) != 1:
+            return False
+        expected = matches[0]
+        if result.get('status') != 'plan_conflicts' and result.get('live_project_key') != expected:
+            return False
+    owners = []
+    for row in rows:
+        key = row.get('project_key')
+        if (not isinstance(key, str) or key not in roots or expected and key != expected
+                or not isinstance(row.get('tag'), str) or not row['tag'].startswith(roots[key] + '.')):
+            return False
+        owners.append(key)
+    return result.get('selected_project_keys', list(dict.fromkeys(owners))) == list(dict.fromkeys(owners))
+
+
 def _s7plus_target_matches(requested, receipt):
     leaf = receipt.get('device')
     if not valid_s7plus_text(leaf, 32767):
@@ -617,7 +667,7 @@ def validate_device_s7plus_options(options, *, importing, family='stu'):
         defaults.update(batch_size=2000, save=False)
         allowed.update(('batch_size', 'save'))
     if family == 'stu':
-        allowed.update(('cpu', 'var_prefix', 'root_aliases', 'allow_dirty', 'reuse_existing_obj'))
+        allowed.update(('cpu', 'var_prefix', 'root_aliases', 'allow_dirty', 'reuse_existing_obj', 'full_path'))
         if importing:
             allowed.add('compile')
     if not isinstance(options, dict) or options.keys() - allowed:
@@ -637,6 +687,10 @@ def validate_device_s7plus_options(options, *, importing, family='stu'):
     normalized = {**defaults, **options}
     if normalized.get('device') == '':
         normalized.pop('device')
+    if 'full_path' in normalized:
+        if not _qualified_path_matches(normalized):
+            raise ValueError('Stu S7Plus device and full_path disagree')
+        normalized.setdefault('device', normalized['full_path'][-1])
     if 'device' in normalized and not valid_s7plus_text(normalized['device'], 32767):
         raise ValueError('Stu S7Plus device must be non-empty text')
     for key, default in defaults.items():
@@ -689,7 +743,9 @@ def validate_device_s7plus_options(options, *, importing, family='stu'):
         if not isinstance(rows, list):
             raise ValueError('Stu S7Plus tags must be a list')
         if not rows:
-            # An explicit empty selection must never expand to an import of all tags.
+            # Only a read-only empty preview is meaningful. Never publish a cache or run other selectors.
+            if importing or 'path_prefixes' in options or 'cache_out' in options:
+                raise ValueError('S7Plus empty tags cannot import, export or select by prefix')
             normalized['import_all'] = False
         tags = set()
         for row in rows:
@@ -987,12 +1043,13 @@ def create_specification(path):
 
 def device_catalog_specification(path):
     options = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-    if not isinstance(options, dict) or options.keys() - {'device', 'include_channels'}:
-        raise ValueError('Device catalog accepts optional device and include_channels')
+    if not isinstance(options, dict) or options.keys() - {'device', 'include_channels', 'include_native_ids'}:
+        raise ValueError('Device catalog accepts optional device, include_channels and include_native_ids')
     if 'device' in options and not valid_text(options['device']):
         raise ValueError('Device catalog device filter must be text')
-    if 'include_channels' in options and type(options['include_channels']) is not bool:
-        raise ValueError('Device catalog include_channels must be boolean')
+    for key in ('include_channels', 'include_native_ids'):
+        if key in options and type(options[key]) is not bool:
+            raise ValueError(f'Device catalog {key} must be boolean')
     return options
 
 
@@ -1017,20 +1074,71 @@ def data_create_batch_specification(path):
     return options
 
 
+def _freetag_path(value, *, parent=False):
+    return (isinstance(value, list) and (parent or bool(value)) and
+            all(valid_s7plus_text(part, 32767) and not any(ord(c) < 32 for c in part) for part in value))
+
+
+def _freetag_target_matches(options, row):
+    """Compare segments, never a joined string (a segment can contain '/')."""
+    path = row.get('full_path')
+    leaf = row.get('device')
+    if not _freetag_path(path) or not valid_page_name(leaf) or path[-1] != leaf:
+        return False
+    if 'native_id' in options and (not nonnegative_int32(row.get('native_id'))
+                                   or row['native_id'] != options['native_id']):
+        return False
+    parts = [s.casefold() for s in path]
+    return (('device' not in options or options['device'].casefold() == parts[-1])
+            and ('full_path' not in options or [s.casefold() for s in options['full_path']] == parts)
+            and ('parent_path' not in options or [s.casefold() for s in options['parent_path']] == parts[:-1]))
+
+
 def device_freetag_import_specification(path):
-    options = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('Duplicate FreeTag JSON field')
+        return fields
+
+    options = json.loads(Path(path).read_text(encoding='utf-8-sig'), object_pairs_hook=unique_fields)
     allowed = {
-        'device', 'xml_path', 'tags', 'import_all', 'var_prefix',
+        'device', 'full_path', 'device_path', 'parent_path', 'native_id',
+        'xml_path', 'tags', 'import_all', 'var_prefix',
         'auto_create_variables', 'bind_variables', 'preserve_existing_bindings',
         'skip_existing_channels', 'save', 'compile', 'allow_dirty',
     }
     if not isinstance(options, dict):
         raise ValueError('Expected an object for Stu device-freetag-import')
-    options = {key: value for key, value in options.items() if key in allowed}
+    # Strip known export metadata locally. Unknown selectors must still fail closed.
+    options.pop('vendor_version', None)
+    if options.keys() - allowed:
+        raise ValueError('Unknown Stu FreeTag options: ' + ', '.join(sorted(options.keys() - allowed)))
     if options.get('device') == '':
         options.pop('device')
-    if ('device' in options and not valid_page_name(options['device'])) or not valid_page_name(options.get('xml_path')):
+    if ('device' in options and not _freetag_path([options['device']])) or not valid_page_name(options.get('xml_path')):
         raise ValueError('Stu device-freetag-import requires xml_path and a valid device if supplied')
+    if 'native_id' in options and not nonnegative_int32(options['native_id']):
+        raise ValueError('Invalid FreeTag native_id')
+    for key in ('full_path', 'device_path', 'parent_path'):
+        if key in options and not _freetag_path(options[key], parent=key == 'parent_path'):
+            raise ValueError(f'Invalid FreeTag {key} array')
+    if 'device_path' in options:
+        if 'full_path' in options and options['full_path'] != options['device_path']:
+            raise ValueError('Conflicting FreeTag device paths')
+        options['full_path'] = options.pop('device_path')
+    device = options.get('device', '')
+    full = options.get('full_path')
+    if '/' in device and (not full or device.casefold() != full[-1].casefold()):
+        parts = device.split('/')
+        if not _freetag_path(parts) or full and [s.casefold() for s in parts] != [s.casefold() for s in full]:
+            raise ValueError('Conflicting FreeTag device path')
+        full = options.setdefault('full_path', parts)
+        options['device'] = parts[-1]
+    if full:
+        options.setdefault('device', full[-1])
+        if not _freetag_target_matches(options, dict(options, device=full[-1])):
+            raise ValueError('Conflicting FreeTag device, full_path or parent_path')
     if not Path(options['xml_path']).is_absolute():
         raise ValueError('Stu device-freetag-import xml_path must be an absolute path')
     for flag in ('import_all', 'auto_create_variables', 'bind_variables', 'preserve_existing_bindings',
@@ -1050,7 +1158,9 @@ def device_freetag_import_specification(path):
             elif isinstance(row, dict):
                 if not valid_page_name(row.get('tag')):
                     raise ValueError('Each tag object requires tag and optional var_name/native_type/comment/unit')
-                tags[index] = {k: v for k, v in row.items() if k in ('tag', 'var_name', 'native_type', 'comment', 'unit')}
+                row.pop('custom', None)
+                if row.keys() - {'tag', 'var_name', 'native_type', 'comment', 'unit'}:
+                    raise ValueError('Unknown Stu FreeTag tag option')
                 if isinstance(row.get('var_name'), str) and row['var_name'].startswith('$'):
                     raise ValueError('Cannot bind a FreeTag channel to a system variable')
                 if 'native_type' in row and (type(row['native_type']) is not int or row['native_type'] not in (1, 2, 3)):
@@ -1923,7 +2033,7 @@ class Connection:
             'expected_process_id': self.process_id, 'expected_ui_thread_id': self.thread_id,
             'expected_creation_filetime': self.creation_filetime,
         }
-        if operation in (*lifecycle.WIRE_ACTIONS, DEVICE_S7PLUS_IMPORT_COMMAND, *DELETE_COMMANDS):
+        if operation in (*lifecycle.WIRE_ACTIONS, DEVICE_S7PLUS_IMPORT_COMMAND, DEVICE_FREETAG_IMPORT_COMMAND, *DELETE_COMMANDS):
             request['expected_engine_sha256'] = self.engine_sha
         if operation in BATCH_COMMANDS:
             request['options'] = BATCH_SPECIFICATIONS[operation](spec)
@@ -2005,6 +2115,21 @@ class Connection:
         mismatches = [key for key, value in expected.items()
                       if type(result.get(key)) is not type(value) or result.get(key) != value]
         requested = request['op'] if request is not None else None
+        if requested == DEVICE_FREETAG_IMPORT_COMMAND and not _freetag_target_matches(request['options'], result):
+            mismatches.append('device')
+        if requested in (*DEVICE_S7PLUS_COMMANDS, DEVICE_CHANNEL_DELETE_COMMAND) and 'full_path' in request['options']:
+            options = request['options']
+            if not _qualified_path_matches(options, result):
+                mismatches.append('full_path')
+            if requested == DEVICE_CHANNEL_DELETE_COMMAND:
+                removed = result.get('removed_channels')
+                if (not isinstance(removed, list) or len(removed) != len(options['channels'])
+                        or any(not isinstance(r, dict) or not _qualified_path_matches(options, r) for r in removed)):
+                    mismatches.append('removed_channels.full_path')
+        if requested in DEVICE_S7PLUS_COMMANDS and result.get('status') in (
+                'plan_conflicts', 'planned', 'imported_and_saved', 'imported_unsaved'):
+            if not _s7plus_project_rows_match(request['options'], result):
+                mismatches.append('channels.project_key')
         if requested in DEVICE_S7PLUS_COMMANDS and not _s7plus_target_matches(request['options'].get('device'), result):
             mismatches.append('device')
         if requested in DEVICE_S7PLUS_COMMANDS and result.get('status') in (
@@ -2113,7 +2238,7 @@ def bind(connection):
     return layout, edit_batch_client
 
 
-def select_tag_device(catalog, operation):
+def _complete_device_rows(catalog):
     """Choose one compatible device from a verified, complete read-only catalog."""
     rows = catalog.get('devices')
     if (catalog.get('ok') is not True or catalog.get('op') != DEVICE_CATALOG_COMMAND
@@ -2122,6 +2247,34 @@ def select_tag_device(catalog, operation):
             or len(rows) != catalog.get('device_count')
             or len(rows) != catalog.get('total_device_count', len(rows))):
         raise ValueError('Cannot resolve the target without a complete Stu device catalog')
+    return rows
+
+
+def _pin_freetag_device(options, catalog):
+    # Older bridges can ignore native_id. Require the same read-only identity
+    # before submitting any qualified write, then pin the complete native path.
+    rows = _complete_device_rows(catalog)
+    if (not nonnegative_int32(catalog.get('device_count'))
+            or not nonnegative_int32(catalog.get('total_device_count'))
+            or any(type(r.get('is_tag_device')) is not bool or r['is_tag_device'] and (
+                not _freetag_path(r.get('full_path')) or r['full_path'][-1] != r.get('name')
+                or 'native_id' in options and not nonnegative_int32(r.get('native_id'))) for r in rows)):
+        raise ValueError('Incomplete FreeTag device identity catalog')
+    matches = [r for r in rows if r.get('is_tag_device') is True
+               and _freetag_target_matches(options, dict(r, device=r.get('name')))]
+    if len(matches) != 1:
+        raise ValueError('FreeTag device path or native_id is absent or ambiguous')
+    row = matches[0]
+    path = row['full_path']
+    parent = path[-2] if len(path) > 1 else ''
+    depth = row.get('depth', len(path) - 1)
+    if type(depth) is not int or depth != len(path) - 1 or row.get('parent_name', parent) != parent:
+        raise ValueError('Inconsistent FreeTag device parent chain')
+    options.update(device=row['name'], full_path=list(path))
+
+
+def select_tag_device(catalog, operation):
+    rows = _complete_device_rows(catalog)
     names = []
     for row in rows:
         if not row.get('is_tag_device'):
@@ -2164,11 +2317,19 @@ def execute(args, connection, layout, queue):
         else:
             request = connection.request(args.command, project, getattr(args, 'page_id', None),
                                          getattr(args, 'page', None), getattr(args, 'spec', None))
-            if request['op'] in (*DEVICE_S7PLUS_COMMANDS, DEVICE_FREETAG_IMPORT_COMMAND) and not request['options'].get('device'):
+            qualified = (request['op'] == DEVICE_FREETAG_IMPORT_COMMAND and
+                         bool({'parent_path', 'full_path', 'native_id'}.intersection(request['options'])))
+            if qualified or (request['op'] in (*DEVICE_S7PLUS_COMMANDS, DEVICE_FREETAG_IMPORT_COMMAND)
+                             and not request['options'].get('device')):
                 query = connection.request(DEVICE_CATALOG_COMMAND, project)
+                if qualified:
+                    query['options'] = dict(include_channels=False, include_native_ids='native_id' in request['options'])
                 raw = queue.submit(query, 'stu-select-' + uuid.uuid4().hex, args.timeout)
                 catalog = connection.verify_receipt(raw, project, query)
-                request['options']['device'] = select_tag_device(catalog, request['op'])
+                if qualified:
+                    _pin_freetag_device(request['options'], catalog)
+                else:
+                    request['options']['device'] = select_tag_device(catalog, request['op'])
             request_id = args.id or 'stu-' + args.command + '-' + uuid.uuid4().hex
             result = connection.verify_receipt(queue.submit(request, request_id, args.timeout), project, request)
     except (client.SubmissionError, client.QueueTimeout) as error:

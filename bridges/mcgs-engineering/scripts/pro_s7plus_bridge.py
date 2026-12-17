@@ -71,7 +71,8 @@ class ProBridge:
         require(math.isfinite(self.timeout) and self.timeout > 0, "A positive finite timeout is required")
         self.report = report
         self.identity = self.root = None
-        self.expected_sha = digest(project)
+        self.catalog_only = getattr(args, "catalog_only", False) is True
+        self.expected_sha = None if self.catalog_only else digest(project)
         report.update(scope_config=str(self.scope), scope_sha256=self.pin,
                       project_sha256_before=self.expected_sha, requests=[])
 
@@ -85,12 +86,30 @@ class ProBridge:
             identity[key] = value
         require(all(identity[key] == value for key, value in self.expected_identity.items()),
                 "Receipt does not match the selected Pro connection")
+        actual = Path(receipt["actual_project"])
+        require(actual.is_absolute() and ".." not in actual.parts, "Invalid Pro actual project path")
         require(all(type(identity[k]) is int and identity[k] > 0 for k in
                     ("process_id", "creation_filetime", "native_thread_id"))
                 and re.fullmatch("[0-9a-f]{64}", identity["editor_image_sha256"])
-                and Path(check["actual_project"]).resolve() == Path(receipt["actual_project"]).resolve(),
+                and (check is receipt or Path(check["actual_project"]).resolve() == actual.resolve()),
                 "Incorrect Pro editor/project identity")
-        require(Path(receipt["actual_project"]).resolve() == self.project, "PRO_OTHER_PROJECT")
+        # A locked MCP may be open via a different hard link. Only a correlated
+        # native metadata comparison can establish equivalence for the picker.
+        same = actual == self.project if self.catalog_only else actual.resolve() == self.project
+        if "catalog_same_file" in receipt or "catalog_requested_project" in receipt:
+            require(self.catalog_only and op == INSPECT and receipt.get("catalog_same_file") is True
+                    and receipt.get("other_project", False) is False
+                    and Path(receipt.get("catalog_requested_project") or "") == self.project,
+                    "Invalid Pro catalog file identity")
+            same = True
+        if not same:
+            require(op == INSPECT and receipt.get("other_project") is True
+                    and receipt.get("write_attempted") is False and self.identity is None,
+                    "Unexpected change of Pro project")
+            self.report.update(editor=identity, other_project=True, actual_project=receipt["actual_project"],
+                               write_attempted=False)
+            raise ValueError("PRO_OTHER_PROJECT")
+        require(receipt.get("other_project", False) is False, "Conflicting Pro document evidence")
         if self.identity is None:
             self.identity = self.report["editor"] = identity
         require(identity == self.identity, "Pro editor generation or UI thread changed")
@@ -98,6 +117,10 @@ class ProBridge:
             require(receipt["state_before"]["root"] == self.root, "Unexpected document before Close")
             self.root = receipt["state_after"]["root"]
             return
+        if self.catalog_only:
+            require(op == INSPECT and receipt.get("catalog_only") is True
+                    and receipt.get("write_attempted") is False and "device-catalog" in receipt["features"]
+                    and receipt["project_sha256"] is None, "Missing read-only Pro directory evidence")
         root = check["root"]
         require(isinstance(root, str) and re.fullmatch("0x[0-9A-Fa-f]{8}", root) and int(root, 16)
                 and root == (self.root or root) and check["project_sha256"] == self.expected_sha,
@@ -106,7 +129,14 @@ class ProBridge:
 
     def submit(self, phase, op, *, specification=None, **fields):
         self.batch._LAYOUT.check()
-        require(digest(self.project) == self.expected_sha, "MCP changed before " + phase)
+        if self.catalog_only:
+            actions = specification.get("actions") if isinstance(specification, dict) else None
+            require(op == INSPECT and not fields and isinstance(actions, list) and len(actions) == 1
+                    and actions[0]["kind"] == "device-catalog" and actions[0]["target"]["module_id"] == 1,
+                    "A fingerprintless query is restricted to one device catalog")
+            specification = {"actions": [dict(actions[0], catalog_only=True)]}
+        else:
+            require(digest(self.project) == self.expected_sha, "MCP changed before " + phase)
         request_id = "s7_" + uuid.uuid4().hex
         request = {"op": op, "expected_project": str(self.project), **fields}
         if specification is not None:

@@ -24,6 +24,8 @@ from mcs_device_freetag import MfcString, TlvContainer, TlvEntry, make_device_ob
 from s7plus_channels import TagMapEntry, encode_tag_map, native_import_record
 from s7plus_aglink import create_cache
 DRIVER_FILES = ("AGLink40.dll", "optional-build.dll")
+PROBE_OK = ("load=0x00000000 root_nonnull=True\nchild_count=0x00000000 count=1\n"
+            "save=0x00000000 output_exists=True output_bytes=12\nfree=0x00000000")
 from s7plus_native_source import _read_receipt, _records
 import 对象归档 as objdata
 
@@ -258,17 +260,21 @@ class TestOfflineS7PlusSync(unittest.TestCase):
 
     def test_manifest_rights_quoted_table_name_and_db_array(self):
         manifest = {
+            "provenance": {"aglink_cache_sha256": hashlib.sha256(selection().cache).hexdigest()},
             "schema": "mcgs-plc-tags/v1", "driver_family": "siemens-s7plus", "plc": {"name": DEVICE},
             "tags": [
                 tag("plc_tag_table", ["急停"], table="表一", address="%I8.0"),
                 tag("plc_tag_table", ["钟.5Hz"], table="表一", visible=False),
-                tag("global_db", ["数据", "温度", [-2]], kind=2),
+                dict(tag("global_db", ["数据", "温度", [-2]], table="数据", kind=2),
+                     folder_path=["1.分组"], db_number=17),
             ],
         }
         result = plan(manifest=manifest)
         self.assertEqual(result["physical_io"], {INPUT: "%I8.0"})
         self.assertEqual(result["excluded_paths"], {SPECIAL: "manifest_access_denied"})
         self.assertEqual(result["manifest_coverage"]["manifest_matches"], 2)
+        self.assertEqual({r["path"]: r["access"] for r in result["allocated_objects"]},
+                         {INPUT: 0, BLOCK: 2})
         with self.assertRaisesRegex(ValueError, "manifest_access_denied"):
             plan(manifest=manifest, explicit_tags=[SPECIAL])
 
@@ -280,6 +286,7 @@ class TestOfflineS7PlusSync(unittest.TestCase):
         )
         manifest = {
             "schema": "mcgs-plc-tags/v1", "driver_family": "siemens-s7plus", "plc": {"name": DEVICE},
+            "provenance": {"aglink_cache_sha256": hashlib.sha256(native.cache).hexdigest()},
             "tags": [
                 tag("plc_tag_table", ["急停"], table="表一", writable=True),
                 tag("plc_tag_table", ["钟.5Hz"], table="表一", writable=False),
@@ -296,8 +303,9 @@ class TestOfflineS7PlusSync(unittest.TestCase):
         )
         self.assertTrue(all(result["proofs"].values()))
 
-    def test_native_direction_keeps_dto_access_without_admitting_denied_paths(self):
+    def test_native_direction_cannot_expand_read_only_tia_permissions(self):
         manifest = {
+            "provenance": {"aglink_cache_sha256": hashlib.sha256(selection().cache).hexdigest()},
             "schema": "mcgs-plc-tags/v1", "driver_family": "siemens-s7plus", "plc": {"name": DEVICE},
             "tags": [
                 tag("plc_tag_table", ["急停"], table="表一", address="%I8.0"),
@@ -308,9 +316,9 @@ class TestOfflineS7PlusSync(unittest.TestCase):
         tia = plan(manifest=manifest)
         native = plan(manifest=manifest, direction_policy="native")
         actual = codec.checked_archive(native["new_wd_raw"]).device.channels
-        self.assertEqual({row.plc_tag.value: row.rw_dir for row in actual}, {INPUT: 2, BLOCK: 2})
+        self.assertEqual({row.plc_tag.value: row.rw_dir for row in actual}, {INPUT: 0, BLOCK: 0})
         self.assertEqual(tia["added_channels_by_rw_dir"], {0: 2})
-        self.assertEqual(native["added_channels_by_rw_dir"], {2: 2})
+        self.assertEqual(native["added_channels_by_rw_dir"], {0: 2})
         self.assertEqual(native["excluded_paths"], tia["excluded_paths"])
         self.assertEqual(native["excluded_paths"], {SPECIAL: "manifest_access_denied"})
         self.assertEqual(native["physical_io"], {INPUT: "%I8.0"})
@@ -331,6 +339,7 @@ class TestOfflineS7PlusSync(unittest.TestCase):
                 manifest = {
                     "schema": "mcgs-plc-tags/v1", "driver_family": "siemens-s7plus",
                     "plc": {"name": DEVICE}, "tags": rows,
+                    "provenance": {"aglink_cache_sha256": hashlib.sha256(selection().cache).hexdigest()},
                 }
                 result = plan(manifest=manifest, explicit_tags=[INPUT])
                 channel = codec.checked_archive(result["new_wd_raw"]).device.channels[0]
@@ -374,10 +383,15 @@ class TestOfflineS7PlusSync(unittest.TestCase):
             tia.write_bytes(b"metadata")
             cache.write_bytes(codec.AGLINK_HEADER + b"test")
             proof = root / "receipt.json"
+            files[tia.name] = tia.read_bytes()
+            hashes = {key: hashlib.sha256(raw).hexdigest() for key, raw in files.items()}
             proof.write_text(json.dumps({
-                "source_sha256": hashlib.sha256(tia.read_bytes()).hexdigest(),
-                "staged_project_pre_post_sha256": {key: hashlib.sha256(raw).hexdigest() for key, raw in files.items()},
-                "cache": {"file": cache.name, "sha256": hashlib.sha256(cache.read_bytes()).hexdigest(),
+                "source": str(tia), "source_sha256": hashes[tia.name], "success": True,
+                "direct_ap21": dict(returncode=0, stdout=PROBE_OK, stderr="", output_exists=True),
+                "project_files_sha256": hashes,
+                "staged_project_pre_post_sha256": {**hashes, "S7PlusInput.ap21": hashes[tia.name]},
+                "cache": {"file": cache.name, "mode": "direct_ap21", "exists": True,
+                          "sha256": hashlib.sha256(cache.read_bytes()).hexdigest(),
                           "bytes": cache.stat().st_size},
             }), encoding="utf-8")
             self.assertTrue(_read_receipt(proof, tia, None)[1]["cache_snapshot_matched"])
@@ -421,9 +435,9 @@ class TestOfflineS7PlusSync(unittest.TestCase):
                     self.assertEqual(source.read_bytes(), project.read_bytes())
                     visited.append(source.suffix)
                     if len(visited) == 1 and len(expected) > 1:
-                        return subprocess.CompletedProcess(args, 3, "load=0xFFFA0075", "")
+                        return subprocess.CompletedProcess(args, 3, "load=0xFFFA0075 root_nonnull=False", "")
                     Path(args[4]).write_bytes(codec.AGLINK_HEADER + b"test")
-                    return subprocess.CompletedProcess(args, 0, "load=0x00000000 root_nonnull=True", "")
+                    return subprocess.CompletedProcess(args, 0, PROBE_OK, "")
 
                 with patch("s7plus_aglink.run_command", side_effect=command):
                     result = create_cache(project, vendor, root / "run", 30)
@@ -451,7 +465,8 @@ class TestOfflineS7PlusSync(unittest.TestCase):
                     create_cache(project, root, root / "run", 30)
             self.assertEqual(probe.call_count, 2)
             self.assertFalse(any((root / "run").rglob("*.ap20")))
-            self.assertTrue(any((root / "run").rglob("receipt.json")))
+            self.assertFalse(any((root / "run").rglob("receipt.json")))
+            self.assertTrue(any((root / "run").rglob("failure.json")))
 
     def test_other_driver_row_stays_unread_and_patch_is_bounded(self):
         import native_tool

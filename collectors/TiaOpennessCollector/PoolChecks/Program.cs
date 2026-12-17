@@ -325,42 +325,16 @@ namespace TiaOpennessCollector
                         var locations = AssemblyLoader.ApiLocations(Path.Combine(folder.FullName, "PublicAPI", "V30", "net48")).ToList();
                         Check(locations.Contains(apiRoot) && locations.Contains(Path.Combine(apiRoot, "net472")) &&
                             locations.Contains(Path.Combine(apiRoot, "netstandard2.0")), "Missing side-by-side API directory.");
-                        // Simulate PE metadata only. No vendor DLL is built, copied or loaded.
-                        const string core = "Siemens.Engineering";
-                        AssemblyName Part(string name) => new AssemblyName { Name = name, Version = release.Api };
-                        var single = AssemblyLoader.Probe(release, folder.FullName,
-                            file => Path.GetFileName(file) == core + ".dll" ? Part(core) : null);
-                        Check(single?.Release == release, "Monolithic assembly was not selected.");
-                        AssemblyName Split(string path) => Part(Path.GetFileNameWithoutExtension(path));
-                        var pair = AssemblyLoader.Probe(release, folder.FullName,
-                            path => Path.GetFileName(path) == core + ".dll" ? null : Split(path));
-                        Check(pair?.Release == release, "Module pair was not selected.");
-                        var mixed = AssemblyLoader.Probe(release, folder.FullName, path =>
-                        {
-                            if (Path.GetFileName(path) == core + ".dll") return null;
-                            var id = Split(path);
-                            if (id.Name.EndsWith(".Step7"))
-                                id.Version = new Version(release.Major, release.Api.Minor + 1, release.Api.Build, 0);
-                            return id;
-                        });
-                        Check(mixed == null, "Mismatched Step7 module accepted.");
-                        var patched = AssemblyLoader.Probe(release, folder.FullName, p => new AssemblyName {
-                            Name = Path.GetFileNameWithoutExtension(p), Version = new Version(release.Major, release.Api.Minor, 8, 4) });
-                        Check(patched != null, "Patch revision affected release selection.");
+                        CheckApiIdentity(release, apiRoot);
                         f.Run(keys[i]);
                         f.Run(keys[i]);
                     }
-                    Check(TiaRelease.ForProject("old.ap14").Matches(new Version("14.0.0.0")) &&
+                    Check(!TiaRelease.ForProject("old.ap14").Matches(new Version("14.0.0.0")) &&
+                        TiaRelease.ForApi(new Version("14.0.0.0")) == null &&
                         !TiaRelease.ForProject("other.ap15_1").Matches(new Version("15.0.9.0")), "Release family identification.");
                     foreach (string ext in new[] { "zip21", "ap", "ap21_", "ap.21", "als5_1_2", "zap-23", "ap+15" })
                         Check(TiaRelease.ForProject("invalid." + ext) == null, "Malformed extension accepted: " + ext);
-                    var discovered = AssemblyLoader.Discover(new[] { folder.FullName }, path =>
-                    {
-                        if (Path.GetFileName(path) != "Siemens.Engineering.dll") return null;
-                        if (!path.Contains("V24.3") || !path.Contains("net472")) return null;
-                        return new AssemblyName { Name = "Siemens.Engineering", Version = new Version(24, 3, 7, 9) };
-                    });
-                    Check(discovered.Single().Release.Key == "24.3", "Dynamic metadata discovery failed.");
+                    CheckLoaderFallback(folder.FullName);
                     Check(f.Pool.Count == keys.Length && f.Sessions.All(x => x.Saw(false, true)), "Minor version collision.");
                     string ping = Json.Codec.Serialize(f.Pool.AttachedSessions(x => First));
                     Check(ping.Contains("\"tia_version_key\":\"15.1\"") && ping.Contains("\"tia_major_version\":15"),
@@ -374,8 +348,24 @@ namespace TiaOpennessCollector
             Check(TiaSessionClient.Optional(new AttributeSource(), "ModifiedTimeStamp") is DateTime &&
                   TiaSessionClient.Optional(new AttributeSource(), "OfSystemLibElement") == null,
                 "Explicit GetAttribute is unavailable.");
+            var attributes = new DescribedAttributes();
+            Check(TiaSessionClient.Optional(attributes, "ModifiedDate") == null &&
+                TiaSessionClient.Optional(attributes, "ModifiedTimeStamp") is DateTime && attributes.Requests == 1,
+                "Requested a scalar absent from the available attribute catalog.");
             Check(Json.Codec.Serialize(TiaSessionClient.ReadTechnology(new Cpu { Software = new object() })) == "[]",
                 "A missing technology group must be optional.");
+        }
+
+        private sealed class DescribedAttributes
+        {
+            internal int Requests;
+            public object[] GetAttributeInfos() => new[] { new { Name = "ModifiedTimeStamp" } };
+            public object GetAttribute(string name)
+            {
+                Requests++;
+                if (name != "ModifiedTimeStamp") throw new InvalidOperationException(name);
+                return new DateTime(2000, 1, 1);
+            }
         }
 
         internal sealed class AttributeSource : Siemens.Engineering.IEngineeringObject
@@ -411,7 +401,11 @@ namespace TiaOpennessCollector
         private static CollectorException Expect(string code, Action action)
         {
             try { action(); }
-            catch (CollectorException ex) when (ex.Code == code) { return ex; }
+            catch (CollectorException ex)
+            {
+                Check(ex.Code == code, "Expected " + code + ", got " + ex.Code + ": " + ex.Message);
+                return ex;
+            }
             throw new InvalidOperationException("Missing error: " + code);
         }
 
@@ -476,10 +470,22 @@ namespace TiaOpennessCollector
             finally { root.Delete(true); }
         }
 
-        private static int Main()
+        private static int Main(string[] args)
         {
             try
             {
+                if (args.Length == 1 && args[0] == "--save-state-probe")
+                {
+                    Console.OutputEncoding = Json.Utf8;
+                    SaveStateChecks(Console.WriteLine);
+                    return 0;
+                }
+                if (args.Length == 1 && args[0] == "--folder-probe")
+                {
+                    Console.OutputEncoding = Json.Utf8;
+                    FolderChecks(Console.WriteLine);
+                    return 0;
+                }
                 RunChecks();
                 Console.WriteLine("PASS  offline release discovery, process identity, diagnostics, units, export, cache and session pool (" + assertions + " assertions)");
                 return 0;
@@ -495,7 +501,10 @@ namespace TiaOpennessCollector
         {
             ReleaseRouting();
             AttachmentChecks();
+            ErrorChecks();
             MultiStationInventory();
+            CatalogChecks();
+            FolderChecks();
             SnapshotChecks();
             ExportChecks();
             KeysAndDisconnect();

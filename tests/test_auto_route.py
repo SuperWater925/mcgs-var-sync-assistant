@@ -345,6 +345,17 @@ class ProDiscoveryTests(unittest.TestCase):
         self.prepare.assert_called_once()
         self.assertEqual(self.catalog.call_count, 2)
 
+    def test_unique_match_cannot_hide_unresolved_pro_instance(self):
+        self.running[42] = 4321
+        def check(client, command):
+            if json.loads(client.scope.read_bytes())["pid"] == 42:
+                raise PermissionError("Access denied")
+            return self.report(client, command)
+        self.catalog.side_effect = check
+        for mode in ("auto", "online_pro"):
+            with self.assertRaisesRegex(route._AmbiguousProject, "未决.*42.*权限不足"):
+                self.resolve(mode)
+
     def test_multiple_instances_select_only_matching_document_and_block_duplicates(self):
         self.running[42] = 4321
         self.opened.update({41: self.target.parent / "other" / self.target.name, 42: self.target})

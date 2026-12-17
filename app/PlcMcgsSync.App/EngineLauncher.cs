@@ -23,19 +23,24 @@ internal sealed class EngineLauncher
     private readonly TimeSpan _timeout, _interval;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly string? _startupName;
+    private readonly EngineIdentity? _identity;
+    private readonly StartupOptions _options;
     private Task<string>? _exit;
 
     internal EngineLauncher(string? root, StartupOptions options, Func<CancellationToken, Task<HealthInfo>> health)
-        : this(health, ct => Task.Run(() => StartAndObserveAsync(root, options, ct), ct))
+        : this(health, ct => Task.Run(() => StartAndObserveAsync(root, options, ct), ct), options, root: root)
     {
         _startupName = $@"Local\PlcMcgsSync.Start.{options.Port}";
     }
 
     internal EngineLauncher(Func<CancellationToken, Task<HealthInfo>> health,
-        Func<CancellationToken, Task<string>> start, TimeSpan? timeout = null, TimeSpan? interval = null)
+        Func<CancellationToken, Task<string>> start, StartupOptions options,
+        TimeSpan? timeout = null, TimeSpan? interval = null, string? root = null)
     {
         _health = health;
         _start = start;
+        _options = options;
+        _identity = EngineIdentity.ForEndpoint(options.Endpoint, options, root);
         _timeout = timeout ?? TimeSpan.FromSeconds(60);
         _interval = interval ?? TimeSpan.FromMilliseconds(300);
     }
@@ -87,6 +92,9 @@ internal sealed class EngineLauncher
 
     internal static ProcessStartInfo CreateStartInfo(string engineRoot, StartupOptions options, string? pathEnv = null)
     {
+        if (options.Db != null &&
+            (EngineApiClient.NormalizeFilePath(options.Db) == null || Directory.Exists(options.Db)))
+            throw new ArgumentException("请用 --db 指定有效的台账文件路径。", nameof(options));
         var start = new ProcessStartInfo(ResolvePython(engineRoot, pathEnv, options.Python))
         {
             WorkingDirectory = engineRoot, UseShellExecute = false, CreateNoWindow = true,
@@ -118,16 +126,20 @@ internal sealed class EngineLauncher
 
     internal async Task<HealthInfo> EnsureLocalServiceConnectedAsync(CancellationToken token)
     {
-        await _gate.WaitAsync(token).ConfigureAwait(false);
+        // The window supplies _health. Preserve its caller's context for every
+        // probe, including a queued reconnect and retries after an async failure.
+        await _gate.WaitAsync(token);
         try
         {
             // Only the first window probing this port may start a service. No mutex
             // ownership or blocking OS wait is needed across await boundaries.
             using var marker = new Mutex(false, _startupName, out bool first);
-            try { return await _health(token).ConfigureAwait(false); }
+            try { return EngineIdentity.Verify(await _health(token), _identity); }
             catch (Exception ex) when (IsConnectionRefused(ex)) { }
 
             token.ThrowIfCancellationRequested();
+            if (!_options.Endpoint.IsLoopback || _options.Url != null)
+                throw new ServiceStartException("无法连接指定的服务，请核对地址。", _options.Address);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(_timeout);
             // A slow child can outlive an earlier wait. Never start a second copy.
@@ -156,8 +168,8 @@ internal sealed class EngineLauncher
     {
         while (true)
         {
-            await Task.Delay(_interval, token).ConfigureAwait(false);
-            try { return await _health(token).WaitAsync(token).ConfigureAwait(false); }
+            await Task.Delay(_interval, token);
+            try { return EngineIdentity.Verify(await _health(token).WaitAsync(token), _identity); }
             catch (Exception ex) when (IsConnectionRefused(ex)) { }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { } // One slow probe.
         }
@@ -165,8 +177,6 @@ internal sealed class EngineLauncher
 
     private static async Task<string> StartAndObserveAsync(string? root, StartupOptions options, CancellationToken token)
     {
-        if (!options.Endpoint.IsLoopback || options.Url != null)
-            throw new ServiceStartException("无法连接指定的服务，请核对地址。", options.Address);
         if (root == null)
             throw new ServiceStartException("找不到本地服务程序，请完整解压绿色包。", "未找到 engine/server.py。");
         var start = CreateStartInfo(root, options);

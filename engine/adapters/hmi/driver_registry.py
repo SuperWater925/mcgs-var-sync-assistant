@@ -419,6 +419,8 @@ def _inspect(path, hmi_platform, plc_platform, skill_root):
 
 
 def _device_report(path, expected, before, raw, plc_platform):
+    from datetime import datetime, timezone
+    online = raw.get("online") is True
     devices, windows = [], {}
     for number, dev in enumerate(raw["rows"], 1):
         ui = dev["ui_path"]
@@ -435,16 +437,19 @@ def _device_report(path, expected, before, raw, plc_platform):
                             compatible=result["compatible"], compatibility_severity=result["severity"],
                             compatibility_reason=result["reason"]))
     return dict(hmi_project_path=str(path), project_family=raw["family"], hmi_platform=expected,
-                project_sha256=before, device_count=len(devices), devices=devices), windows
+                project_sha256=before, device_count=len(devices), devices=devices,
+                catalog_source="online_read_only" if online else "saved_snapshot",
+                snapshot_at=datetime.now(timezone.utc).isoformat(),
+                fingerprint_verified=bool(before), catalog_only=True), windows
 
 
-def _pro_device_report(binding, path, plc_platform, work_root):
+def _pro_device_report(binding, path, plc_platform, work_root, *, catalog_only=True):
     from .auto_route import _online_pro
     if work_root is None:
         with tempfile.TemporaryDirectory(prefix="PlcMcgsSync-Pro-") as temp:
-            result = _online_pro(binding, path, Path(temp) / "connections", devices=True)
+            result = _online_pro(binding, path, Path(temp) / "connections", devices=True, catalog_only=catalog_only)
     else:
-        result = _online_pro(binding, path, Path(work_root).resolve() / "connections", devices=True)
+        result = _online_pro(binding, path, Path(work_root).resolve() / "connections", devices=True, catalog_only=catalog_only)
     if result is not None:
         digest, rows = result
         return _device_report(path, "mcgs_pro", digest, dict(family="Pro", online=True, rows=rows), plc_platform)
@@ -486,7 +491,7 @@ def inspect_hmi_devices(hmi_project_path, *, hmi_platform=None, plc_platform=Non
 def select_device(binding, devices):
     """Explicit logical row wins. Without one, require a single matching leaf."""
     options = binding.hmi_options
-    row = str(options.get("device_row", "")).strip()
+    row = str(options.get("logical_device_row", options.get("device_row", ""))).strip()
     name = binding.hmi_device.casefold()
     path = options.get("full_path")
     matches = [d for d in devices if not row or row == str(d["device_row"])]
@@ -512,6 +517,18 @@ def select_device(binding, devices):
     return matches[0]
 
 
+def stu_disk_binding(binding):
+    """Switch a verified live selector to its Jet window without losing the leaf."""
+    from dataclasses import replace
+
+    options = binding.hmi_options
+    if options.get("logical_device_row") is not None and options.get("window_key") is None:
+        raise ValueError("缺少已核实的 Stu 物理窗口，请重新探测设备")
+    if "window_key" in options:
+        options = dict(options, device_row=str(options["window_key"]))
+    return replace(binding, hmi_mode="offline_mcs", hmi_options=options)
+
+
 def verify_project_driver(binding, *, expected_sha256=None):
     """Pin the selected logical leaf and pass the physical window key to the bridge."""
     from dataclasses import replace
@@ -532,17 +549,24 @@ def verify_project_driver(binding, *, expected_sha256=None):
         # A resolved online binding must address the same live leaf that
         # the picker returned. Only offline writes use Jet window keys.
         path = local_project_path(binding.hmi_project_path)
-        report, windows = _pro_device_report(binding, path, binding.plc_platform, None)
+        report, windows = _pro_device_report(binding, path, binding.plc_platform, None, catalog_only=False)
     else:
         report, windows = _inspect(binding.hmi_project_path, binding.hmi_platform, binding.plc_platform, None)
         if trace:
             trace.driver = key, report, windows
+    if not report.get("project_sha256"):
+        raise ValueError("只读目录缺少工程指纹，不得据此写入")
     if expected_sha256 is not None and report["project_sha256"] != expected_sha256:
         raise ValueError("驱动核验期间工程已变化，请重新扫描")
     device = select_device(binding, report["devices"])
     requested = str(device["device_row"])
     verify_ui_driver(binding, device["ui_path"])
     options = dict(binding.hmi_options)
+    physical = str(windows[requested])
+    if (options.get("logical_device_row") is not None and
+            (str(options["logical_device_row"]) != requested or str(options.get("window_key")) != physical)):
+        raise ValueError("设备逻辑行或物理窗口已变化，请重新探测")
+    options.update(logical_device_row=requested, window_key=physical)
     path = device.get("full_path")
     if path:
         options["full_path"] = path
@@ -553,7 +577,7 @@ def verify_project_driver(binding, *, expected_sha256=None):
         # This path addresses the live device by verified name. Never feed
         # the archive's physical window key back as a logical leaf index.
         return replace(binding, hmi_options=dict(binding.hmi_options, device_row=requested))
-    return replace(binding, hmi_options=dict(binding.hmi_options, device_row=windows[requested]))
+    return replace(binding, hmi_options=dict(binding.hmi_options, device_row=physical))
 
 
 if __name__ == "__main__":

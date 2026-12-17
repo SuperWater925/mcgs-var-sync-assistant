@@ -9,6 +9,7 @@ from pathlib import Path
 import logging
 
 from engine.adapters.hmi import s7_cache
+from engine.adapters.plc.tia_portal import _is_preview, _catalog_incomplete
 from engine.adapters.hmi.mcgs_stu import StuBridge
 from engine.adapters.hmi.stu_python import SESSION_KEYS, file_sha
 from .rollback import sidecar_digest
@@ -90,10 +91,14 @@ def acquire(engine, config, plc, force_full):
             tags = exported.result()
             receipt = plc.last_receipt
             if (receipt["capture"].get("saved_revision_stable") is not True
-                    or receipt["project"].get("is_modified") is not False
                     or Path(receipt["project"]["path"]).resolve() != project):
                 raise ValueError("并行采集未确认博图工程已保存或版本稳定，请重新扫描")
-            prefetched = native.result()
+            if (receipt.get("access_mode") not in ("attach", "headless")
+                    or _is_preview(receipt) or _catalog_incomplete(receipt)):
+                receipt["preview_only"] = True
+                prefetched = None
+            else:
+                prefetched = native.result()
             if prefetched is not None:
                 if prefetched.fingerprints != revision:
                     raise ValueError("并行符号缓存与博图工程指纹不一致")

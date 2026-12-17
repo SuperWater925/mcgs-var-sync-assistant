@@ -105,6 +105,7 @@ class ScanPerformanceTests(unittest.TestCase):
             with scan_trace(self.db) as trace:
                 stu.read_online(session, raw_root=self.root)
                 self.assertEqual(trace.preimage, (session, before))
+                self.assertTrue(trace.hmi_preview)
                 stu._online_catalog(session, bridge, {}, catalogs=trace.preimage[1])
                 self.assertEqual(validate.call_count, 2)
                 self.assertEqual(fetch.call_count, 1)

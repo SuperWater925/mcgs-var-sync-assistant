@@ -14,10 +14,28 @@ using System.Threading.Tasks;
 namespace PlcMcgsSync.App;
 
 /// <summary>The caller owns HttpClient and can override its BaseAddress for a local test server.</summary>
-public sealed class EngineApiClient(HttpClient http) : IEngineApi
+public sealed class EngineApiClient : IEngineApi
 {
     public const string DefaultUrl = "http://127.0.0.1:18765";
-    private static readonly Uri DefaultBase = new(DefaultUrl);
+    private const string HealthRoute = "/api/health";
+    private readonly HttpClient _http;
+    private readonly string _prefix;
+    private readonly EngineIdentity? _identity;
+    internal const string InstanceHeader = "X-PlcMcgsSync-Instance-Id";
+    internal const string RootHeader = "X-PlcMcgsSync-Code-Root";
+    private EngineSession _session;
+    internal EngineSession CurrentSession => Volatile.Read(ref _session);
+    internal bool RequiresReconnect => CurrentSession.RequiresReconnect;
+
+    public EngineApiClient(HttpClient http, StartupOptions? options = null)
+    {
+        _http = http;
+        var endpoint = http.BaseAddress ?? options?.Endpoint ?? new Uri(DefaultUrl);
+        _prefix = endpoint.GetLeftPart(UriPartial.Path).TrimEnd('/');
+        _identity = EngineIdentity.ForEndpoint(endpoint, options);
+        _session = new(null, _identity == null);
+    }
+
     private static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -56,10 +74,30 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
         return rows.Select(row => row as JsonObject ?? throw new JsonException("列表中有无法识别的记录，请刷新后重试。"));
     }
 
-    private async Task<JsonObject> SendAsync(HttpMethod method, string path, CancellationToken ct, object? body = null)
+    private void Invalidate(EngineSession session, bool changed)
     {
-        var prefix = (http.BaseAddress ?? DefaultBase).GetLeftPart(UriPartial.Path).TrimEnd('/');
-        using var request = new HttpRequestMessage(method, prefix + "/" + path.TrimStart('/'));
+        // A delayed response from A cannot invalidate B, nor can a delayed health
+        // response restore the authorization revoked by a concurrent conflict.
+        var revoked = session with { Ready = false, RequiresReconnect = changed || session.RequiresReconnect };
+        Interlocked.CompareExchange(ref _session, revoked, session);
+    }
+
+    private async Task<JsonObject> SendAsync(HttpMethod method, string path, CancellationToken ct, object? body = null,
+        EngineSession? expected = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var session = expected ?? CurrentSession;
+        bool probe = path == HealthRoute;
+        if (!probe) session.CheckReady();
+        if (!ReferenceEquals(session, CurrentSession)) throw EngineIdentityException.Changed();
+        using var request = new HttpRequestMessage(method, _prefix + "/" + path.TrimStart('/'));
+        if (!probe && session.Bound)
+        {
+            // Set each header once on this request. Keep the normalized path
+            // unescaped in the session, including literal percent signs.
+            request.Headers.Add(InstanceHeader, session.Health!.InstanceId);
+            request.Headers.Add(RootHeader, Uri.EscapeDataString(session.Health.CodeRoot!));
+        }
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (body is byte[] raw)
         {
@@ -69,11 +107,22 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
         else if (body is not null)
             request.Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json");
 
-        using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        if (response.StatusCode == System.Net.HttpStatusCode.Conflict && (session.Bound || _identity?.Managed == true))
+        {
+            Invalidate(session, changed: true);
+            throw EngineIdentityException.Changed();
+        }
         var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
         JsonObject? root;
         try { root = JsonNode.Parse(bytes) as JsonObject; }
         catch (JsonException) when (!response.IsSuccessStatusCode) { root = null; }
+        if (root?["error_code"]?.ToString() == "ENGINE_INSTANCE_MISMATCH")
+        {
+            Invalidate(session, changed: true);
+            throw EngineIdentityException.Changed();
+        }
+        if (!ReferenceEquals(session, CurrentSession)) throw EngineIdentityException.Changed();
         var error = root?["error"]?.ToString();
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"HTTP {(int)response.StatusCode} · {error ?? response.ReasonPhrase}",
@@ -84,12 +133,45 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
         return root;
     }
 
-    public async Task<HealthInfo> HealthAsync(CancellationToken ct = default)
+    public Task<HealthInfo> HealthAsync(CancellationToken ct = default) => HealthAsync(CurrentSession, ct);
+
+    private async Task<HealthInfo> HealthAsync(EngineSession session, CancellationToken ct)
     {
-        var value = Read<HealthInfo>(await SendAsync(HttpMethod.Get, "/api/health", ct).ConfigureAwait(false));
-        if (value.Service != "PlcMcgsSync.Engine" || value.ActiveWatchers is null)
-            throw new JsonException("无法确认本地服务是否正常，请检查连接。");
-        return value;
+        try
+        {
+            var response = await SendAsync(HttpMethod.Get, HealthRoute, ct, expected: session).ConfigureAwait(false);
+            HealthInfo value;
+            try { value = Read<HealthInfo>(response); }
+            catch (JsonException ex) when (_identity != null)
+            {
+                throw new EngineIdentityException("本地服务的身份字段格式错误，可能是版本不兼容。", ex);
+            }
+            value = EngineIdentity.Verify(value, _identity);
+            if (session.Bound && (string.IsNullOrWhiteSpace(value.InstanceId) || string.IsNullOrWhiteSpace(value.CodeRoot)))
+                throw new EngineIdentityException("健康检查缺少 instance_id 或 code_root。");
+            if (session.Bound && !session.RequiresReconnect && !EngineIdentity.SameInstance(session.Health!, value))
+                throw new EngineIdentityException("健康检查返回的实例标识或程序目录（code_root）与原连接不同。");
+            ct.ThrowIfCancellationRequested();
+            if (!session.Ready || session.Health == null || !EngineIdentity.SameInstance(session.Health, value))
+            {
+                var verified = new EngineSession(value, true);
+                if (!ReferenceEquals(Interlocked.CompareExchange(ref _session, verified, session), session))
+                    throw EngineIdentityException.Changed();
+            }
+            else if (!ReferenceEquals(CurrentSession, session)) throw EngineIdentityException.Changed();
+            return value;
+        }
+        catch (EngineIdentityException ex) when (session.Bound)
+        {
+            Invalidate(session, changed: true);
+            if (!ex.InstanceChanged) throw EngineIdentityException.Changed(ex);
+            throw;
+        }
+        catch
+        {
+            if (_identity != null || session.Bound) Invalidate(session, changed: false);
+            throw;
+        }
     }
 
     public async Task<DriverRegistry> GetDriversAsync(string? plcPlatform = null, string? hmiPlatform = null,
@@ -131,7 +213,8 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
     public async Task<PlcCpuInspection> InspectPlcCpusAsync(string plcPlatform, string plcProjectPath,
         bool allowHeadlessOpen = false, Dictionary<string, JsonElement>? plcFilter = null, CancellationToken ct = default)
     {
-        var body = new { plcPlatform, plcProjectPath, allowHeadlessOpen, plcFilter = plcFilter ?? new() };
+        var body = new { plcPlatform, plcProjectPath, allowHeadlessOpen,
+            plcFilter = BindingOptions.PublicCopy(plcFilter ?? new(), dropRawRoot: true) };
         JsonObject root;
         try
         {
@@ -144,8 +227,10 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
         }
 
         var result = Read<PlcCpuInspection>(root);
-        if (result.PlcPlatform != plcPlatform || string.IsNullOrWhiteSpace(result.PlcProjectPath) ||
-            !SamePath(result.PlcProjectPath, plcProjectPath))
+        bool sameProject = plcProjectPath == ""
+            ? result.PlcProjectPath == "" && PlatformOptions.IsOpenApi(plcPlatform, body.plcFilter)
+            : !string.IsNullOrWhiteSpace(result.PlcProjectPath) && SamePath(result.PlcProjectPath, plcProjectPath);
+        if (result.PlcPlatform != plcPlatform || !sameProject)
             throw new JsonException("找到的 CPU 与所选 PLC 工程或软件不匹配，请重新选择工程。");
         if (string.IsNullOrWhiteSpace(result.AccessMode) ||
             (result.AccessMode.Equals("headless", StringComparison.OrdinalIgnoreCase) && !allowHeadlessOpen) || result.ElapsedMs < 0)
@@ -213,7 +298,12 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
             row["auto_watch_enabled"] = n != 0;
         var value = Read<BindingInfo>(row);
         if (string.IsNullOrWhiteSpace(value.BindingId)) throw new JsonException("缺少工程编号，请刷新工程列表。");
-        return value with { HmiMode = ExecutionBadge.NormalizeMode(value.HmiMode) };
+        return value with
+        {
+            HmiMode = ExecutionBadge.NormalizeMode(value.HmiMode),
+            PlcFilter = PlatformOptions.PublicFilter(value),
+            HmiOptions = BindingOptions.PublicCopy(value.HmiOptions)
+        };
     }
 
     public async Task<BindingInfo[]> GetBindingsAsync(CancellationToken ct = default) =>
@@ -248,7 +338,7 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
                         : catalog.WriteReported ? check?.RealWriteSupported : null;
                     capability = (check?.ResolvedDriver, writable);
                 }
-                catch (Exception ex) when (!ct.IsCancellationRequested &&
+                catch (Exception ex) when (!ct.IsCancellationRequested && ex is not EngineIdentityException &&
                     ex is JsonException or InvalidOperationException or HttpRequestException or OperationCanceledException)
                 {
                     // An unavailable catalog must not prevent browsing or restoring a backup.
@@ -265,17 +355,39 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
         return bindings;
     }
 
-    public async Task<BindingInfo> SaveBindingAsync(BindingInfo binding, CancellationToken ct = default)
+    public Task<BindingInfo> SaveBindingAsync(BindingInfo binding, CancellationToken ct = default) =>
+        SaveBindingAsync(binding, CurrentSession, ct);
+
+    internal async Task<BindingInfo> SaveFromEditorAsync(BindingInfo binding, EngineSession opening, CancellationToken ct)
+    {
+        // Polling pauses during modal editing. An older listener taking the port
+        // may ignore headers, so recheck the original session before sending any form data.
+        opening.CheckReady();
+        if (opening.Bound) await HealthAsync(opening, ct).ConfigureAwait(false);
+        return await SaveBindingAsync(binding, opening, ct).ConfigureAwait(false);
+    }
+
+    private async Task<BindingInfo> SaveBindingAsync(BindingInfo binding, EngineSession session, CancellationToken ct)
     {
         // An older endpoint may ignore a new field. Require the selected mode in the save receipt.
         var payload = BindingUpsertRequest.From(binding);
-        var root = await SendAsync(HttpMethod.Post, "/api/bindings", ct, payload).ConfigureAwait(false);
+        var root = await SendAsync(HttpMethod.Post, "/api/bindings", ct, payload, session).ConfigureAwait(false);
         var saved = root["binding"] as JsonObject ?? throw new JsonException("没有收到保存后的工程设置，请刷新工程列表。");
         if (saved["hmi_mode"]?.ToString() != payload.HmiMode)
             throw new JsonException("无法确认所选的写入方式，请升级本地服务并刷新工程列表。");
         var result = ReadBinding(saved);
         if (!string.IsNullOrWhiteSpace(binding.BindingId) && result.BindingId != binding.BindingId)
             throw new JsonException("保存的工程编号与所选工程不匹配，请刷新工程列表。");
+        if (binding.PlcPlatform == PlatformOptions.Ifa)
+        {
+            var expected = PlatformOptions.FromBinding(binding);
+            var actual = PlatformOptions.FromBinding(result);
+            if (saved["plc_project_path"] == null || actual.UseOpenApi != expected.UseOpenApi ||
+                actual.IfaAddress != expected.IfaAddress ||
+                binding.PlcProjectPath == "" && result.PlcProjectPath != "" ||
+                !payload.PlcFilter.ContainsKey("raw_root") && !string.IsNullOrWhiteSpace(saved["plc_filter"]?["raw_root"]?.ToString()))
+                throw new JsonException("保存后的汇川工程路径、读取方式、接口地址或离线目录与请求不符，请更新本地服务并核对工程设置。");
+        }
         if (result.PlcPlatform != binding.PlcPlatform || !SamePath(result.PlcProjectPath, binding.PlcProjectPath) ||
             !string.IsNullOrWhiteSpace(binding.PlcCpu) && !PlcCpuInfo.Matches(result.PlcCpu, binding.PlcCpu))
             throw new JsonException("保存的 PLC 工程或 CPU 与所选站点不匹配，请刷新工程列表后核对。");
@@ -319,40 +431,69 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
         return value with { BindingId = bindingId, CountReported = data["adopted_count"] != null };
     }
 
-    private static void NormalizePlan(JsonObject plan)
+    // Never infer a device from a page/control object or from its display text.
+    // An empty array marks an object without a usable identity, not a legacy string.
+    private static string[] ReferenceDevicePath(JsonObject fields)
+    {
+        if (fields.Any(p => p.Key is not ("window" or "full_path" or "device_name")) ||
+            fields["window"] is not JsonValue window || !window.TryGetValue<string>(out var name) ||
+            !DiffItem.IsDeviceWindow(name) || fields["full_path"] is not JsonArray { Count: > 0 } path)
+            return [];
+        var segments = new string[path.Count];
+        for (int i = 0; i < path.Count; ++i)
+        {
+            if (path[i] is not JsonValue part || !part.TryGetValue<string>(out var segment) ||
+                string.IsNullOrWhiteSpace(segment)) return [];
+            segments[i] = segment;
+        }
+        if (fields.TryGetPropertyValue("device_name", out var leaf) &&
+            (leaf is not JsonValue value || !value.TryGetValue<string>(out var device) ||
+             !segments[^1].Equals(device, StringComparison.OrdinalIgnoreCase))) return [];
+        return segments;
+    }
+
+    private static Dictionary<int, string[]?[]> NormalizePlan(JsonObject plan)
     {
         if (plan["items"] is not JsonArray items || plan["summary"] is not JsonObject)
             throw new JsonException("对比结果缺少变量列表或数量统计，请重新对比。");
-        foreach (var item in items)
+        var paths = new Dictionary<int, string[]?[]>();
+        for (int index = 0; index < items.Count; ++index)
         {
-            if (item is not JsonObject row) throw new JsonException("无法读取变量的改动内容，请重新对比。");
+            if (items[index] is not JsonObject row) throw new JsonException("无法读取变量的改动内容，请重新对比。");
             // Keep the engine's execution tier and scan flags. References are advisory
             // for manual selection and their locations should remain visible.
             if (row["hmi_references"] is not JsonArray refs) continue;
             for (var i = 0; i < refs.Count; ++i)
             {
                 if (refs[i] is JsonObject fields)
+                {
+                    if (!paths.TryGetValue(index, out var rowPaths)) paths[index] = rowPaths = new string[refs.Count][];
+                    rowPaths[i] = ReferenceDevicePath(fields);
                     refs[i] = string.Join(" / ", fields.Select(pair => $"{pair.Key}={pair.Value}"));
+                }
                 else if (refs[i] is null) refs[i] = "未提供使用位置";
             }
         }
+        return paths;
     }
 
-    private static void VerifyPlan(SyncPlan plan, string id, string runId)
+    private static void VerifyPlan(SyncPlan plan, string id, string runId, Dictionary<int, string[]?[]> paths)
     {
         if (string.IsNullOrWhiteSpace(runId) || plan.RunId != runId || plan.BindingId != id)
             throw new JsonException("对比结果与工程或记录号不匹配，请重新对比。");
         var ids = new HashSet<string>(StringComparer.Ordinal);
         if (plan.Items.Any(item => string.IsNullOrWhiteSpace(item.ItemId) || !ids.Add(item.ItemId)))
             throw new JsonException("对比结果中有缺少编号或编号重复的变量，请重新对比。");
+        foreach (var (index, rowPaths) in paths)
+            plan.Items[index] = plan.Items[index] with { ReferenceDevicePaths = rowPaths };
     }
 
     public async Task<ScanResult> ScanAsync(string id, ScanOptions options, CancellationToken ct = default)
     {
         var root = await SendAsync(HttpMethod.Post, BindingPath(id) + "/scan", ct, options).ConfigureAwait(false);
-        NormalizePlan(root["plan"] as JsonObject ?? throw new JsonException("没有收到变量对比结果，请重新对比。"));
+        var paths = NormalizePlan(root["plan"] as JsonObject ?? throw new JsonException("没有收到变量对比结果，请重新对比。"));
         var result = Read<ScanResult>(root);
-        VerifyPlan(result.Plan, id, result.RunId);
+        VerifyPlan(result.Plan, id, result.RunId, paths);
         var plan = ExecutionBadge.WithEvidence(result.Plan, result);
         if (root["auto_applied_result"] is JsonObject automatic)
             plan = ExecutionBadge.WithEvidence(plan, Read<ExecutionEvidence>(automatic));
@@ -366,7 +507,9 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
             throw new ArgumentException("请先打开对比结果，勾选要同步的变量。", nameof(request));
         var root = await SendAsync(HttpMethod.Post, BindingPath(id) + "/apply", ct, request).ConfigureAwait(false);
         var value = Read<ApplyResult>(root);
-        if (value.RunId != request.RunId || string.IsNullOrWhiteSpace(value.Status) ||
+        if (root.TryGetPropertyValue("binding_id", out var owner) &&
+            (owner is not JsonValue field || !field.TryGetValue<string>(out var binding) || binding != id) ||
+            value.RunId != request.RunId || string.IsNullOrWhiteSpace(value.Status) ||
             value.AppliedCount < 0 || value.SkippedCount < 0)
             throw new JsonException("同步结果与所选记录不匹配，请刷新同步记录。");
         if (ExecutionBadge.Failed(value.Status) || !request.DryRun &&
@@ -383,14 +526,15 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
             row["binding_id"] ??= id;
             Unpack(row, "summary");
             Unpack(row, "plan");
+            Dictionary<int, string[]?[]> paths = new();
             if (row["plan"] is JsonObject plan)
             {
                 if (plan.Count == 0) row["plan"] = null;
-                else NormalizePlan(plan);
+                else paths = NormalizePlan(plan);
             }
             var run = Read<RunInfo>(row);
             if (run.BindingId != id) throw new JsonException("同步记录与所选工程不匹配，请刷新同步记录。");
-            if (run.Plan is not null) VerifyPlan(run.Plan, id, run.RunId);
+            if (run.Plan is not null) VerifyPlan(run.Plan, id, run.RunId, paths);
             return run with { Summary = run.Summary ?? run.Plan?.Summary,
                 Plan = run.Plan == null ? null : ExecutionBadge.WithEvidence(run.Plan, run) };
         }).ToArray();
@@ -399,7 +543,7 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
     internal async Task<(RunInfo[] Runs, string? Warning)> GetHistoryRunsAsync(string id, CancellationToken ct)
     {
         try { return (await GetRunsAsync(id, ct).ConfigureAwait(false), null); }
-        catch (Exception ex) when (!ct.IsCancellationRequested &&
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is not EngineIdentityException &&
             ex is JsonException or InvalidOperationException or HttpRequestException or OperationCanceledException)
         {
             // Listing backups does not depend on decoding an old run's plan.
@@ -463,7 +607,11 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
     internal async Task<int> ApplyAliasesAsync(string id, JsonObject preview, CancellationToken ct)
     {
         if (preview["binding_id"]?.ToString() != id) throw new ArgumentException("预览工程已变化，请重新导入。");
-        var root = await SendAsync(HttpMethod.Post, BindingPath(id) + "/aliases/apply", ct, new { preview }).ConfigureAwait(false);
+        // A preview must match its snapshot. Never edit and replay an unexpected tool setting.
+        var snapshot = JsonSerializer.SerializeToElement(preview);
+        if (BindingOptions.ContainsIfaSetting(snapshot))
+            throw new ArgumentException("导入预览包含服务专用的汇川工具设置，已取消提交。请重新导入。");
+        var root = await SendAsync(HttpMethod.Post, BindingPath(id) + "/aliases/apply", ct, new { preview = snapshot }).ConfigureAwait(false);
         if (root["binding_id"]?.ToString() != id || root["applied_count"]?.GetValue<int>() is not int count || count < 0)
             throw new JsonException("请重新导出名称表以核实导入结果。");
         return count;
@@ -471,10 +619,61 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
 
     internal static void VerifyRestore(BackupInfo backup, RollbackResult result)
     {
-        if (result.BackupId != backup.BackupId || string.IsNullOrWhiteSpace(result.RestoredPath) ||
+        if (string.IsNullOrWhiteSpace(result.BackupId) || result.BackupId != backup.BackupId ||
             string.IsNullOrWhiteSpace(result.Sha256) ||
             !string.Equals(result.Sha256, backup.SourceSha256, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("恢复结果与所选备份或文件校验码不一致，请立即检查工程文件。");
+            throw new InvalidOperationException("恢复结果待核实。备份编号或文件校验码不符，请立即检查工程文件。");
+
+        var source = NormalizeFilePath(backup.SourcePath);
+        if (source == null || !source.Equals(NormalizeFilePath(result.RestoredPath), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("恢复结果待核实。恢复路径无效或与确认的源文件路径不一致，请立即检查工程文件。");
+    }
+
+    // Compare Windows file paths lexically. Never resolve relative paths against
+    // the desktop's working directory or probe a share named in a receipt.
+    internal static string? NormalizeFilePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.Length >= 32767) return null;
+        bool extended = path.StartsWith(@"\\?\", StringComparison.Ordinal);
+        if (extended && path.Contains('/')) return null;
+        path = path.Replace('/', '\\');
+        bool unc = extended ? path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)
+                            : path.StartsWith(@"\\", StringComparison.Ordinal);
+        if (extended) path = unc ? @"\\" + path[8..] : path[4..];
+        if (!unc && (path.Length < 3 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\'))
+            return null;
+
+        var root = unc ? @"\\" : path[..3];
+        var parts = path[root.Length..].Split('\\');
+        int protectedParts = unc ? 2 : 0; // UNC server and share cannot be a file or traversed by "..".
+        if (parts.Length <= protectedParts || parts[^1] is "." or "..") return null;
+        if (unc && parts[1].ToUpperInvariant() is "PIPE" or "MAILSLOT" or "IPC$") return null;
+
+        var invalid = Path.GetInvalidFileNameChars();
+        var segments = new List<string>();
+        foreach (var part in parts)
+        {
+            if (part is "." or "..")
+            {
+                // Extended paths use literal components, without Win32 dot normalization.
+                if (extended || segments.Count < protectedParts) return null;
+                if (part == "..")
+                {
+                    if (segments.Count == protectedParts) return null;
+                    segments.RemoveAt(segments.Count - 1);
+                }
+                continue;
+            }
+            if (part.Length is 0 or > 255 || part[^1] is ' ' or '.' || part.IndexOfAny(invalid) >= 0)
+                return null;
+            int dot = part.IndexOf('.');
+            var stem = (dot < 0 ? part : part[..dot]).TrimEnd(' ').ToUpperInvariant();
+            if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
+                (stem.Length == 4 && (stem[..3] is "COM" or "LPT") && "123456789¹²³".Contains(stem[3])))
+                return null;
+            segments.Add(part);
+        }
+        return root + string.Join("\\", segments);
     }
 
     public Task<RollbackResult> RollbackAsync(string id, string backupId, CancellationToken ct = default) =>
@@ -483,11 +682,15 @@ public sealed class EngineApiClient(HttpClient http) : IEngineApi
     internal async Task<RollbackResult> RollbackAsync(string id, string backupId, bool force, CancellationToken ct)
     {
         var path = BindingPath(id) + "/rollback/" + Segment(backupId);
-        var root = await SendAsync(HttpMethod.Post, path, ct, force ? new { force } : new { }).ConfigureAwait(false);
+        // Only the URL segment is escaped. The confirmation echoes the exact ID shown to the user.
+        object body = force ? new { force, confirm_backup_id = backupId } : new { };
+        var root = await SendAsync(HttpMethod.Post, path, ct, body).ConfigureAwait(false);
+        if (root["restored_path"] is not JsonValue field || !field.TryGetValue<string>(out var rawPath) ||
+            NormalizeFilePath(rawPath) is not { } restoredPath)
+            throw new JsonException("恢复结果不完整，恢复路径缺失或无效。结果待核实，请检查触摸屏工程文件。");
         var result = Read<RollbackResult>(root);
-        if (result.BackupId != backupId || string.IsNullOrWhiteSpace(result.Sha256) ||
-            string.IsNullOrWhiteSpace(result.RestoredPath))
-            throw new JsonException("恢复结果不完整，请检查触摸屏工程文件。");
-        return result;
+        if (result.BackupId != backupId || string.IsNullOrWhiteSpace(result.Sha256))
+            throw new JsonException("恢复结果不完整，备份编号或文件校验码待核实，请检查触摸屏工程文件。");
+        return result with { RestoredPath = restoredPath };
     }
 }

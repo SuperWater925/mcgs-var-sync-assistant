@@ -94,6 +94,69 @@ class StrictInventoryTests(unittest.TestCase):
             self.assertTrue(denied.items)
             self.assertTrue(all(i.cleanup_mode == "review_only" for i in denied.items))
 
+    def test_standalone_reconcile_and_ipc_distinguish_inventory_from_grants(self):
+        import json
+        second = replace(self.ch, symbolic_path="Q13_5", canonical_key="tia::Q13_5",
+                         hmi_channel_path="PLC.Tags.默认变量表.Q13_5")
+        paths = (self.ch.hmi_channel_path, second.hmi_channel_path)
+        var = replace(self.var, bound_channels=paths)
+        ref = dict(vars(replace(self.ref, device_channels=paths)), project_sha256="f"*64)
+        refs = {var.var_name.casefold(): ref}
+        channels = [self.ch, second]
+        standalone = reconcile([], channels, [var], refs, binding=self.binding)
+        item, = type(standalone).from_json(standalone.to_json()).items
+        self.assertEqual(item.approved_channel_paths, paths)
+        issue = McgsStuCleanupBridge._prepare
+        command, = issue([item], refs, "f"*64, {})
+        self.assertEqual(tuple(command["approved_channel_paths"]), paths)
+        with self.assertRaisesRegex(ValueError, "逐通道授权"):
+            issue([replace(item, approved_channel_paths=paths[:1])], refs, "f"*64, {})
+        for scope in ("unknown", "foreign", "unresolved", "selected"):
+            foreign = replace(second, native_scope=scope, native_cpu="Other", native_root="Second")
+            disputed = reconcile([], [self.ch, foreign], [var], refs, binding=self.binding)
+            self.assertTrue(disputed.items)
+            self.assertFalse(any(i.approved_channel_paths or i.cleanup_mode == "delete_channel_and_variable"
+                                 for i in disputed.items))
+        for active in ([], [self.old]):
+            plan = plan_inventory(self.binding, "contract", [], active, channels, [var], refs)[0]
+            result = json.loads(json.dumps(plan.public_dict(), ensure_ascii=False))
+            wire = [x for x in result["items"] if x.get("hmi_var_id") == var.var_id]
+            self.assertTrue(wire)
+            for row in wire:
+                self.assertEqual(row["bound_channels"], list(paths))
+                self.assertEqual(row.get("approved_channel_paths", []), [] if active else list(paths))
+            if active:
+                self.assertFalse(any(i.approved_channel_paths for i in
+                                     reconcile(active, channels, [var], refs, binding=self.binding).items))
+
+    def test_shared_variable_requires_complete_path_retirement_even_on_cold_scan(self):
+        other = tag("Q13_5", hmi_var_id=37, hmi_var_name=self.var.var_name,
+                    hmi_channel_path="PLC.Tags.默认变量表.Q13_5")
+        peer = replace(self.ch, hmi_channel_path=other.hmi_channel_path, canonical_key=other.canonical_key,
+                       symbolic_path=other.symbolic_path)
+        paths = (self.ch.hmi_channel_path, other.hmi_channel_path)
+        var = replace(self.var, bound_channels=paths)
+        refs = {var.var_name: replace(self.ref, device_channels=paths)}
+        for history in ([], [self.old], [self.old, other]):
+            def plan(tags):
+                return plan_inventory(self.binding, "shared", history, tags, [self.ch, peer], [var], refs)[0].items
+            with self.subTest(history=len(history)):
+                for tags in ([other], [self.old], [replace(other, eligibility="pending_validation")],
+                             [replace(self.old, external_visible=False), other]):
+                    items = plan(tags)
+                    self.assertTrue(items)
+                    self.assertFalse(any(i.approved_channel_paths or i.cleanup_mode == "delete_channel_and_variable"
+                                         for i in items), items)
+                    self.assertTrue(all(i.execution_tier == "require_confirm" for i in items
+                                        if i.action in (DiffAction.DELETE, DiffAction.VISIBILITY_REVOKED)))
+                for retired in ([], [replace(self.old, external_visible=False), replace(other, external_visible=False)]):
+                    item, = plan(retired)
+                    self.assertEqual(item.cleanup_mode, "delete_channel_and_variable", item)
+                    self.assertCountEqual(item.approved_channel_paths, paths)
+                    self.assertEqual(type(item).from_dict(item.to_dict()).approved_channel_paths, item.approved_channel_paths)
+                    with self.assertRaisesRegex(ValueError, "路径"):
+                        replace(item, approved_channel_paths=[paths[0], paths[0].swapcase()])
+
     def test_single_channel_bridge_defaults_to_cascade(self):
         bridge = McgsStuCleanupBridge.__new__(McgsStuCleanupBridge)
         for kwargs, expected in (({}, "cascade_rename"), ({"rename_mode": "keep_hmi_alias"}, "keep_hmi_alias")):

@@ -198,8 +198,9 @@ class TiaSourceTests(unittest.TestCase):
             "access_mode": "attach", "cpu_name": "PLC_1", "raw_root": str(root),
             "exported_count": 4, "reused_count": 0, "removed_count": 0, "elapsed_ms": 1400,
             "project": {"path": self.binding.plc_project_path, "tia_major_version": 21,
-                        "process_id": 12345, "saved_last_modified_utc": stamp},
-            "capture": {"saved_revision_stable": True, "db_inventory": ["DB_工艺"],
+                        "process_id": 12345, "saved_last_modified_utc": stamp, "is_modified": False},
+            "capture": {"saved_revision_stable": True, "save_state_known": True, "preview_only": False,
+                        "complete": True, "db_inventory": ["DB_工艺"],
                         "tag_table_inventory": ["默认变量表"], "udt_inventory": ["UDT_温区"]},
             "cache_index": {
                 path.relative_to(root).as_posix(): {"collection": path.parent.name, "name": path.stem,
@@ -210,6 +211,153 @@ class TiaSourceTests(unittest.TestCase):
 
     def _write_receipt(self, receipt):
         (self.raw / "collector_receipt.json").write_text(json.dumps(receipt), encoding="utf-8-sig")
+
+    def test_legacy_mode_and_warning_only_catalog_failures_are_preview_only(self):
+        from engine.adapters.plc.tia_portal import _catalog_incomplete, _is_preview, _validate
+        from engine.adapters.hmi import s7_cache
+        self.scan()
+        before = self.db.list_blocks(self.binding.binding_id)
+        for defect in ("mode", "unknown", "warning", "capture_warning", "unnamed_warning", "save_state_known", "preview_only", "complete"):
+            with self.subTest(defect=defect):
+                data = self._receipt(self.raw)
+                if defect in ("mode", "unknown"):
+                    del data["access_mode"]
+                    if defect == "unknown":
+                        data["project"]["is_modified"] = None
+                        data["capture"]["save_state_known"] = False
+                elif "warning" in defect:
+                    (data["capture"] if defect == "capture_warning" else data)["warnings"] = [
+                        "Unnamed GlobalDB in CPU" if defect == "unnamed_warning" else "Software units: Access denied"]
+                else:
+                    del data["capture"][defect]
+                _validate(data, "export")
+                self.assertTrue(_is_preview(data))
+                self.assertEqual(_catalog_incomplete(data), defect in ("warning", "capture_warning", "unnamed_warning", "complete"))
+                self._write_receipt(data)
+                with patch.object(self.db, "replace_blocks", side_effect=AssertionError("cache publication")):
+                    self.assertTrue(self.scan(full=True))
+                self.assertTrue(self.adapter.last_receipt["preview_only"])
+                self.assertEqual(self.db.list_blocks(self.binding.binding_id), before)
+                with self.assertRaisesRegex(ValueError, "预览"):
+                    s7_cache.scan_manifest(self.raw, data)
+                preview = s7_cache.scan_manifest(self.raw, data, allow_unsaved=True)
+                self.assertTrue(preview["capture"]["preview_only"])
+
+    def test_legacy_export_without_access_mode_remains_readable_in_cli_and_parallel_join(self):
+        from engine.core import parallel_scan
+        from engine.core.sync_trace import scan_trace
+        root = self.adapter.cache_root / self.binding.cache_key / "raw"
+        shutil.copytree(self.raw, root)
+        project = Path(self.binding.plc_project_path)
+        project.parent.mkdir(parents=True)
+        project.write_bytes(b"synthetic")
+        data = self._receipt(root)
+        del data["access_mode"]
+        (root / "collector_receipt.json").write_text(json.dumps(data), "utf-8")
+        with patch("subprocess.run", return_value=CompletedProcess([], 0, json.dumps(data), "")), \
+                patch.object(self.db, "replace_blocks", side_effect=AssertionError("cache publication")):
+            self.assertTrue(self.adapter.collect(self.binding))
+        self.assertTrue(self.adapter.last_receipt["preview_only"])
+        for mode, modified, warnings in ((None, False, []), ("attach", False, ["Software units: Access denied"]),
+                                         ("attach", False, []), ("headless", None, []), ("headless", False, [])):
+            with self.subTest(mode=mode, modified=modified, warnings=warnings):
+                receipt = dict(data, project=dict(data["project"], is_modified=modified), warnings=warnings)
+                if mode:
+                    receipt["access_mode"] = mode
+                plc = Mock(last_receipt=receipt)
+                plc.collect.return_value = ["Ready"]
+                prefetch = Mock(fingerprints=parallel_scan.s7_cache._fingerprints(project), timings_ms={})
+                with scan_trace(self.db), patch.object(parallel_scan, "wait_for_saved_project"), \
+                        patch.object(parallel_scan, "_inventory", return_value=(None, self.binding, "", None, None)), \
+                        patch.object(parallel_scan.s7_cache, "prefetch_s7", return_value=prefetch):
+                    *_, tags, staged = parallel_scan.acquire(Mock(root=self.work), self.binding, plc, False)
+                self.assertEqual(tags, ["Ready"])
+                if mode and not warnings and modified is False:
+                    self.assertIs(staged, prefetch)
+                else:
+                    self.assertIsNone(staged)
+                    self.assertTrue(receipt["preview_only"])
+
+    def test_unknown_mode_cannot_hide_unsaved_hint_or_promote_legacy_exports(self):
+        from engine.adapters.plc.tia_portal import _is_preview, _validate
+        receipt = self._receipt(self.raw)
+        del receipt["access_mode"]
+        receipt["project"]["is_modified"] = True
+        with self.assertRaisesRegex(ValueError, r"Ctrl\+S"):
+            _validate(receipt, "export")
+        _validate(receipt, "export", allow_unsaved=True)
+        self.assertTrue(_is_preview(receipt))
+        receipt["project"]["is_modified"] = None
+        _validate(receipt, "export")
+        self.assertTrue(_is_preview(receipt))
+        receipt["access_mode"] = "headless"
+        self.assertTrue(_is_preview(receipt))
+        receipt["project"]["is_modified"] = False
+        self.assertFalse(_is_preview(receipt))
+        receipt["capture"]["save_state_known"] = False
+        self.assertTrue(_is_preview(receipt))
+        receipt["access_mode"] = "invalid"
+        with self.assertRaisesRegex(ValueError, "访问模式"):
+            _validate(receipt, "export")
+
+    def test_headless_unknown_modified_is_preview_even_with_positive_save_evidence(self):
+        from engine.adapters.hmi import s7_cache
+        from engine.adapters.plc.tia_portal import _is_preview
+        self.assertTrue(_is_preview({"project": {"is_modified": None}}))
+        self.assertFalse(_is_preview({"access_mode": "offline", "raw_root": str(self.raw)}))
+        receipt = self._receipt(self.raw)
+        receipt["access_mode"] = "headless"
+        receipt["project"]["is_modified"] = None
+        self._write_receipt(receipt)
+        with patch.object(self.db, "replace_blocks", side_effect=AssertionError("cache publication")):
+            self.assertTrue(self.scan())
+        self.assertTrue(self.adapter.last_receipt["preview_only"])
+        with self.assertRaisesRegex(ValueError, "预览"):
+            s7_cache.scan_manifest(self.raw, receipt)
+        rules = _skill()[1]
+        manifest = rules.build_native_manifest(self.raw)
+        self.assertTrue(manifest["capture"]["preview_only"])
+        self.assertFalse(self.adapter.last_receipt["capture"]["save_state_known"])
+        self.assertFalse(manifest["capture"]["save_state_known"])
+        manifest["capture"]["preview_only"] = False
+        with self.assertRaisesRegex(ValueError, "预览"):
+            rules.require_writable_manifest(manifest)
+
+    def test_legacy_evidence_does_not_authorize_an_isolated_preview_directory(self):
+        root = self.adapter.cache_root / self.binding.cache_key / "raw"
+        isolated = root / (".preview-" + "a"*32)
+        shutil.copytree(self.raw, isolated)
+        for defect in ("missing_mode", "denied", "unknown", "missing_complete", "headless_unknown"):
+            with self.subTest(defect=defect):
+                data = self._receipt(isolated)
+                if defect == "missing_mode":
+                    del data["access_mode"]
+                elif defect == "denied":
+                    data["warnings"] = ["Software units: Access denied"]
+                elif defect == "missing_complete":
+                    del data["capture"]["complete"]
+                else:
+                    data["project"]["is_modified"] = None
+                    if defect == "headless_unknown":
+                        data["access_mode"] = "headless"
+                (isolated / "collector_receipt.json").write_text(json.dumps(data), "utf-8")
+                with patch.object(self.adapter, "_invoke", return_value=data), self.assertRaisesRegex(ValueError, "缓存目录"):
+                    self.adapter.export(self.binding, allow_headless_open=True)
+
+    def test_stationless_collector_accepts_only_the_same_software_identity(self):
+        from engine.adapters.hmi.s7_cache import scan_manifest
+        from engine.adapters.plc.tia_portal import _check_cpu
+        receipt = dict(self._receipt(self.raw), cpu_name="Solo", device_name=None,
+                       plc_name="Solo", qualified_name="Solo")
+        _check_cpu(receipt, "solo")
+        manifest = scan_manifest(self.raw, receipt)
+        self.assertEqual(manifest["plc"]["qualified_name"], "Solo")
+        self.assertIsNone(manifest["project"].get("device_name"))
+        for field in ("cpu_name", "plc_name", "qualified_name"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "身份"):
+                _check_cpu(dict(receipt, **{field: "Line/Solo"}), "Solo")
+        with self.assertRaisesRegex(ValueError, "绑定"):
+            _check_cpu(receipt, "Line/Solo")
 
     def test_dynamic_version_key_and_receipt_agree_with_collector(self):
         for suffix, expected, major in (
@@ -299,8 +447,8 @@ class TiaSourceTests(unittest.TestCase):
         receipt["project"]["is_modified"] = None
         receipt["project_after"]["is_modified"] = receipt["project_before"]["is_modified"] = None
         (root / "collector_receipt.json").write_text(json.dumps(receipt), "utf-8")
-        with self.assertRaisesRegex(ValueError, "保存"):
-            self.adapter.collect(binding, raw_root=root, allow_unsaved=False)
+        self.assertTrue(self.adapter.collect(binding, raw_root=root, allow_unsaved=False))
+        self.assertTrue(self.adapter.last_receipt["preview_only"])
         self.assertTrue(self.adapter.collect(binding, raw_root=root))
         self.assertTrue(self.adapter.last_receipt["preview_only"])
         self.assertEqual(prior, self.db.list_blocks(self.binding.binding_id))
@@ -310,6 +458,114 @@ class TiaSourceTests(unittest.TestCase):
             self.adapter.collect(binding, raw_root=root)
         with self.assertRaisesRegex(ValueError, "布尔"):
             self.adapter.export(binding, allow_unsaved="false")
+
+    def test_isolated_preview_roots_do_not_override_formal_receipt_or_leak_into_export(self):
+        root = self.adapter.cache_root / self.binding.cache_key / "raw"
+        shutil.copytree(self.raw, root)
+        formal = self._receipt(root)
+        receipt = root / "collector_receipt.json"
+        receipt.write_text(json.dumps(formal), "utf-8")
+        before = receipt.read_bytes()
+        self.adapter.collect(self.binding, raw_root=root)
+        baseline = self.db.list_blocks(self.binding.binding_id)
+        self.assertTrue(baseline)
+        daemon = self.adapter.daemon = Mock()
+        name = ".preview-" + "f1" * 16
+        isolated = root / name
+        shutil.copytree(self.raw, isolated)
+        shutil.copyfile(isolated / "changed_DB.xml.input", isolated / "db/DB_工艺.xml")
+        separate = isolated / receipt.name
+        for key, value in (("preview_only", True), ("complete", False)):
+            data = self._receipt(isolated)
+            data["capture"].update(complete=True, preview_only=False, save_state_known=True)
+            data["capture"].update({key: value})
+            if key == "preview_only":
+                data["project"]["is_modified"] = None
+                data["capture"]["save_state_known"] = False
+            separate.write_text(json.dumps(data), "utf-8")
+            with patch.object(daemon, "request", return_value=dict(data, id="test", connect_ms=1)):
+                paths = {tag.symbolic_path for tag in self.adapter.collect(self.binding)}
+                self.assertIn("DB_工艺.新增项", paths)
+                self.assertNotIn("DB_工艺.删除项", paths)
+                self.assertTrue(self.adapter.last_receipt["preview_only"])
+                self.assertEqual(self.adapter.last_receipt["raw_root"], str(isolated))
+                self.assertEqual(self.db.list_blocks(self.binding.binding_id), baseline)
+                numeric = dict(data, capture=dict(data["capture"], **{key: int(value)}))
+                separate.write_text(json.dumps(numeric), "utf-8")
+                with self.assertRaisesRegex(ValueError, "不一致"):
+                    self.adapter.export(self.binding)
+                separate.write_text(json.dumps(formal), "utf-8")
+                with self.assertRaisesRegex(ValueError, "不一致"):
+                    self.adapter.export(self.binding)
+            self.assertEqual(receipt.read_bytes(), before)
+        for path, flag in ((isolated, False), (root / "bad", True), (root / name.upper(), True),
+                           (root / name / ".." / name, True), (root.parent / name, True),
+                           (root / "sub" / name, True), (root / (name + "1"), True)):
+            data = self._receipt(path)
+            data["capture"].update(preview_only=flag, save_state_known=not flag)
+            if flag:
+                data["project"]["is_modified"] = None
+            with self.subTest(path=path), patch.object(daemon, "request", return_value=dict(data, id="test", connect_ms=1)):
+                with self.assertRaisesRegex(ValueError, "缓存目录"):
+                    self.adapter.export(self.binding)
+        with patch.object(daemon, "request", return_value=dict(formal, id="test", collection_ms=2)):
+            paths = {tag.symbolic_path for tag in self.adapter.collect(self.binding)}
+            self.assertIn("DB_工艺.删除项", paths)
+            self.assertNotIn("DB_工艺.新增项", paths)
+            self.assertFalse(self.adapter.last_receipt["preview_only"])
+            self.assertEqual(self.db.list_blocks(self.binding.binding_id), baseline)
+            self.assertEqual(receipt.read_bytes(), before)
+
+    def test_incomplete_catalog_and_unknown_save_never_refresh_blocks_or_baselines(self):
+        from engine.core.orchestrator import Orchestrator
+        from tests.fake_hmi import install_fakes
+        self.scan()
+        bid = self.binding.binding_id
+        before = self.db.list_blocks(bid)
+        self.assertTrue(before)
+        engine = install_fakes(Orchestrator(self.db))
+        self.addCleanup(engine.close)
+        engine.save_binding(self.binding)
+        for capture, modified in (({"catalog_errors": ["unit blocked"]}, False),
+                                  ({"incomplete_reasons": ["protected area"]}, False),
+                                  ({"complete": False}, False), ({"save_state_known": False}, False), ({}, None)):
+            with self.subTest(capture=capture, modified=modified):
+                receipt = self._receipt(self.raw)
+                receipt["project"]["is_modified"] = modified
+                receipt["capture"].update(capture)
+                self._write_receipt(receipt)
+                with patch.object(self.db, "replace_blocks", side_effect=AssertionError("cache publication")), \
+                        patch.object(engine, "_executor", side_effect=AssertionError("write")):
+                    scan = engine.scan(bid, raw_root=self.raw, force_full=True, auto_execute_safe=True)
+                    self.assertTrue(scan["collection"]["preview_only"])
+                    self.assertEqual(scan["collection"]["partial_export"], bool(capture and "save_state_known" not in capture))
+                    self.assertFalse(scan["real_write_supported"])
+                    for method in (engine.adopt_baseline, engine.apply):
+                        with self.assertRaisesRegex(ValueError, "预览"):
+                            method(bid, run_id=scan["run_id"])
+                self.assertEqual(self.db.list_blocks(bid), before)
+                self.assertFalse(self.db.list_mappings(bid))
+
+    def test_station_identity_survives_scan_apply_and_qualified_name_tamper(self):
+        from engine.core.orchestrator import Orchestrator
+        from tests.fake_hmi import install_fakes
+        receipt = self._receipt(self.raw)
+        receipt.update(device_name="Line-A", plc_name="CPU-2", qualified_name="Line-A/CPU-2", cpu_name="CPU-2")
+        self._write_receipt(receipt)
+        engine = install_fakes(Orchestrator(self.db))
+        self.addCleanup(engine.close)
+        b = engine.save_binding(replace(self.binding, plc_cpu="line-a"))
+        scan = engine.scan(b.binding_id, raw_root=self.raw)
+        row = self.db.get_run(b.binding_id, scan["run_id"])
+        self.assertEqual(row["context"]["cpu_identity"], dict(device_name="Line-A", plc_name="CPU-2",
+                                                               qualified_name="Line-A/CPU-2"))
+        self.assertEqual(row["resolved_cpu"], "Line-A/CPU-2")
+        with patch.object(engine, "_executor", wraps=engine._executor) as execute:
+            engine.apply(b.binding_id, scan["run_id"], dry_run=True)
+            self.assertEqual(execute.call_args.args[0].plc_cpu, "Line-A/CPU-2")
+        self._write_receipt(dict(receipt, qualified_name="Line-B/CPU-2"))
+        with self.assertRaisesRegex(ValueError, "身份"):
+            engine.scan(b.binding_id, raw_root=self.raw)
 
     def test_unsaved_scan_never_prepares_saved_symbols_applies_or_adopts(self):
         from engine.core.orchestrator import Orchestrator
@@ -387,7 +643,7 @@ class TiaSourceTests(unittest.TestCase):
                                tag_table_inventory=["Signals"] * 2)
         permissions = {}
         for unit, datatype, upper, writable in (("Cell-A", "Int", 1, False), ("Cell-B", "Real", 2, True)):
-            permissions[f"{unit}/Signals"] = {"Speed": {"ExternalWritable": writable}}
+            permissions[f"{unit}/Signals"] = {"Speed": {"ExternalWritable": writable, "ExternalAccessible": True, "ExternalVisible": True}}
             for collection, source, xml in (
                 ("types", "Data", f"""<SW.Types.PlcStruct Name="Data">
                     <Member Name="Target" Datatype="{datatype}"/></SW.Types.PlcStruct>"""),
@@ -457,8 +713,9 @@ class TiaSourceTests(unittest.TestCase):
             key = f"TO_T{i}"
             tag, row = tags[key], normalized[key]
             self.assertEqual((tag.eligibility, tag.canonical_type, tag.mcgs_kind), ("eligible", canonical, kind))
-            self.assertEqual(row["recommended_access"], "read" if i < 4 else "readwrite")
-            self.assertEqual(tag.access, "RO" if i < 4 else "RW")
+            self.assertEqual(row["recommended_access"], "read")
+            self.assertEqual(tag.access, "RO")
+            self.assertIsNot(tag.external_writable, True)
             self.assertFalse(row["write_intent_verified"])
         self.assertEqual([tags[f"TO_T{i}"].string_length for i in range(4)], [1, 1, 254, 16382])
         self.assertEqual((tags["TO_T0"].address_area, tags["TO_T0"].bit_offset), ("I", 0))

@@ -6,7 +6,65 @@ using Row = System.Collections.Generic.Dictionary<string, object>;
 
 namespace McgsInternalBridge {
     internal static partial class NativeUsableDeviceBatch {
-        static IntPtr S7Target(Api api, S7Options options) {
+        internal sealed class StatusSlots {
+            readonly HashSet<int> ids = new HashSet<int>();
+            readonly HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            readonly List<Tuple<IntPtr,string,int>> bindings = new List<Tuple<IntPtr,string,int>>();
+            internal void Add(IntPtr owner, string name, int id) {
+                bindings.Add(Tuple.Create(owner,name,id));
+                Protect(name,id);
+            }
+            void Protect(string name, int id) {
+                if (!String.IsNullOrEmpty(name)) names.Add(StuS7PlusCaseFold.Fold(name));
+                if (id != -1) ids.Add(id);
+            }
+            internal int IncludeSaved(string project, string storage, IEnumerable<S7PlusVariable> variables) {
+                var live = new Dictionary<int,string>();
+                if (variables != null)
+                    foreach (var variable in variables) live.Add(variable.Id,variable.Name);
+                return SavedDeviceWindows.Read(project,storage,delegate(string name,int id) {
+                    if (id == -1 && name.Length == 0) return;
+                    NativeMemory.Require(id != -1, "Unresolved Pro status slot in saved window.");
+                    if (variables != null) {
+                        string actual;
+                        NativeMemory.Require(live.TryGetValue(id,out actual) && !String.IsNullOrEmpty(actual) &&
+                            (name.Length == 0 || String.Equals(name,actual,StringComparison.OrdinalIgnoreCase)),
+                            "Saved Pro status binding differs from the live variable catalog.");
+                        Protect(actual,id);
+                    }
+                    Protect(name,id);
+                });
+            }
+            internal void RequirePlan(S7Plan plan, IList<S7Channel> current, int next) {
+                foreach (var channel in plan.Added) RequireBusiness(channel.Variable,channel.Id);
+                foreach (var item in plan.Created) RequireBusiness(item.Variable,checked(next++));
+                foreach (var change in plan.Rebind) {
+                    var old = current[change.Key];
+                    RequireBusiness(old.Variable,old.Id);
+                    RequireBusiness(change.Value.Variable,change.Value.Id);
+                }
+            }
+            internal void RequireBusiness(string name, int id) {
+                NativeMemory.Require(!names.Contains(StuS7PlusCaseFold.Fold(name ?? "")) && !ids.Contains(id),
+                    "Cannot reuse, rebind or edit a Pro device status variable.");
+            }
+            internal bool Same(StatusSlots other) {
+                if (bindings.Count != other.bindings.Count) return false;
+                for (int i=0;i<bindings.Count;i++)
+                    if (!bindings[i].Equals(other.bindings[i])) return false;
+                return true;
+            }
+        }
+
+        internal static StatusSlots DeviceStatusSlots(NativeEngine engine, NativeContext context) {
+            var slots = new StatusSlots();
+            S7Target(new Api(engine,context),null,slots);
+            string project = NativeEngineeringProjectScope.ExpectedProjectPath;
+            slots.IncludeSaved(project,NativeMemory.Hash(project),null);
+            return slots;
+        }
+
+        static IntPtr S7Target(Api api, S7Options options, StatusSlots slots) {
             var pending = new Stack<KeyValuePair<IntPtr,List<string>>>();
             foreach (IntPtr root in api.Devices())
                 pending.Push(new KeyValuePair<IntPtr,List<string>>(root, new List<string>()));
@@ -31,11 +89,15 @@ namespace McgsInternalBridge {
                         NativeMemory.Ptr(child,0x9c) == api.Document, "Inconsistent device tree.");
                     pending.Push(new KeyValuePair<IntPtr,List<string>>(child,path));
                 }
-                if (count != 0 || !options.MatchesDevice(path, CString(NativeMemory.Add(p,0x118),65536))) continue;
+                if (count != 0) continue;
+                IntPtr status = NativeMemory.Add(p,0xd8);
+                slots.Add(p,CString(NativeMemory.Add(status,4),65536),NativeMemory.I32(status,0x10));
+                if (options == null || !options.MatchesDevice(path, CString(NativeMemory.Add(p,0x118),65536))) continue;
                 NativeMemory.Require(found == IntPtr.Zero, "Ambiguous S7Plus device. Specify the full device path.");
                 matchedName = name;
                 found = p;
             }
+            if (options == null) return IntPtr.Zero;
             NativeMemory.Require(found != IntPtr.Zero, "Missing S7Plus device.");
             options.MatchedDevice = matchedName;
             return found;
@@ -63,6 +125,7 @@ namespace McgsInternalBridge {
             readonly IntPtr device;
             readonly S7Host original;
             readonly S7PlusData data;
+            readonly StatusSlots statusSlots = new StatusSlots();
             readonly Row action, report;
             readonly S7Options options;
             readonly S7Payload payload;
@@ -71,6 +134,7 @@ namespace McgsInternalBridge {
             S7Plan plan;
             byte[] replacement;
             bool changed;
+            int savedWindows;
 
             internal S7Operation(NativeEngine e, NativeContext c, string project, Row request, bool writing) {
                 NativeMemory.Require(Path.GetFullPath(project).Equals(NativeUsableEditPermit.Fixture,
@@ -79,7 +143,7 @@ namespace McgsInternalBridge {
                 options = new S7Options(request,writing);
                 storage = NativeMemory.Hash(project);
                 api = new Api(e,c);
-                device = S7Target(api,options);
+                device = S7Target(api,options,statusSlots);
                 original = new S7Host(e,c,device);
                 channelHash = S7ChannelHash(original.Channels);
                 payloadHash = Hash(original.Blob);
@@ -106,9 +170,19 @@ namespace McgsInternalBridge {
 
             internal Row Preimage() { return report; }
 
+            bool SameTarget() {
+                var current = new StatusSlots();
+                return S7Target(api,options,current) == device && statusSlots.Same(current);
+            }
+
+            void CheckStore() {
+                DriverProperties.DeviceTree.CheckStore(api,device,original.UiPath,payloadHash);
+                report["store_preflight"] = ProS7Driver.StoreIdentity(original.UiPath,payloadHash,(string)report["driver_path"]);
+            }
+
             void VerifyStable() {
                 api.Current();
-                NativeMemory.Require(S7Target(api,options) == device && storage == NativeMemory.Hash(NativeUsableEditPermit.Fixture),
+                NativeMemory.Require(SameTarget() && storage == NativeMemory.Hash(NativeUsableEditPermit.Fixture),
                     "Device or MCP changed after planning.");
                 var now = new S7Host(api.Engine,api.Context,device);
                 NativeMemory.Require(now.UiPath == original.UiPath && now.CanPublish == original.CanPublish &&
@@ -126,13 +200,15 @@ namespace McgsInternalBridge {
                         var channel = original.Channels[i];
                         int scalar = payload.Indices[i];
                         var dto = symbols[scalar];
-                        NativeMemory.Require(dto.Path == channel.Tag && dto.NativeType == channel.Kind,
+                        NativeMemory.Require(dto.Path == channel.Tag && dto.NativeType == channel.Kind &&
+                            !String.IsNullOrEmpty(dto.ProjectKey),
                             "Native S7Plus DTO disagrees with SChlInfo.");
-                        rows.Add(new Row {{"tag_name",channel.Tag},{"var_name",channel.Variable},{"var_type",channel.Kind},
+                        rows.Add(new Row {{"tag_name",channel.Tag},{"project_key",dto.ProjectKey},{"var_name",channel.Variable},{"var_type",channel.Kind},
                             {"var_id",unchecked((uint)channel.Id)},{"vector_index",i},{"ch_index",i},
                             {"scalar_index",scalar},{"data_type",dto.DataType},{"rw_dir",dto.RwDir}});
                     }
                 }
+                CheckStore();
                 report["channels"] = rows;
                 report["status"] = "driver_probed";
                 report["operation_phase"] = "complete";
@@ -152,15 +228,15 @@ namespace McgsInternalBridge {
                 if (!options.HasSource) return Probe();
                 source = ProS7Driver.Read(original.UiPath,options.Project,options.Cache,null,report,payload == null ? null : payload.Tree);
                 plan = new S7Plan(options,source.Channels,original.Channels,data.Variables.Values);
-                var statusName = original.StatusBinding.Variable;
-                if (!String.IsNullOrEmpty(statusName)) {
-                    foreach (var channel in plan.Added)
-                        NativeMemory.Require(!String.Equals(channel.Variable,statusName,StringComparison.OrdinalIgnoreCase),
-                            "Cannot bind a new channel to a device status variable.");
-                    foreach (var channel in plan.Rebind.Values)
-                        NativeMemory.Require(!String.Equals(channel.Variable,statusName,StringComparison.OrdinalIgnoreCase),
-                            "Cannot rebind a channel to a device status variable.");
+                if (write) {
+                    NativeMemory.Require(plan.Valid, "Missing complete nonempty S7Plus selection.");
+                    // Read the engine-bound path and the independently hashed operation preimage.
+                    // No selector, client-provided proof or loaded document can waive this check.
+                    savedWindows = statusSlots.IncludeSaved(NativeUsableEditPermit.Fixture,storage,data.Variables.Values);
+                    report["verified_status_windows"] = savedWindows;
                 }
+                statusSlots.RequirePlan(plan,original.Channels,data.NextId);
+                CheckStore();
                 if (plan.Valid && original.Channels.Count != 0) {
                     var probe = new Row();
                     var prior = ProS7Driver.ProbeChannels(original.UiPath,payload.Inner,probe);
@@ -168,14 +244,14 @@ namespace McgsInternalBridge {
                 }
                 report["root_aliases"] = source.RootAliases;
                 var selectedRoots = new List<string>();
-                foreach (var pair in source.RootAliases) {
-                    string prefix = pair.Value + ".";
-                    if (source.RootAliases.Count == 1 || plan.Rows.Exists(r => {
-                        string tag = (string)r["tag"];
-                        return tag.StartsWith(prefix + "Blocks.", StringComparison.OrdinalIgnoreCase)
-                            || tag.StartsWith(prefix + "Tags.", StringComparison.OrdinalIgnoreCase);
-                    })) selectedRoots.Add(pair.Key);
+                var seenRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var row in plan.Rows) {
+                    string owner = (string)row["project_key"];
+                    NativeMemory.Require(!String.IsNullOrEmpty(owner) && source.RootAliases.ContainsKey(owner),
+                        "Missing native Pro S7Plus PLC owner.");
+                    if (seenRoots.Add(owner)) selectedRoots.Add(owner);
                 }
+                if (plan.Rows.Count == 0 && source.RootAliases.Count == 1) selectedRoots.AddRange(source.RootAliases.Keys);
                 report["selected_project_keys"] = selectedRoots;
                 if (selectedRoots.Count == 1) report["live_project_key"] = selectedRoots[0];
                 report["tags_count"] = plan.Tags;
@@ -183,6 +259,7 @@ namespace McgsInternalBridge {
                 report["udts_skipped"] = plan.UdtsSkipped;
                 report["empty_skipped"] = source.EmptySkipped;
                 report["channels"] = plan.Rows;
+                report["requested_count"] = plan.Requested;
                 report["selected_count"] = plan.Rows.Count;
                 report["planned_channels_added"] = plan.Added.Count;
                 report["planned_variables_created"] = plan.Created.Count;
@@ -211,13 +288,16 @@ namespace McgsInternalBridge {
                 report["operation_phase"] = "complete";
                 VerifyStable();
                 data.ValidateBefore();
-                if (!write) ExportCache();
+                if (!write && plan.Requested > 0) ExportCache();
                 return report;
             }
 
             void Validate() {
+                NativeMemory.Require(savedWindows > 0 && plan != null && plan.Valid,
+                    "Pro S7Plus import lacks verified saved device windows or selected channels.");
                 VerifyStable();
                 data.ValidateBefore();
+                statusSlots.RequirePlan(plan,original.Channels,data.NextId);
                 if (options.Cache != null)
                     NativeMemory.Require(NativeMemory.Hash(options.Cache) == (string)report["cache_sha256"],
                         "Cache source changed after preparation.");
@@ -227,7 +307,7 @@ namespace McgsInternalBridge {
                 var actual = new S7Host(api.Engine,api.Context,device);
                 if (changed && original.Warm)
                     NativeMemory.Require(actual.Warm && actual.CanPublish, actual.BlockReason ?? "G2 frontend lost after refresh.");
-                NativeMemory.Require(S7Target(api,options) == device && actual.UiPath == original.UiPath &&
+                NativeMemory.Require(SameTarget() && actual.UiPath == original.UiPath &&
                     Hash(actual.Blob) == Hash(replacement) && actual.Channels.Count == plan.Final.Count &&
                     S7ChannelHash(actual.Channels) == S7ChannelHash(plan.Final), "Pro S7Plus readback differs.");
                 var decoded = new S7Payload(actual.Blob,actual.Channels);
@@ -263,6 +343,7 @@ namespace McgsInternalBridge {
             }
 
             Row ApplyCore(NativeUsableEditPermit.Lease lease) {
+                Validate();
                 lease.BeginApply(action);
                 lease.RequireApplying(action);
                 report["operation_phase"] = "export_cache";
@@ -333,7 +414,8 @@ namespace McgsInternalBridge {
 
         internal static Row S7PlusRead(NativeEngine engine, NativeContext context, string project, Row action) {
             if (Object.Equals(action["kind"],S7PlusImportKind)) {
-                // A direct edit inspects the device before preparing the source exactly once.
+                // Reject empty direct edits before the preimage can touch a device or driver.
+                new S7Options(action,true);
                 var identity = new Row {{"target",action["target"]}};
                 return new S7Operation(engine,context,project,identity,false).Preimage();
             }

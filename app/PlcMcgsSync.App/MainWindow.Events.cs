@@ -19,7 +19,7 @@ public partial class MainWindow
         {
             var health = await _launcher.EnsureLocalServiceConnectedAsync(token);
             token.ThrowIfCancellationRequested();
-            await RefreshBindings(health: health);
+            if (!await RefreshBindings(health: health)) return;
             Note("已连接本地服务。");
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
@@ -35,33 +35,52 @@ public partial class MainWindow
 
     private async Task Poll()
     {
-        if (_busy || _polling || _exit) return;
+        if (_busy || _polling || _exit || _api.RequiresReconnect) return;
         _polling = true;
         var token = Token;
+        var view = CaptureView();
+        bool wasConnected = _connected;
         bool healthy = false;
         try
         {
             var health = await CheckHealth(token);
             healthy = true;
-            if (_busy || token.IsCancellationRequested) return;
+            if (_busy || token.IsCancellationRequested || !IsCurrent(view)) return;
+            // A new process can use the same port and have the same watchers.
+            // Drop old selections and restart the event cursor before reloading.
+            if (_connectedService != null && !EngineIdentity.SameInstance(_connectedService, health))
+            {
+                SetConnection(null);
+                ClearData();
+            }
             if (!_connected || !health.ActiveWatchers.ToHashSet().SetEquals(
                     Projects.Items.Cast<BindingRow>().Where(r => r.Watching).Select(r => r.Id)))
             {
                 await Run(RefreshAfterReconnect, "正在更新监控状态…");
-                if (!_connected || _busy || token.IsCancellationRequested) return;
+                if (!_connected || _busy || token.IsCancellationRequested || !OperationCurrent) return;
+                view = CaptureView();
             }
             else SetConnection(health);
-            await _poller.PollAsync(_api, HandleEvent, token);
+            await _poller.PollAsync(_api, evt => IsCurrent(view) ? HandleEvent(evt) :
+                throw new OperationCanceledException(), token);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested || _busy) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || _busy || !IsCurrent(view)) { }
         catch (Exception ex)
         {
             if (token.IsCancellationRequested || _exit) return;
+            if (ex is EngineIdentityException)
+            {
+                RecordDiagnostic(ex.Message);
+                SetConnection(null);
+                if (IsCurrent(view)) Note(ex.Message, true);
+                return;
+            }
+            if (!IsCurrent(view)) return;
             RecordDiagnostic(ex.Message);
             // Silent degradation: the status bar carries errors, no repeated message boxes.
             if (!healthy)
             {
-                if (_connected) Note("本地服务连接已断开，正在尝试重新连接。", true);
+                if (wasConnected) Note("本地服务连接已断开，正在尝试重新连接。", true);
                 SetConnection(null);
             }
             else Note($"暂时无法读取监控记录 · {Display.FriendlyError(ex.Message)}", true);
@@ -71,7 +90,7 @@ public partial class MainWindow
 
     private async Task RefreshAfterReconnect()
     {
-        await RefreshBindings();
+        if (!await RefreshBindings()) return;
         Note("已更新本地服务和自动监控的状态。");
     }
 
@@ -131,7 +150,7 @@ public partial class MainWindow
             var row = Projects.Items.Cast<BindingRow>().FirstOrDefault(r => r.Id == target.Binding);
             if (row == null)
             {
-                await RefreshBindings(target.Binding);
+                if (!await RefreshBindings(target.Binding)) return;
                 if (Current?.Id != target.Binding)
                 {
                     ClearNotice(target.Binding);
@@ -142,7 +161,8 @@ public partial class MainWindow
             }
             Projects.SelectedItem = row;
             Pages.SelectedIndex = 1;
-            await LoadHistory(row, true);
+            FollowView();
+            if (!await LoadHistory(row, true)) return;
             Note(Review.Plan == null ? "这条记录已处理或已过期。" : "已打开需要确认的变量。");
         }, "正在读取需要确认的变量…");
     }
@@ -158,7 +178,7 @@ public partial class MainWindow
         }
         await Run(async () =>
         {
-            await RefreshBindings();
+            if (!await RefreshBindings()) return;
             int success = 0, changes = 0;
             var errors = new List<string>();
             foreach (var row in Projects.Items.Cast<BindingRow>())
@@ -167,15 +187,20 @@ public partial class MainWindow
                 {
                     var result = await _api.ScanAsync(row.Id, new ScanOptions(), Token);
                     changes += result.Plan.Items.Length;
-                    if (row.Id == Current?.Id) Review.Present(result.Plan, row.Binding.Name, context: row.Binding);
+                    if (OperationCurrent && row.Id == Current?.Id && result.Plan.BindingId == row.Id)
+                    {
+                        Review.Present(result.Plan, row.Binding.Name, context: row.Binding);
+                        FollowView();
+                    }
                     success++;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not EngineIdentityException)
                 {
-                    RecordDiagnostic($"{row.Binding.Name} · {ex.Message}");
+                    if (OperationCurrent) RecordDiagnostic($"{row.Binding.Name} · {ex.Message}");
                     errors.Add($"{row.Binding.Name} · {Display.FriendlyError(ex.Message)}");
                 }
             }
+            if (!OperationCurrent) return;
             string summary = $"已对比 {success} 个工程，共 {changes} 处不同。" +
                 (errors.Count == 0 ? "" : $"有 {errors.Count} 个工程对比失败。");
             RecordActivity(summary + string.Join("   ", errors), errors.Count > 0);

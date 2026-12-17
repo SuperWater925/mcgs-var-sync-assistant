@@ -114,6 +114,15 @@ class DiffTests(unittest.TestCase):
                 self.assertEqual(item.execution_tier, "require_confirm")
                 self.assertFalse(item.requires_reference_check)
 
+    def test_unknown_write_or_access_flag_cannot_elevate_a_known_read_only_channel(self):
+        old = tag(access="RO", external_writable=False, rw_dir=0)
+        for uncertain in (tag(external_writable=None), tag(external_accessible=None)):
+            for policy in ("native", "tia"):
+                item, = build_plan([old], [uncertain], [snapshot(old, rw_dir=0)],
+                                   s7plus_direction_policy=policy).items
+                self.assertEqual(item.execution_tier, "require_confirm")
+                self.assertIn("保留只读", item.reason)
+
     def test_direction_policy_cannot_mask_real_plc_permission_change(self):
         old = tag(access="RO", external_writable=False, rw_dir=0)
         cold = [snapshot(old, rw_dir=2, access="RW")]

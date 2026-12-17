@@ -85,14 +85,23 @@ internal static class ReviewPolicyTests
             {
                 ItemId = "id", Action = action, HmiVarName = "温度", HmiReferences = [],
                 ScanComplete = false, ReferenceChecked = false, RequiresReferenceCheck = true,
-                CleanupMode = "review_only", Blocked = true, BlockedByReferences = true,
+                Blocked = true, BlockedByReferences = true,
                 ExecutionTier = "require_confirm", Reason = "缺少完整引用记录，无法安全删除"
             };
             var safe = new ReviewRow(empty, true, false);
             Check(safe.Safe && safe.Selected && safe.Available && !safe.Blocked && safe.Impact == "画面未用到",
-                action + " 明确空清单优先于旧扫描和审核标记");
+                action + " 明确空清单优先于旧引用扫描标记");
             var auto = ReviewRow.Request("run", [safe], false);
             var unscanned = empty with { HmiReferences = null, ExecutionTier = "auto_apply" };
+            foreach (var source in new[] { empty, unscanned })
+            {
+                var reviewOnly = source with { CleanupMode = "review_only" };
+                var review = new ReviewRow(reviewOnly, true, false);
+                review.SetAutoSelection(true);
+                Check(review is { Available: true, Safe: false, Selected: false },
+                    action + " 仅供审阅不因空清单或旧协议自动执行标记而默认勾选");
+                Rejected(Plan(empty), Plan(reviewOnly), auto, "仅供审阅");
+            }
             var unknown = new ReviewRow(unscanned, true, false);
             bool inherited = action is "ADD" or "UPDATE_METADATA" or "UPDATE_ACCESS";
             Check(unknown.Available && unknown.Safe == inherited && unknown.Selected == inherited &&
@@ -138,52 +147,142 @@ internal static class ReviewPolicyTests
             Reason = "PLC 变量已删除；引用扫描不完整，存在未覆盖区域"
         };
         var original = Plan(ownOnly);
-        var ownPlan = ReviewRow.ForDevice(original, deviceName);
+        var ownPlan = ReviewRow.ForDevice(original, deviceName, [deviceName]);
         var self = new ReviewRow(ownPlan.Items.Single(), true, false);
         Check(self.OwnDeviceBinding && self.OwnDevicePath == ownPath && !self.HasReferences &&
             self.Safe && self.Selected && self.Available && self.ReferenceCount == 0 &&
             self.StatusLabel.Contains("仅连接本设备") && self.ReferenceLines.Single().Contains(ownPath) &&
-            self.ReferenceLines.Single().Contains("本设备连接"), "仅连接本设备的变量可同步删除且保留原始位置");
+            self.ReferenceLines.Single().Contains("本设备连接"), "单段扁平引用精确匹配顶层设备时可同步删除且保留原始位置");
         Check(self.ChangeReason == Display.Friendly("PLC 变量已删除") && !self.Reason.Contains("引用扫描") &&
             self.DetailText.Contains(ownPath) && !self.DetailText.Contains("未覆盖") &&
-            !self.DetailText.Contains(ReviewRow.ForceNotice), "设备绑定详情只保留有效依据");
+            !self.DetailText.Contains(ReviewRow.ForceNotice) && self.Reason.Contains("请核对获批范围") &&
+            !self.Reason.Contains("同时删除"), "本设备连接不代表已获批删除通道");
         Check(original.Items[0].HmiReferences is [ownPath] && ownPlan.Items[0].HmiReferences is [] &&
             ownPlan.Summary is { AutoApplyCount: 1, RequireConfirmCount: 0 } &&
-            ReferenceEquals(ReviewRow.ForDevice(ownPlan, deviceName), ownPlan), "不改原始计划且可重复规范化");
+            ReferenceEquals(ReviewRow.ForDevice(ownPlan, deviceName, [deviceName]), ownPlan), "不改原始计划且可重复规范化");
         Check(!new ReviewRow(ownPlan.Items[0], true, true).Selected &&
             !new ReviewRow(ownPlan.Items[0], false, false).Available,
             "本设备连接仍遵循手动确认和只读限制");
         foreach (var unresolved in new string?[] { null, "", "  ", "加热炉", "加热炉B" })
         {
-            var restored = ReviewRow.ForDevice(ownPlan, unresolved);
+            var restored = ReviewRow.ForDevice(ownPlan, unresolved, [deviceName]);
             var retained = new ReviewRow(restored.Items[0], true, false);
             Check(retained.HasReferences && !retained.Selected && !retained.OwnDeviceBinding &&
                 retained.ReferenceLines.Single().Contains(ownPath) && restored.Summary.AutoApplyCount == 0,
                 "缺失或不匹配的设备名保留原始位置");
         }
+        Check(ReviewRow.ForDevice(ownPlan, deviceName).Items[0].HmiReferences is [ownPath],
+            "顶层设备也需要明确的完整路径，缺少路径时恢复原始引用");
+        const string firstPort = "MCGS.设备窗口.机架A.COM1.PLC";
+        const string secondPort = "MCGS.Device_Window.机架A.COM2.PLC";
+        var portItem = ordinary with { HmiReferences = [secondPort], BlockedByReferences = true };
+        var singlePort = Plan(portItem with { ReferenceDevicePaths = [["机架A", "COM2", "PLC"]] });
+        string[]?[] unresolvedPaths = [null, [], ["PLC"], ["COM2", "PLC"], ["机架A", "COM1", "PLC"], ["机架B", "COM2", "PLC"]];
+        foreach (var path in unresolvedPaths)
+        {
+            var retained = new ReviewRow(ReviewRow.ForDevice(singlePort, "PLC", path).Items[0], true, false);
+            Check(!retained.OwnDeviceBinding && !retained.Selected && retained.Item.HmiReferences is [secondPort] &&
+                retained.Impact.Contains(secondPort), "计划仅见一台同名设备，缺失或不同的父链也不能推断为本设备");
+        }
+        var malformed = Plan(ordinary with { HmiReferences = ["MCGS.Devices.机架A. .PLC", "MCGS.Dev_ices.机架A.COM2.PLC"] });
+        Check(ReferenceEquals(malformed, ReviewRow.ForDevice(malformed, "PLC", ["机架A", " ", "PLC"])) &&
+            ReferenceEquals(malformed, ReviewRow.ForDevice(malformed, "PLC", ["机架A", "COM2", "PLC"])),
+            "空白父节点和未知窗口名称都不能作为本设备的证据");
+        const string screen = "MCGS.画面.机架A.COM1.PLC";
+        const string flatSecondPort = "MCGS.设备窗口.机架A.COM2.PLC";
+        var ports = Plan(ordinary with
+        {
+            HmiReferences = [firstPort, "未知引用", secondPort, flatSecondPort, screen],
+            ReferenceDevicePaths = [["机架A", "COM1", "PLC"], null, ["机架A", "COM2", "PLC"], null, null]
+        });
+        var onFirst = ReviewRow.ForDevice(ports, "plc", ["机架A", "com1", "PLC"]);
+        var onSecond = ReviewRow.ForDevice(onFirst, "PLC", ["机架A", "COM2", "PLC"]);
+        Check(onFirst.Items[0].HmiReferences is ["未知引用", secondPort, flatSecondPort, screen] &&
+            onSecond.Items[0].HmiReferences is [firstPort, "未知引用", flatSecondPort, screen] &&
+            ReviewRow.ForDevice(onSecond, "PLC", []).Items[0].HmiReferences is
+                [firstPort, "未知引用", secondPort, flatSecondPort, screen],
+            "切换同名设备按原始下标排除结构化匹配项，保留其他父设备、未知引用、多段扁平引用和画面的顺序");
+        const string dottedLocation = "MCGS.设备窗口.TCP.Dev.2";
+        var dottedItem = ordinary with
+        {
+            HmiReferences = [dottedLocation], BlockedByReferences = true, ExecutionTier = "auto_apply"
+        };
+        var dotted = Plan(dottedItem) with { Summary = new(1, 1, 0) };
+        var identical = Plan(dottedItem with
+        {
+            HmiReferences = [dottedLocation, dottedLocation, dottedLocation],
+            ReferenceDevicePaths = [null, ["TCP", "Dev", "2"], ["TCP.Dev", "2"]]
+        });
+        var firstTarget = ReviewRow.ForDevice(identical, "2", ["TCP", "Dev", "2"]);
+        var secondTarget = ReviewRow.ForDevice(firstTarget, "2", ["TCP.Dev", "2"]);
+        foreach (var (view, ownIndex) in new[] { (firstTarget, 1), (secondTarget, 2) })
+        {
+            var mixedRow = new ReviewRow(view.Items.Single(), true, false);
+            var lines = mixedRow.ReferenceLines;
+            Check(mixedRow is { OwnDeviceBinding: true, ReferenceCount: 2, Selected: false, Safe: false } &&
+                lines.Count(line => line.Contains("本设备连接")) == 1 && lines[ownIndex].Contains("本设备连接"),
+                "相同文本的多条引用按原始位置标记本设备，扁平引用不得被连带排除");
+        }
+        string[][] ambiguousPaths = [["TCP", "Dev", "2"], ["TCP", "Dev.2"], ["TCP.Dev", "2"], ["TCP.Dev.2"]];
+        foreach (var path in ambiguousPaths)
+        {
+            var flat = ReviewRow.ForDevice(dotted, path[^1], path);
+            var retained = new ReviewRow(flat.Items.Single(), true, false);
+            retained.SetAutoSelection(true);
+            Check(retained is { OwnDeviceBinding: false, Safe: false, Selected: false, ReferenceCount: 1 } &&
+                retained.Item.HmiReferences is [dottedLocation] && flat.Summary.AutoApplyCount == 0 &&
+                retained.ReferenceLines.Single().Contains(dottedLocation) && retained.Impact.Contains(ReviewRow.ForceNotice),
+                $"多段扁平引用不能证明目标分段 [{string.Join(", ", path)}]，保留原始位置并要求手选");
+
+            var structured = Plan(dottedItem with { ReferenceDevicePaths = [path.ToArray()] });
+            var matching = ReviewRow.ForDevice(structured, path[^1], path);
+            var matched = new ReviewRow(matching.Items.Single(), true, false);
+            Check(matched is { OwnDevicePath: dottedLocation, Safe: true, Selected: true, ReferenceCount: 0 } &&
+                matching.Summary.AutoApplyCount == 1 && structured.Items[0].HmiReferences is [dottedLocation],
+                $"结构化路径逐段匹配 [{string.Join(", ", path)}] 时仅排除本设备连接");
+            foreach (var target in ambiguousPaths.Where(candidate => !candidate.SequenceEqual(path)))
+            {
+                var changed = ReviewRow.ForDevice(matching, target[^1], target);
+                var mismatch = new ReviewRow(changed.Items.Single(), true, false);
+                Check(mismatch is { OwnDeviceBinding: false, Safe: false, Selected: false, Item.HmiReferences: [dottedLocation] } &&
+                    changed.Summary.AutoApplyCount == 0,
+                    $"相同显示文本的设备从 [{string.Join(", ", path)}] 切换到 [{string.Join(", ", target)}] 后恢复引用");
+            }
+        }
+        var ownPort = ReviewRow.ForDevice(singlePort, "PLC", ["机架A", "COM2", "PLC"]);
+        var flatPort = ReviewRow.ForDevice(Plan(portItem), "PLC", ["机架A", "COM2", "PLC"]);
+        Check(new ReviewRow(flatPort.Items.Single(), true, false) is
+            { OwnDeviceBinding: false, Safe: false, Selected: false, Item.HmiReferences: [secondPort] },
+            "多段扁平引用即使各段均不含点号且与目标一致，也不能排除");
+        var portRequest = ReviewRow.Request("run", [new ReviewRow(ownPort.Items.Single(), true, false)], true);
+        Rejected(ownPort, flatPort, portRequest, "手动勾选");
+        var ambiguousPort = ReviewRow.ForDevice(ownPort, "PLC", ["机架A.COM2", "PLC"]);
+        Check(ambiguousPort.Items.Single().HmiReferences is [secondPort] && ambiguousPort.Summary.AutoApplyCount == 0,
+            "切换到含点号的父节点时从原始引用恢复风险提示及统计");
+        Rejected(ownPort, ambiguousPort, portRequest, "手动勾选");
         var multiple = ownOnly with
         {
             HmiReferences = [otherPath, ownPath, "温控画面", ownPath + ".通道", ownPath + "1", "前缀" + ownPath, ownPath]
         };
-        var mixed = ReviewRow.ForDevice(Plan(multiple), deviceName);
+        var mixed = ReviewRow.ForDevice(Plan(multiple), deviceName, [deviceName]);
         var actual = new ReviewRow(mixed.Items[0], true, false);
         Check(actual.HasReferences && !actual.Safe && !actual.Selected && actual.Available && actual.ReferenceCount == 5 &&
             actual.StatusLabel == "画面或脚本用到 5 处" && actual.Impact.Contains("用到 5 处") &&
             actual.DetailText.Contains("温控画面") && actual.DetailText.Contains(ReviewRow.ForceNotice) &&
             actual.ReferenceLines.Length == 7 && actual.ReferenceLines[1].Contains("本设备连接") &&
             actual.ReferenceLines[2].Contains("温控画面"), "精确排除自身设备，保留其他设备、画面、子路径与相似前后缀");
-        var switched = ReviewRow.ForDevice(mixed, "加热炉B");
+        var switched = ReviewRow.ForDevice(mixed, "加热炉B", ["加热炉B"]);
         Check(switched.Items[0].HmiReferences is { Length: 6 } remaining && remaining[0] == ownPath &&
             remaining[^1] == ownPath, "更换绑定设备从原始有序位置重新判断");
         var ownRequest = ReviewRow.Request("run", [self], false);
-        ReviewRow.CheckSelection(ownPlan, ReviewRow.ForDevice(Plan(ownOnly), deviceName), ownRequest);
+        ReviewRow.CheckSelection(ownPlan, ReviewRow.ForDevice(Plan(ownOnly), deviceName, [deviceName]), ownRequest);
         Rejected(ownPlan, mixed, ownRequest, "手动勾选");
         actual.Selected = true;
         ReviewRow.CheckSelection(mixed, mixed, ReviewRow.Request("run", [actual], false));
         var protectedSelf = ReviewRow.ForDevice(Plan(ownOnly with
         {
             Blocked = true, BlockedByReferences = false, Reason = "跨设备通道不可编辑；引用扫描不完整，存在未覆盖区域"
-        }), deviceName);
+        }), deviceName, [deviceName]);
         var protectedDevice = new ReviewRow(protectedSelf.Items[0], true, false);
         Check(protectedDevice.Blocked && !protectedDevice.Selected &&
             protectedDevice.DetailText.Contains("不可编辑") && !protectedDevice.DetailText.Contains("未覆盖"),
@@ -231,7 +330,6 @@ internal static class ReviewPolicyTests
 
         foreach (string action in new[] { "ORPHAN_HMI_VARIABLE", "DELETE", "VISIBILITY_REVOKED" })
         {
-            const string message = "同时删除设备通道和触摸屏变量";
             var cleanup = new DiffItem
             {
                 ItemId = "d", Action = action, HmiVarName = "历史温度", HmiVarId = 42, ExecutionTier = "auto_apply",
@@ -239,11 +337,33 @@ internal static class ReviewPolicyTests
                 BoundChannels = ["设备0/温度", "设备1/温度"], CleanupMode = "delete_channel_and_variable"
             };
             var linked = new ReviewRow(cleanup, true, false);
-            Check(linked.Cleanup && linked.Selected && linked.Safe && linked.Reason.Contains(message), action + " 同时删除的范围");
+            Check(linked.Cleanup && linked.Selected && linked.Safe &&
+                linked.Reason.Contains("可能同时删除设备通道和触摸屏变量") && linked.DetailText.Contains("请核对获批范围"),
+                action + " 旧回执明确连删时保留风险提醒，缺少获批清单时不认定授权");
+            foreach (var (source, expected) in new[]
+            {
+                (cleanup with { CleanupMode = null }, "可能涉及设备通道"),
+                (cleanup with { ApprovedChannelPaths = [] }, "无获批通道"),
+                (cleanup with { CleanupMode = "delete_variable" }, "仅删除触摸屏变量"),
+                (cleanup with { CleanupMode = "review_only" }, "仅供审阅"),
+                (cleanup with { CleanupMode = "review_only", ApprovedChannelPaths = ["设备0/温度"] }, "仅供审阅"),
+                (cleanup with { CleanupMode = "delete_variable", ApprovedChannelPaths = ["设备0/温度"] }, "清理方式与获批路径不一致")
+            })
+            {
+                var scoped = new ReviewRow(source, true, false);
+                Check(new[] { scoped.Reason, scoped.ShortSummary, scoped.DetailText }
+                    .All(text => text.Contains(expected) && !text.Contains("同时删除")) &&
+                    (!scoped.Orphan || scoped.Path != "未连接 PLC 通道"),
+                    $"{action} {expected}，关联记录本身不授权删除");
+            }
             var request = ReviewRow.Request("run", [linked], false);
             Check(request.ItemIds is ["d"] && request.RenameModes.Count == 0, action + " 只提交当前所选项");
             var other = cleanup with { BoundChannels = ["设备0/温度", "设备2/温度"] };
             Rejected(Plan(cleanup), Plan(other), request, "通道");
+            var approved = cleanup with { ApprovedChannelPaths = ["设备0/温度"] };
+            Rejected(Plan(cleanup), Plan(approved), request, "获批通道路径");
+            Rejected(Plan(approved), Plan(approved with { ApprovedChannelPaths = ["设备1/温度"] }), request, "获批通道路径");
+            Rejected(Plan(approved), Plan(other with { ApprovedChannelPaths = approved.ApprovedChannelPaths }), request, "关联设备通道");
             Rejected(Plan(cleanup), Plan(cleanup with { CleanupMode = "delete_variable" }), request, "清理方式");
             var denied = cleanup with { Blocked = true, CleanupMode = "review_only", Reason = "跨设备通道不可编辑，设备1 驱动受保护" };
             var blocked = new ReviewRow(denied, true, false) { Selected = true };
@@ -251,7 +371,7 @@ internal static class ReviewPolicyTests
             Rejected(Plan(cleanup), Plan(denied), request, "设备1");
             Rejected(Plan(cleanup), Plan(cleanup with { HmiVarId = 43 }), request, "已选变量发生变化");
             Rejected(Plan(cleanup), Plan(cleanup with { HmiReferences = ["画面"] }), request, "手动勾选");
-            ReviewRow.CheckSelection(Plan(cleanup), Plan(cleanup with { HmiReferences = null, CleanupMode = "review_only" }), request);
+            Rejected(Plan(cleanup), Plan(cleanup with { HmiReferences = null, CleanupMode = "review_only" }), request, "手动勾选");
         }
 
         var add = new DiffItem { ItemId = "a", Action = "ADD", ExecutionTier = "auto_apply", SymbolicPath = "急停" };
@@ -337,22 +457,79 @@ internal static class ReviewPolicyTests
         }
 
         using var wire = new ContractTransport();
-        using var http = new HttpClient(wire);
+        using var http = wire.CreateClient();
         var api = new EngineApiClient(http);
         wire.Expect("POST /api/bindings/b/scan", """
             {"ok":true,"run_id":"run","plan":{"run_id":"run","binding_id":"b","generated_at":"t","policy":"option_a",
-            "summary":{"total_items":3,"auto_apply_count":2,"require_confirm_count":1},
+            "summary":{"total_items":6,"auto_apply_count":4,"require_confirm_count":2},
             "items":[{"item_id":"a","action":"ADD","execution_tier":"auto_apply","symbolic_path":"急停","cleanup_mode":"name_conflict","reason":"与既有实时库变量重名"},
                      {"item_id":"b","action":"ADD","execution_tier":"require_confirm","cleanup_mode":"name_conflict","reason":"变量名超过 62 字节"},
                      {"item_id":"d","action":"DELETE","execution_tier":"auto_apply","hmi_references":[],
-                      "blocked":true,"cleanup_mode":"review_only","reason":"跨设备通道不可编辑","bound_channels":["设备1/温度"]}]}}
+                      "blocked":true,"cleanup_mode":"review_only","reason":"跨设备通道不可编辑","bound_channels":["设备1/温度"]},
+                     {"item_id":"legacy","action":"DELETE","execution_tier":"auto_apply","hmi_references":[],"cleanup_mode":"review_only"},
+                     {"item_id":"unknown","action":"DELETE","execution_tier":"auto_apply","hmi_references":["MCGS.设备窗口.COM1.PLC",null]},
+                     {"item_id":"joint","action":"DELETE","execution_tier":"require_confirm","hmi_references":["首页"],
+                      "hmi_var_name":"温度","cleanup_mode":"delete_channel_and_variable"}]}}
             """, """{"trigger":"manual","force_full":false,"auto_execute_safe":false}""");
         var received = (await api.ScanAsync("b", new())).Plan;
-        var rows = received.Items.Select(i => new ReviewRow(i, true, false)).ToArray();
-        Check(rows.All(r => r.Blocked && !r.Safe) && rows.Count(r => r.NamingConflict) == 2 &&
+        var reviewed = ReviewRow.ForDevice(received, "PLC", ["COM1", "PLC"]);
+        var rows = reviewed.Items.Select(i => new ReviewRow(i, true, false)).ToArray();
+        Check(rows.Take(3).All(r => r.Blocked && !r.Safe) && rows.Count(r => r.NamingConflict) == 2 &&
             rows[2].Item is { BoundChannels: ["设备1/温度"] }, "检查命名和同时删除的风险");
+        Check(rows[3] is { Blocked: false, Safe: false, Selected: false, Item.HmiReferences: [] } &&
+            rows.All(r => !r.Selected) && reviewed.Summary.AutoApplyCount == 0,
+            "旧协议缺少 blocked 时仅供审阅项仍不进入默认勾选和桌面重算的自动同步统计");
+        Check(rows[4] is { OwnDeviceBinding: false, ReferenceCount: 2, Safe: false, Selected: false } &&
+            rows[4].ReferenceLines[0].Contains("MCGS.设备窗口.COM1.PLC") &&
+            rows[4].ReferenceLines[1].Contains("未提供使用位置"), "旧回执的多段扁平引用和未知位置均保留并阻止自动勾选");
         var run = new RunInfo("run", "b", "manual", "option_a", "partial", "t", Plan: received, AppliedIds: ["d"]);
-        Check(Display.Remaining(run)?.Summary is { AutoApplyCount: 0, RequireConfirmCount: 2 }, "部分执行后不将命名冲突列为安全项");
+        Check(Display.Remaining(run)?.Summary is { AutoApplyCount: 0, RequireConfirmCount: 5 }, "部分执行后不将命名冲突或仅供审阅项列为安全项");
+        Check(rows[2].ChannelSummary.Contains("未提供获批路径") && rows[3].ChannelSummary == "",
+            "旧计划的关联清单不能充当获批路径，没有通道信息时省略详情");
+        var joint = rows[5];
+        Check(joint.Item is { BoundChannels: null, ApprovedChannelPaths: null } &&
+            joint.ShortSummary.Contains("可能同时删除设备通道和触摸屏变量") && joint.DetailText.Contains("请核对获批范围"),
+            "旧回执仅有连删方式也保留通道风险提示");
+        joint.Selected = true;
+        Rejected(reviewed, Plan(joint.Item with { CleanupMode = null }), ReviewRow.Request("run", [joint], false), "清理方式");
+
+        // Older plans may carry retirement approval without the full channel inventory.
+        wire.Expect("POST /api/bindings/b/scan", """
+            {"ok":true,"run_id":"run","plan":{"run_id":"run","binding_id":"b","policy":"option_a","generated_at":"t",
+             "hmi_mode":"offline_mcs","execution_mode":"offline_mcs","real_write_supported":true,"native_compile_verified":false,
+             "summary":{"total_items":1,"auto_apply_count":1,"require_confirm_count":0,"by_action":{"DELETE":1}},
+             "items":[{"item_id":"diff_001","action":"DELETE","execution_tier":"auto_apply","canonical_key":"DB.X",
+                       "symbolic_path":"DB.X","old_symbolic_path":"DB.X","hmi_var_name":"共享值","hmi_var_id":37,
+                       "requires_reference_check":true,"hmi_references":[],"cleanup_mode":"delete_channel_and_variable",
+                       "approved_channel_paths":["A.Blocks.DB.X","A.Blocks.DB.Y"],"reason":"PLC 变量已删除"}]}}
+            """, """{"trigger":"manual","force_full":false,"auto_execute_safe":false}""");
+        var shared = (await api.ScanAsync("b", new())).Plan;
+        var retired = shared.Items.Single();
+        var retirement = new ReviewRow(retired, true, false);
+        Check(retired is { BoundChannels: null, ApprovedChannelPaths: ["A.Blocks.DB.X", "A.Blocks.DB.Y"] } &&
+            retirement.ChannelSummary.Contains("未提供通道清单") &&
+            retirement.ChannelSummary.Contains("获批通道路径 A.Blocks.DB.X、A.Blocks.DB.Y") &&
+            retirement.DetailText.Contains(retirement.ChannelSummary) && retirement.ShortSummary.Contains("获批 2 条") &&
+            retirement.Reason.Contains("同时删除获批通道和触摸屏变量"),
+            "真实扫描字段保留两条获批路径，关联清单缺失时不从原因或获批清单推断");
+        var selection = ReviewRow.Request(shared.RunId, [retirement], true);
+        string[]?[] changedApprovals = [null, [], ["A.Blocks.DB.X"], ["A.Blocks.DB.X", "A.Blocks.DB.Y", "A.Blocks.DB.Z"],
+            ["A.Blocks.DB.X", "B.Blocks.DB.Y"], ["A.Blocks.DB.X", "A.Blocks.DB.y"], ["A.Blocks.DB.X", "A.Blocks.DB.X"]];
+        foreach (var paths in changedApprovals)
+            Rejected(shared, Plan(retired with { ApprovedChannelPaths = paths }), selection, "获批通道路径");
+        var reordered = Plan(retired with { ApprovedChannelPaths = ["A.Blocks.DB.Y", "A.Blocks.DB.X"] });
+        ReviewRow.CheckSelection(shared, reordered, selection);
+        Check(reordered.Items.Single().ApprovedChannelPaths is ["A.Blocks.DB.Y", "A.Blocks.DB.X"],
+            "获批集合换序仍可通过，复核不改变报告顺序");
+        wire.Expect("POST /api/bindings/b/scan", """
+            {"ok":true,"run_id":"run","plan":{"run_id":"run","binding_id":"b","policy":"option_a","generated_at":"t",
+             "summary":{"total_items":1,"auto_apply_count":0,"require_confirm_count":1},
+             "items":[{"item_id":"shared","action":"DELETE","hmi_var_name":"共享值","cleanup_mode":"delete_channel_and_variable",
+               "bound_channels":["A.Blocks.DB.X","B.Blocks.DB.Y"],"approved_channel_paths":["A.Blocks.DB.X"]}]}}
+            """, """{"trigger":"manual","force_full":false,"auto_execute_safe":false}""");
+        var subset = new ReviewRow((await api.ScanAsync("b", new())).Plan.Items.Single(), true, false);
+        Check(subset.BoundChannelText == "A.Blocks.DB.X、B.Blocks.DB.Y" && subset.ApprovedChannelText == "A.Blocks.DB.X" &&
+            subset.ShortSummary.Contains("关联 2 条 · 获批 1 条"), "扫描回执分别映射全部已绑定路径和本次获批子集");
         wire.AssertComplete();
         return (checks, wire.Count);
     }

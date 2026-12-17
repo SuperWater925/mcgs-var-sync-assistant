@@ -111,6 +111,7 @@ def _decode(codec, wd, od, request):
                          comment=obj.comment.value if obj else None,
                          rw_dir=ch.rw_dir, raw_id=ch.obj_id, bound_flag=ch.bound_flag))
     meta = dict(device_name=archive.dev_name.value, driver=archive.driver_name.value, ui_path=archive.ui_path.value,
+                full_path=list(archive.leaf.path),
                 variable_count=len(objects), channel_count=len(rows),
                 bound_count=stats["bound_obj_id_channels"], unbound_count=stats["unbound_obj_id_channels"],
                 resolved_by_name=sum(bool(r["name"]) for r in rows), roundtrip_equal=True, status_variable_id=status)
@@ -335,7 +336,7 @@ if __name__ == "__main__":
     raise SystemExit(0)
 
 
-from engine.adapters.plc.inovance_ifa import normalize_iec
+from engine.adapters.plc.inovance_ifa import check_ifa_symbol_source, normalize_iec
 from engine.ir.models import DiffAction, HmiChannelSnapshot
 from engine.core.rollback import restore_backup
 from .auto_route import assert_offline_available
@@ -460,20 +461,24 @@ class McgsStuFreeTagBridge:
                     cwd=work, payload=json.dumps(dict(skill=str(self.skill), **options)))
 
     def _offline(self, binding, work, target, sha, changes, dry):
+        from .driver_registry import stu_disk_binding
+        binding = stu_disk_binding(binding)
         row = str(binding.hmi_options.get("device_row", 1))
+        path = binding.hmi_options.get("full_path")
         _require(re.fullmatch(r"\d+", row), "无效的 iWndDevID")
         source = work / "source.MCS"
         shutil.copyfile(target, source)
         _require(_sha(source) == sha, "读取前工程发生变化")
         result = self._worker(work, row=row, sha=sha, device=binding.hmi_device, changes=changes,
                               dry_run=dry, driver_context=_driver_context(binding),
-                              full_path=binding.hmi_options.get("full_path"))
+                              full_path=path)
         info = result["receipt"]
         if "ui_path" in info and changes:
             from .driver_registry import verify_ui_driver
             verify_ui_driver(binding, info["ui_path"])
         _require((not binding.hmi_device or info["device_name"].casefold() == binding.hmi_device.casefold())
-                 and _is_freetag(info.get("ui_path") or info["driver"]) and info.get("device_row", row) == row
+                 and _is_freetag(info.get("ui_path") or info["driver"]) and info.get("device_row") == row
+                 and (path is None or info.get("full_path") == list(path))
                  and info["table_count"] >= 2 and info["source_sha256"] == sha == _sha(target)
                  and info["roundtrip_equal"] is True and info["channel_count"] == len(result["rows"]),
                  "离线回执归属、核心表或源文件摘要不符")
@@ -482,9 +487,14 @@ class McgsStuFreeTagBridge:
 
     def read_offline(self, binding) -> list[HmiChannelSnapshot]:
         self.last_receipt = {}
+        from .driver_registry import verify_project_driver
         target = self._target(binding, writing=False)
+        sha = _sha(target)
+        # A fast live binding may still carry its logical row. Recheck the
+        # physical key and complete parent chain against this exact file.
+        binding = verify_project_driver(binding, expected_sha256=sha)
         with tempfile.TemporaryDirectory(dir=self.root) as name:
-            result = self._offline(binding, Path(name), target, _sha(target), [], True)
+            result = self._offline(binding, Path(name), target, sha, [], True)
             channels = [_channel(r) for r in result["rows"]]
             self.last_receipt = result["receipt"]
             return channels
@@ -504,6 +514,7 @@ class McgsStuFreeTagBridge:
         staged = work / "symbols.xml"
         shutil.copyfile(src, staged)
         _require(_sha(staged) == _sha(src), "XML 在暂存期间改变")
+        check_ifa_symbol_source(staged, binding.plc_cpu, source=src)
         if online and self.runner is _run:
             from .stu_daemon import read_stu_data
             xml = read_stu_data(work, self.skill, "freetag_xml")
@@ -614,6 +625,8 @@ class McgsStuFreeTagBridge:
         if any(i.action == DiffAction.UPDATE_METADATA for i in items):
             # Comments use the ID-preserving data editor. Never submit them
             # to the driver's channel-import operation.
+            if xml_path:
+                check_ifa_symbol_source(Path(xml_path).resolve(strict=True), binding.plc_cpu)
             from .stu_comments import comment_executor
             additions = [i for i in items if i.action == DiffAction.ADD]
 
@@ -773,17 +786,17 @@ class _FreeTagSession(StuBridge):
         _require(devices.get("read_only") is True and not devices.get("write_attempted")
                  and len(rows) == devices.get("device_count") == devices.get("total_device_count"),
                  "FreeTag 设备目录不完整")
+        from .stu_bindings import device_candidates
         binding = getattr(self, "binding", None)
-        path = getattr(binding, "hmi_options", {}).get("full_path")
-
-        def path_key(value):
-            return ("/".join(value) if isinstance(value, (list, tuple)) else str(value)).casefold()
-        matches = [d for d in rows if (not self.device or d["name"].casefold() == self.device.casefold())
-                   and d.get("is_tag_device") and _is_freetag(d.get("ui_path"))
-                   and (not path or not (d.get("full_path") or d.get("path"))
-                        or path_key(d.get("full_path") or d["path"]) == path_key(path))]
+        options = getattr(binding, "hmi_options", {})
+        if getattr(self, "_target_path", None):
+            options = dict(options, full_path=self._target_path)
+        matches = [d for d in device_candidates(rows, self.device, options)
+                   if d.get("is_tag_device") and _is_freetag(d.get("ui_path"))]
         _require(len(matches) == 1, "设备或驱动不匹配，或有多个同名设备，请指定完整设备路径")
         dev = matches[0]
+        if binding is not None:
+            StuBridge._pin_device_path(self, dev)
         self.device = dev["name"]
         if binding is not None and getattr(binding, "hmi_device", self.device) != self.device:
             self.binding = replace(binding, hmi_device=self.device)

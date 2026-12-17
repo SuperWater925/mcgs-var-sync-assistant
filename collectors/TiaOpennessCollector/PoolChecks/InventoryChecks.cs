@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using JsonMap = System.Collections.Generic.Dictionary<string, object>;
 
 namespace TiaOpennessCollector
 {
@@ -13,49 +14,70 @@ namespace TiaOpennessCollector
             public int Number => 17;
         }
 
+        private static object Station(string station, params string[] plcs)
+        {
+            var empty = Array.Empty<object>();
+            return new {
+                Name = station, DeviceItems = plcs.Select(plc => new {
+                    Name = plc, Units = empty,
+                    BlockGroup = new { Blocks = empty, Groups = empty },
+                    TagTableGroup = new { TagTables = empty, Groups = empty },
+                    TypeGroup = new { Types = empty, Groups = empty },
+                    TechnologicalObjectGroup = new { TechnologicalObjects = empty, Groups = empty }
+                }).ToArray()
+            };
+        }
+
         private static void MultiStationInventory()
         {
-            object Station(string station, string plc) => new {
-                Name = station, DeviceItems = new[] { new { Name = plc } }
-            };
+            var empty = Array.Empty<object>();
             var first = Station("Line-A", "驱动-02");
             var project = new {
-                Devices = new[] { first },
-                DeviceGroups = new[] { new { Devices = new[] { Station("Line-B", "驱动-02") } } },
-                UngroupedDevicesGroup = new { Devices = new[] { Station("Line-C", "--Unit-C"), first } }
+                Name = "Project", Devices = new[] { first }, Groups = empty,
+                DeviceGroups = new[] { new { Name = "Cell", Groups = empty, Devices = new[] { Station("Line-B", "驱动-02") } } },
+                UngroupedDevicesGroup = new { Name = "Ungrouped", Groups = empty, Devices = new[] {
+                    Station("Line-C", "--Unit-C"), first, Station("Line-D", "CPU_1", "CPU_2"), Station(null, "Solo")
+                } }
             };
             var cpus = TiaSessionClient.FindCpus(project, item => item);
-            Check(cpus.Count == 3 && cpus[0].Name == "Line-A/驱动-02" && cpus[1].Name == "Line-B/驱动-02"
-                && cpus[2].Name == "--Unit-C", "Station name qualification changed a unique PLC or lost a duplicate.");
-            Check(Program.SelectCpu(cpus, "line-b") == cpus[1] && Program.SelectCpu(cpus, "Line-A/驱动-02") == cpus[0]
-                && Program.SelectCpu(cpus, "--unit-c") == cpus[2] && Program.SelectCpu(cpus, "line-c/--unit-c") == cpus[2],
-                "Station, qualified and native software selectors disagree.");
+            Check(cpus.Select(c => c.Name).SequenceEqual(new[] {
+                "Line-A/驱动-02", "Line-B/驱动-02", "--Unit-C", "CPU_1", "CPU_2", "Solo"
+            }), "Station name qualification changed a unique PLC or lost a duplicate.");
+            Check(cpus.All(c => !c.DiscoveryIncomplete && c.CatalogErrors.Count == 0 && c.IncompleteReasons.Count == 0),
+                "A complete device tree with grouped, ungrouped or unnamed stations was marked incomplete.");
             Expect("CPU_AMBIGUOUS", () => Program.SelectCpu(cpus, "驱动-02"));
+            Expect("CPU_AMBIGUOUS", () => Program.SelectCpu(cpus, "line-d"));
             Expect("CPU_AMBIGUOUS", () => Program.SelectCpu(cpus, null));
+            Expect("CPU_NOT_FOUND", () => Program.SelectCpu(cpus, "/Solo"));
             Expect("CPU_NOT_FOUND", () => Program.SelectCpu(cpus, "missing"));
             Check(Program.SelectCpu(cpus.Take(1), null) == cpus[0], "Auto-select single CPU.");
+            CpuIdentityExports(cpus);
+
             object Unit(string name) => new {
                 Name = name,
-                TagTableGroup = new { TagTables = new[] { new { Name = "Table", Tags = new object[] {
+                TagTableGroup = new { Groups = empty, TagTables = new[] { new { Name = "Table", Tags = new object[] {
                     new { Name = "Input" }, new { Name = "Input", ExternalWritable = false },
                     new { Name = "Motor", ExternalAccessible = true, ExternalVisible = false } } } } },
-                BlockGroup = new { SystemBlockGroups = new[] { new { Blocks = new[] { new GlobalDB { Name = "Axis" } } } } }
+                TypeGroup = new { Types = empty, Groups = empty },
+                BlockGroup = new { Blocks = empty, Groups = empty, SystemBlockGroups = new[] {
+                    new { Groups = empty, Blocks = new[] { new GlobalDB { Name = "Axis" } } }
+                } }
             };
             var cpu = cpus[0];
             cpu.Software = new {
                 Units = new[] { Unit("Motion"), Unit("Feeder") },
-                SystemTagTableGroups = new[] { new { TagTables = new[] { new { Name = "Legacy" } } } },
-                SystemTypeGroups = new[] { new { Types = new[] { new { Name = "Recipe" } } } },
-                TechnologicalObjectGroup = new { TechnologicalObjects = new[] { new { Name = "Motor" } } }
+                BlockGroup = new { Blocks = empty, Groups = empty },
+                TagTableGroup = new { TagTables = empty, Groups = empty },
+                TypeGroup = new { Types = empty, Groups = empty },
+                SystemTagTableGroups = new[] { new { Groups = empty, TagTables = new[] { new { Name = "Legacy", Tags = empty } } } },
+                SystemTypeGroups = new[] { new { Groups = empty, Types = new[] { new { Name = "Recipe" } } } },
+                TechnologicalObjectGroup = new { Groups = empty, TechnologicalObjects = new[] { new { Name = "Motor" } } }
             };
             var api = new AssemblyLoader(TiaRelease.ForProject(First), "", false);
             using (var session = new TiaSessionClient(api, new Options())) session.ReadInventory(cpu);
             Check(cpu.In("db").Select(x => x.Name).SequenceEqual(new[] { "Motion/Axis", "Feeder/Axis" })
                 && cpu.In("types").Single().Name == "Recipe" && cpu.In("tag_tables").Count() == 3,
                 "Lost unit or system inventory.");
-            var description = Json.Codec.Serialize(cpu.Describe());
-            Check(description.Contains("\"plc_name\":\"驱动-02\"") && description.Contains("\"device_name\":\"Line-A\""),
-                "Inspect omitted station or original PLC name.");
             var flags = (Dictionary<string, Dictionary<string, object>>)TiaSessionClient.ReadTags(cpu);
             Check(flags.ContainsKey("Legacy") && flags.ContainsKey("Motion/Table") && flags["Feeder/Table"].Count == 3,
                 "Unit tag-table keys or duplicate tags collided.");
@@ -66,6 +88,120 @@ namespace TiaOpennessCollector
                 "Unavailable, false and true tag flags must remain distinct.");
             var technology = Json.Codec.Serialize(TiaSessionClient.ReadTechnology(cpu));
             Check(technology.Contains("Motor") && technology.Contains("\"number\":null"), "Technology number should be optional.");
+            Check(cpu.CatalogErrors.Count == 0 && cpu.IncompleteReasons.Count == 0,
+                "Healthy unit and system groups produced catalog errors.");
+        }
+
+        private static void CpuIdentityExports(IReadOnlyList<Cpu> cpus)
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+            try
+            {
+                var source = folder.CreateSubdirectory("project");
+                var project = new FileInfo(Path.Combine(source.FullName, "sample.ap21"));
+                File.WriteAllText(project.FullName, "project");
+                string root = Path.Combine(folder.FullName, "cache");
+                var options = Options.Parse(new[] { "export", "--project", project.FullName, "--out-dir", root });
+                var api = new AssemblyLoader(options.Release, root, false);
+                using (var session = new TiaSessionClient(api, options))
+                {
+                    session.Connect(new[] { new FakeProcess { Path = project, ProjectPath = project } }, false);
+                    void Verify(Cpu expected, string station, string plc, string qualified, params string[] selectors)
+                    {
+                        string originalName = expected.Name;
+                        void CheckIdentity(JsonMap row, string context)
+                        {
+                            Check(Equals(row["cpu_name"], originalName) && Equals(row["device_name"], station)
+                                && Equals(row["plc_name"], plc) && Equals(row["qualified_name"], qualified),
+                                context + " lost the canonical identity of " + qualified);
+                        }
+
+                        var description = Json.Codec.Deserialize<JsonMap>(Json.Codec.Serialize(expected.Describe()));
+                        Check(Equals(description["name"], originalName), "Legacy inspect name changed for " + qualified);
+                        CheckIdentity(description, "Inspect");
+                        foreach (string selector in selectors)
+                        {
+                            options.Cpu = selector;
+                            var selected = Program.SelectCpu(cpus, options.Cpu);
+                            Check(selected == expected, "Wrong CPU selected by " + selector);
+                            string response = IncrementalExporter.Run(session, selected, options, System.Diagnostics.Stopwatch.StartNew());
+                            string receipt = File.ReadAllText(Path.Combine(root, "collector_receipt.json"), Json.Utf8);
+                            Check(receipt == response, "Published receipt differs from export for " + selector);
+                            var result = Json.Codec.Deserialize<JsonMap>(receipt);
+                            CheckIdentity(result, "Export via " + selector);
+                            Check(((JsonMap)result["capture"])["complete"] is true, "Incomplete healthy export via " + selector);
+                        }
+                    }
+
+                    Verify(cpus[0], "Line-A", "驱动-02", "Line-A/驱动-02", "Line-A", "Line-A/驱动-02");
+                    Verify(cpus[1], "Line-B", "驱动-02", "Line-B/驱动-02", "line-b", "line-b/驱动-02");
+                    Verify(cpus[2], "Line-C", "--Unit-C", "Line-C/--Unit-C", "line-c", "--unit-c", "line-c/--unit-c");
+                    Verify(cpus[3], "Line-D", "CPU_1", "Line-D/CPU_1", "cpu_1", "Line-D/CPU_1");
+                    Verify(cpus[4], "Line-D", "CPU_2", "Line-D/CPU_2", "cpu_2", "Line-D/CPU_2");
+                    Verify(cpus[5], null, "Solo", "Solo", "solo");
+                    IncompleteDeviceSelection(session, options);
+                }
+            }
+            finally { folder.Delete(true); }
+        }
+
+        private static void IncompleteDeviceSelection(TiaSessionClient session, Options options)
+        {
+            var empty = Array.Empty<object>();
+            var hidden = new { Name = "CPU_1", DeviceItems = empty };
+            List<Cpu> Discover(params object[] visible) => TiaSessionClient.FindCpus(new {
+                Name = "Project", Devices = visible, Groups = empty,
+                DeviceGroups = new[] { new { Name = "Cell", Groups = empty, Devices = new[] {
+                    new { Name = "Line-B", DeviceItems = new[] { hidden } }
+                } } }
+            }, item => ReferenceEquals(item, hidden) ? throw new UnauthorizedAccessException("Hidden PLC") : item);
+
+            // The only visible CPU may have a namesake in the unreadable station.
+            var cpus = Discover(Station("Line-A", "CPU_1"));
+            var survivor = cpus.Single();
+            Check(survivor.DiscoveryIncomplete && survivor.CatalogErrors.Count == 1 && survivor.IncompleteReasons.Count == 1,
+                "A later device access failure did not mark the visible CPU incomplete.");
+            foreach (string selector in new[] { "Line-A", "CPU_1", null })
+                Expect("CPU_AMBIGUOUS", () => Program.SelectCpu(cpus, selector));
+            Expect("CPU_NOT_FOUND", () => Program.SelectCpu(cpus, "Line-B/CPU_1"));
+            Expect("TIA_ACCESS_DENIED", () => Discover());
+
+            options.Cpu = "line-a/cpu_1";
+            var selected = Program.SelectCpu(cpus, options.Cpu);
+            Check(selected == survivor && selected.DiscoveryIncomplete, "Qualified selection discarded discovery state.");
+            string savedPath = Path.Combine(options.OutDir, "collector_receipt.json");
+            byte[] saved = File.ReadAllBytes(savedPath);
+            string response = IncrementalExporter.Run(session, selected, options, System.Diagnostics.Stopwatch.StartNew());
+            var result = (JsonMap)Json.Codec.DeserializeObject(response);
+            var capture = (JsonMap)result["capture"];
+            var errors = (System.Collections.IList)capture["catalog_errors"];
+            var reasons = (System.Collections.IList)capture["incomplete_reasons"];
+            Check((string)result["qualified_name"] == "Line-A/CPU_1" && capture["complete"] is false &&
+                errors.Count == 1 && reasons.Count == 1 && reasons.Contains(survivor.IncompleteReasons.Single()),
+                "Qualified diagnostic export dropped the discovery gap or reported a complete inventory.");
+            var error = (JsonMap)errors[0];
+            Check((string)error["scope"] == "devices" && (string)error["code"] == "TIA_ACCESS_DENIED" &&
+                ((string)error["path"]).Contains("Line-B") && ((string)error["reason"]).Contains("Hidden PLC"),
+                "The diagnostic receipt did not identify the inaccessible station.");
+            string raw = (string)result["raw_root"];
+            Check(!Isolation.SamePath(raw, options.OutDir) && File.ReadAllText(Path.Combine(raw, "collector_receipt.json")) == response &&
+                File.ReadAllBytes(savedPath).SequenceEqual(saved), "A damaged device tree replaced the complete receipt.");
+
+            // A bare PLC name is also its QualifiedName when no station name exists.
+            IEnumerable<object> InterruptedDevices()
+            {
+                yield return Station(null, "Solo");
+                yield return Station("Line-C", "Spare");
+                throw new InvalidOperationException("Device enumeration interrupted");
+            }
+            var partial = TiaSessionClient.FindCpus(new {
+                Name = "Project", Devices = InterruptedDevices(), DeviceGroups = empty, Groups = empty
+            }, item => item);
+            Check(partial.Count == 2 && partial.All(c => c.DiscoveryIncomplete && c.IncompleteReasons.Count > 0) &&
+                partial[0].QualifiedName == "Solo", "Interrupted enumeration must mark every survivor incomplete.");
+            Expect("CPU_AMBIGUOUS", () => Program.SelectCpu(partial, "Solo"));
+            Expect("CPU_NOT_FOUND", () => Program.SelectCpu(partial, "/Solo"));
+            Check(Program.SelectCpu(partial, "Line-C/Spare") == partial[1], "A genuine station qualifier was rejected.");
         }
 
         private sealed class ArchiveReader

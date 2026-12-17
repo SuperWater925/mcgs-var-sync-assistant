@@ -548,12 +548,14 @@ def _cell_position(ref: str) -> tuple[int, int]:
 def _cell_text(cell, shared):
     kind = cell.get("t", "n")
     value = cell.findtext("{*}v") or ""
-    if kind == "e" or (cell.find("{*}f") is not None and (cell.find("{*}v") is None or not value and kind != "str")):
+    formula = cell.find("{*}f") is not None
+    if kind == "e" or (formula and (not value.strip() or kind == "inlineStr")):
         return None  # Report only if the column is actually consumed.
     if kind == "s":
         if not value.isdecimal() or int(value) >= len(shared):
             raise ValueError("Invalid shared string index")
-        return shared[int(value)]
+        text = shared[int(value)]
+        return None if formula and not text.strip() else text
     if kind == "inlineStr":
         inline = cell.find("{*}is")
         return "" if inline is None else _text_runs(inline)
@@ -565,19 +567,24 @@ def _cell_text(cell, shared):
 def _xlsx_rows(sheet, shared):
     # Store ranges, never expand a sparse merge into a dense matrix.
     spans = {}
+    formulas = []
     for merge in sheet.findall("{*}mergeCells/{*}mergeCell"):
         start, colon, end = merge.get("ref", "").partition(":")
         if colon:
             top, col = _cell_position(start)
             bottom, last = _cell_position(end)
-            if col == last and bottom > top:
-                spans[top, col] = bottom
+            if bottom < top or last < col or col in spans.get(top, {}):
+                raise ValueError(f"Invalid XLSX merge range {merge.get('ref')}")
+            spans.setdefault(top, {})[col] = (bottom, last)
     previous = 0
     for row in sheet.iterfind("{*}sheetData/{*}row"):
         ref = row.get("r")
         explicit = next((c.get("r") for c in row if c.get("r")), None)
         row_no = int(ref) if ref else _cell_position(explicit)[0] if explicit else previous + 1
+        if row_no <= previous:
+            raise ValueError(f"Unordered XLSX row {row_no}")
         previous = row_no
+        formulas = [span for span in formulas if span[0] >= row_no]
         cells, column = {}, 0
         for cell in row.findall("{*}c"):
             if cell.get("r"):
@@ -588,8 +595,21 @@ def _xlsx_rows(sheet, shared):
                 column += 1
             if column in cells:
                 raise ValueError(f"Duplicate XLSX cell in row {row_no}, column {column}")
-            cells[column] = _cell_text(cell, shared)
-        yield row_no, cells, spans
+            # An array/shared formula can have only one <f>. A missing cell
+            # inside its extent cannot fall back to a binding or vendor default.
+            formula = cell.find("{*}f")
+            if formula is not None and formula.get("ref") is not None:
+                start, colon, end = formula.get("ref").partition(":")
+                top, first = _cell_position(start)
+                bottom, last = _cell_position(end if colon else start)
+                if (top, first) != (row_no, column) or bottom < top or last < first:
+                    raise ValueError(f"Invalid XLSX formula range in row {row_no}, column {column}")
+                formulas.append((bottom, first, last))
+            if cell.get("t") == "inlineStr" and any(first <= column <= last for _, first, last in formulas):
+                cells[column] = None  # Inline text is not a cached formula result.
+            else:
+                cells[column] = _cell_text(cell, shared)
+        yield row_no, cells, spans.get(row_no, {}), formulas
 
 
 def _sheets(path: Path, report: dict, filters: dict, keep_filtered: bool):
@@ -623,6 +643,8 @@ def _sheets(path: Path, report: dict, filters: dict, keep_filtered: bool):
             excluded = (bool(include) and name.casefold() not in include) or name.casefold() in exclude
             if not excluded or keep_filtered:
                 yield name, _xlsx_rows(document(part), shared), excluded
+            else:
+                report.setdefault("filtered_sheets", []).append(name)
 
 
 def _decode_text(data: bytes, encoding: str = "") -> tuple[str, str]:
@@ -704,7 +726,7 @@ def _text_rows(data: bytes, suffix: str, report: dict, filters: dict):
     report["delimiter"] = delimiter
     reader = csv.reader(StringIO(content, newline=""), delimiter=delimiter)
     for row in reader:
-        yield reader.line_num, dict(enumerate(row)), {}
+        yield reader.line_num, dict(enumerate(row)), {}, ()
 
 
 def _fields(cells, columns, number, sheet, report, languages):
@@ -714,13 +736,15 @@ def _fields(cells, columns, number, sheet, report, languages):
         is_comment = key == "comment" or key.startswith("comment:")
         values = list(dict.fromkeys((cells[i] or "").strip() for i in indexes
                                     if i in cells and (cells[i] or "").strip()))
-        if not values and any(i in cells and cells[i] is None for i in indexes):
-            if key in ("address", "cpu", "access"):
-                fields["_error"] = f"No usable cached value for {key}"
-            else:
+        if any(i in cells and cells[i] is None for i in indexes):
+            # Every recognized non-comment column can change routing, identity,
+            # type or permissions. A second alias or a filter cannot stand in
+            # for an unavailable calculation.
+            if not is_comment:
+                fields.setdefault("_error", f"No usable cached value for {key}")
+            elif not values:
                 report["diagnostics"].append(dict(code="uncached_cell", sheet=sheet, row=number,
                                                   severity="warning", message=f"Missing cached value for {key}"))
-            if is_comment:
                 continue  # An unavailable formula result is not a request to erase a comment.
         if is_comment:
             text = "\n".join(values)
@@ -749,24 +773,56 @@ def _table(path: Path, receipt: dict, filters: dict, keep_filtered=False):
     languages = comment_languages(filters)
     for sheet, rows, excluded in _sheets(path, receipt, filters, keep_filtered):
         columns = {}
+        merged = {}
         cpu, cpu_end = "", 0
-        for number, cells, spans in rows:
+        for number, cells, spans, formulas in rows:
             if not any((v or "").strip() or v is None for v in cells.values()):
                 continue
             if not columns or any(_header(cells.get(i)) for i in columns["address"]):
                 candidate = _headers(cells)
                 if "address" in candidate and (not columns or len(candidate) > 1 or len(columns) == 1):
                     columns = candidate
+                    merged.clear()
                     receipt.setdefault("header_row", number)
                     receipt["header_rows"].setdefault(sheet, number)
                     cpu, cpu_end = "", 0
                     continue
             if not columns:
                 continue
+            if formulas:
+                for indexes in columns.values():
+                    for column in indexes:
+                        if not (cells.get(column) or "").strip() and any(
+                                first <= column <= last for _, first, last in formulas):
+                            cells[column] = None
+            # Resolve the top-left setting before CPU filtering. A wider
+            # rectangle may cover notes, but cannot stand for another field.
+            if spans or merged:
+                for first, (bottom, last) in spans.items():
+                    if last > first and any(first < index <= last
+                                            for key, indexes in columns.items()
+                                            if key != "comment" and not key.startswith("comment:")
+                                            for index in indexes):
+                        raise ValueError(f"Ambiguous merged columns in row {number}: {first}-{last}")
+                for column, (end, value) in list(merged.items()):
+                    if number > end:
+                        del merged[column]
+                    elif column not in spans and cells.get(column, "") in ("", value):
+                        cells[column] = value
+                    else:
+                        raise ValueError(f"Conflicting merged cells in row {number}, column {column}")
+                for key, indexes in columns.items():
+                    for column in indexes:
+                        end = spans.get(column, (0, 0))[0]
+                        value = cells.get(column, "")
+                        if end > number and (value is None or key in ("modbus_base", "byte_order", "access",
+                                                                      "model", "vendor", "type", "length")):
+                            merged[column] = (end, value)
             fields = _fields(cells, columns, number, sheet, receipt, languages)
             fields["_sheet_excluded"] = excluded
             address = fields["address"]
-            span = max((spans.get((number, i), 0) for i in columns.get("cpu", ())), default=0)
+            span = max((spans[i][0] for i in columns.get("cpu", ())
+                        if i in spans and spans[i][0] > number), default=0)
             if span and fields.get("cpu"):
                 # A merged CPU label can start on a section title above the first tag.
                 cpu, cpu_end = fields["cpu"], span
@@ -1021,14 +1077,14 @@ class TabularPlcAdapter(IPlcSourceAdapter):
     def __init__(self, *, strict: bool = True, retain_filtered: bool = False):
         self.strict = strict
         self.retain_filtered = retain_filtered
-        self.last_receipt = {}
+        self.last_receipt = {"ok": False, "complete": False}
 
     def collect(self, binding: BindingConfig, *, raw_root: str | Path | None = None,
                 force_full: bool = False) -> list[CanonicalTagIR]:
         path = Path(raw_root or binding.plc_project_path)
         filters = binding.plc_filter
         report = self.last_receipt = {
-            "ok": False, "platform": self.platform, "source_file": str(path), "diagnostics": [],
+            "ok": False, "complete": False, "platform": self.platform, "source_file": str(path), "diagnostics": [],
             "tag_count": 0, "row_count": 0, "invalid_count": 0, "duplicate_count": 0, "filtered_count": 0,
         }
         try:
@@ -1045,6 +1101,14 @@ class TabularPlcAdapter(IPlcSourceAdapter):
             report["diagnostics"].append({"code": "invalid_source", "message": str(exc), "severity": "error"})
             raise ValueError(f"{path}: {exc}") from exc
         errors = report["invalid_count"] + report["duplicate_count"]
+        reasons = []
+        if errors:
+            reasons.append("invalid_rows")
+        if report["filtered_count"] or report.get("filtered_sheets"):
+            reasons.append("binding_filter")
+        if not rows:
+            reasons.append("empty_source")
+        report.update(complete=not reasons, incomplete_reasons=reasons)
         report.update(ok=not errors, tag_count=len(rows),
                       eligible_count=sum(t.eligibility == "eligible" for t in rows))
         if errors:
@@ -1144,9 +1208,10 @@ class TabularPlcAdapter(IPlcSourceAdapter):
                 metadata["exclusion_reasons"].append("binding_filter")
                 if metadata["eligibility"] == "eligible":
                     metadata["eligibility"] = "excluded"
-            if only_eligible and metadata["eligibility"] != "eligible" and not self.retain_filtered:
+            if only_eligible and metadata["eligibility"] != "eligible" and not excluded:
                 report["filtered_count"] += 1
-                continue
+                if not self.retain_filtered:
+                    continue
             # Diff compares identities and symbol paths, not logical_address. Include the
             # normalized route in identity so a move can be paired as a guarded rename.
             route = f"{logical}:{where['byte_order'] or ''}"

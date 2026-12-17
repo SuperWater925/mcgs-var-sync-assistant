@@ -40,6 +40,7 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     $legalBuild = 0
     $legalManifest = 0
     $verifierCount = 0
+    $emptyCount = 0
     $encoding = [Text.UTF8Encoding]::new($false)
     $index = @{}
     foreach ($entry in $Original.files) { $index[$entry.path] = $entry }
@@ -68,7 +69,7 @@ function Test-MissingModules([string]$ZipPath, $Original) {
         }
         if ($module -notin $legalFiles) { $missingCount++ }
         $reduced = [ordered]@{
-            engineModules = $Original.engineModules
+            engineModules = @($Original.engineModules | Where-Object { $_ -cne $module })
             schema = $Original.schema
             generatedUtc = $Original.generatedUtc
             fileCount = $Original.fileCount - 1
@@ -81,7 +82,22 @@ function Test-MissingModules([string]$ZipPath, $Original) {
             throw "文件与清单同时缺少 $module 时未拦截。"
         }
         if ($module -in $legalFiles) { $legalManifest++ } else { $verifierCount++ }
-        [IO.File]::Copy((Join-Path $unpacked $module), $file)
+        # 文件仍在，长度、摘要和合计也同步改写，逐一证明 71 个模块均不可为空。
+        if ($module -notin $legalFiles) {
+            [IO.File]::WriteAllBytes($file, [byte[]]::new(0))
+            $empty = $manifestText | ConvertFrom-Json
+            $row = $empty.files | Where-Object { $_.path -ceq $module }
+            $empty.totalBytes -= $row.bytes
+            $row.bytes = 0
+            $row.sha256 = (Get-FileHash -LiteralPath $file).Hash
+            [IO.File]::WriteAllText($probeManifest, ($empty | ConvertTo-Json -Depth 6 -Compress), $encoding)
+            $bad = (& $verifier -Strict -Json) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 1 -or $bad.ok -or $bad.errors -notcontains "必要文件为空 $module") {
+                throw "零字节模块未按预期拦截 $module $($bad.errors)"
+            }
+            $emptyCount++
+        }
+        [IO.File]::Copy((Join-Path $unpacked $module), $file, $true)
     }
     [IO.File]::Copy((Join-Path $unpacked 'bundle-manifest.json'), $probeManifest, $true)
     $restored = (& $verifier -Json) | ConvertFrom-Json
@@ -102,8 +118,8 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     [IO.File]::WriteAllText($probeManifest,$manifestText,$encoding)
     $summary.UnsafePathsRejected = $true
 
-    # 在临时源码树新增目录、Unicode 文件名和长路径，构建应该自动收录。
-    $extra = 'engine/新 模块/' + ('extension_' * 11) + 'next.py'
+    # 新模块必须先在发行范围中声明。清单和文件同时增加也不能改变受信范围。
+    $extra = 'engine/新 模块/' + ('extension_' * 8) + 'next.py'
     $extraFile = Join-Path $probe $extra
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($extraFile))
     [IO.File]::WriteAllText($extraFile, '# synthetic extension', $encoding)
@@ -111,17 +127,47 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     if (-not $LASTEXITCODE -or $result.ok -or -not ($result.errors -match ([regex]::Escape($extra)))) {
         throw '已生成清单外的额外文件未被识别。'
     }
+    $bad = $manifestText | ConvertFrom-Json
+    $length = [IO.FileInfo]::new($extraFile).Length
+    $bad.engineModules += $extra
+    $bad.files += [pscustomobject]@{path=$extra;bytes=$length;sha256=(Get-FileHash -LiteralPath $extraFile).Hash}
+    $bad.totalBytes += $length
+    $bad.fileCount++
+    [IO.File]::WriteAllText($probeManifest, ($bad | ConvertTo-Json -Depth 6), $encoding)
+    $result = (& $verifier -Json) | ConvertFrom-Json
+    if (-not $LASTEXITCODE -or $result.ok -or -not ($result.errors -match ([regex]::Escape($extra)))) {
+        throw '未能拦截随清单加入的额外引擎源码。'
+    }
     [IO.File]::Copy("$PSScriptRoot\Build-PortableBundle.ps1", $builder)
     [IO.File]::Copy("$PSScriptRoot\Verify-Bundle.ps1", "$probe\packaging\Verify-Bundle.ps1")
     [void][IO.Directory]::CreateDirectory("$probe\packaging\launchers")
     foreach ($entry in $requirements.Launchers) {
         [IO.File]::Copy("$probe\$entry", "$probe\packaging\launchers\$entry")
     }
-    $rebuilt = & $builder -OutDir "$work\扩展"
-    $checked = (& "$work\扩展\Verify-Bundle.ps1" -ManifestSha256 $rebuilt.manifestSha256 -Json) | ConvertFrom-Json
-    if (-not $checked.ok -or $extra -notin $rebuilt.requiredEngineModules -or
-        $checked.verifiedPython -ne ($pythonCount + 1)) { throw '未能自动收录嵌套引擎模块。' }
-    $summary.DynamicSourcesVerified = $true
+    [IO.File]::WriteAllText($probeManifest, $manifestText, $encoding)
+    $blocked = $false
+    try { $null = & $builder -OutDir $rejected }
+    catch { $blocked = $_.Exception.Message.Replace('\','/').Contains($extra) }
+    if (-not $blocked -or (Test-Path -LiteralPath $rejected)) { throw '未声明的引擎模块进入构建。' }
+    Remove-Item -LiteralPath $extraFile
+    $summary.UndeclaredModuleRejected = $true
+    $extraConfig = 'engine/extra-settings.ini'
+    $configFile = Join-Path $probe $extraConfig
+    [IO.File]::WriteAllText($configFile, '[sample]', $encoding)
+    $blocked = $false
+    try { $null = & $builder -OutDir $rejected }
+    catch { $blocked = $_.Exception.Message.Replace('\','/').Contains($extraConfig) }
+    if (-not $blocked -or (Test-Path -LiteralPath $rejected)) { throw '未声明的引擎配置进入构建。' }
+    Remove-Item -LiteralPath $configFile
+    $summary.UndeclaredConfigRejected = $true
+    $init = 'engine/__init__.py'
+    [IO.File]::WriteAllBytes((Join-Path $probe $init), [byte[]]::new(0))
+    $blocked = $false
+    try { $null = & $builder -OutDir $rejected }
+    catch { $blocked = $_.Exception.Message.Contains("引擎源码为空 $init") }
+    if (-not $blocked -or (Test-Path -LiteralPath $rejected)) { throw '零字节引擎入口仍能构建。' }
+    [IO.File]::Copy((Join-Path $unpacked $init), (Join-Path $probe $init), $true)
+    $summary.EmptyInitializerBuildRejected = $true
     foreach ($module in ($requirements.EngineEntryPoints + $legalFiles)) {
         $path = Join-Path $probe $module
         Remove-Item -LiteralPath $path
@@ -137,6 +183,7 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     $summary.LegalFiles = $legalFiles.Count
     $summary.MissingLegalFilesRejected = $legalBuild
     $summary.LegalManifestOmissionsRejected = $legalManifest
+    $summary.EmptyModulesRejected = $emptyCount
     $summary.MissingModulesRejected = $missingCount
     $summary.ManifestOmissionsRejected = $verifierCount
 }

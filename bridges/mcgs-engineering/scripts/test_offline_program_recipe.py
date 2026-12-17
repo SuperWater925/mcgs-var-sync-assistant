@@ -1,3 +1,4 @@
+from test_factory_data import requires_templates
 import copy
 import json
 import struct
@@ -14,6 +15,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
     def setUp(self):
         self.data = json.loads((BASE / "assets/blank-project.json").read_text(encoding="utf-8-sig"))
 
+    @requires_templates('Pro')
     def test_recipe_group_and_rows(self):
         before = copy.deepcopy(self.data)
         apply_program_recipe(self.data, {"recipe_edits": [
@@ -25,6 +27,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         apply_program_recipe(self.data, {"recipe_edits":[{"op":"delete_group","name":"batch"}]})
         self.assertEqual(self.data, before)
 
+    @requires_templates('Pro')
     def test_column_edits_on_existing_variable(self):
         import native_format as f
         row = next(r for r in self.data["System"]["rows"] if r["strName"] == "ObjData")
@@ -40,6 +43,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         apply_program_recipe(self.data,{"recipe_edits":[{"op":"delete_column","name":"batch","index":1}]})
         self.assertEqual(recipe_state(self.data)[3]["batch"][1].records,[["one"]])
 
+    @requires_templates('Pro')
     def test_recipe_column_title_requires_a_text_id_in_the_target_project(self):
         import native_format as native
 
@@ -69,6 +73,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 apply_program_recipe(self.data, {'recipe_edits': [edit]})
             self.assertEqual(self.data, saved)
 
+    @requires_templates('Pro')
     def test_recipe_reorder_checks_exact_whole_record_release_program(self):
         from control_factory import primitive_record
         from mcs_button_control import ButtonArchive
@@ -113,6 +118,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Another field'):
             require_recipe_reorder_safe_button(release, 'Batch', {'Main.Form.Refresh'}, variables)
 
+    @requires_templates('Pro')
     def test_bound_column_transaction_and_undo(self):
         import struct
         import native_format as fmt
@@ -166,6 +172,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         self.assertEqual([q.columns for _, q in recipe_consumers(self.data, name)], [columns[:2]] * 2)
         self.assertEqual(recipe_state(self.data)[3][name][1].records, [["item"]])
 
+    @requires_templates('Pro')
     def test_bound_recipe_reorder_and_type_change_with_display_template(self):
         import mcgs_file as project
         import native_format as fmt
@@ -231,6 +238,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 self.assertEqual(current.columns[3], columns[3])
                 self.assertEqual(recipe_state(data)[3][name][1].records, [["Item A", "New A", "Alpha"], ["Item B", "New B", "Beta"]])
 
+    @requires_templates('Pro')
     def test_loop_and_event_metadata_preserve_both_trigger_archives(self):
         import mcgs_file as project
 
@@ -267,6 +275,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 ]})
                 self.assertEqual(data, before)
 
+    @requires_templates('Pro')
     def test_synchronized_recipe_rename_retargets_only_verified_consumer_group(self):
         import native_format as fmt
         from control_factory import primitive_record
@@ -330,6 +339,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         apply_program_recipe(self.data,{"recipe_edits":[dict(sync,name=renamed,new_name=name)]})
         self.assertEqual(self.data,original)
 
+    @requires_templates('Pro')
     def test_recipe_rename_ignores_only_proven_distinct_variable_declarations(self):
         import native_format as fmt
         from mcs_window_archive import write_cstring
@@ -363,6 +373,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         rows[2]["lbContext"] = fmt.wrap(browse + u32s(1))
         self.assertNotIn((id(rows[2]), "lbContext"), variable_name_projections(rows, (term, "配方新名")))
 
+    @requires_templates('Pro')
     def test_user_strategy_and_node_mutations(self):
         apply_program_recipe(self.data, {"strategy_edits":[
             {"op":"add_user_strategy","name":"test","source":"first"},
@@ -376,6 +387,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
         self.assertEqual(cell.fields["conditions"][0].fields["expression"], "1")
         self.assertEqual(registry.triggers[-1].class_name, "CTriggerUser")
 
+    @requires_templates('Pro')
     def test_user_strategy_rename_preserves_ids_and_checks_script_references(self):
         old, new = "UnusedStrategyAlpha", "UnusedStrategyBeta"
         apply_program_recipe(self.data, {"strategy_edits": [
@@ -395,6 +407,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 {"op": "rename_user_strategy", "name": new, "new_name": old}]})
         self.assertEqual(self.data, before)
 
+    @requires_templates('Pro')
     def test_user_strategy_comment_keeps_trigger_notes_and_is_reversible(self):
         name = "ExistingStrategy"
         apply_program_recipe(self.data, {"strategy_edits": [
@@ -419,6 +432,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
             apply_program_recipe(self.data, {"strategy_edits": [{**update, "name": cycle.fields["name"]}]})
         self.assertEqual(self.data, original)
 
+    @requires_templates('Pro')
     def test_event_variable_edit_keeps_independent_native_caches_until_source_changes(self):
         import mcgs_file as m
         import mcgs_recipe_strategy as archive
@@ -557,6 +571,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 self.assertEqual(data["Trigger"]["rows"][:-1], baseline["Trigger"]["rows"][:-1])
                 self.assertEqual({key for key in data if data[key]!=baseline[key]}, {"System","Trigger"})
 
+    @requires_templates('Stu', 'Pro')
     def test_fixed_loop_interval_updates_both_archives_without_changing_packed_words(self):
         import mcgs_recipe_strategy as archive
         import native_format as fmt
@@ -600,6 +615,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                     apply_program_recipe(data, {"strategy_edits": [dict(plan["strategy_edits"][0], interval_ms=99)]})
                 self.assertEqual(data, candidate)
 
+    @requires_templates('Pro')
     def test_event_creation_and_empty_deletion_use_exact_trigger_identity(self):
         import mcgs_file as m
         import mcgs_recipe_strategy as archive
@@ -660,6 +676,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 m.edit_data(data,{"strategy_edits":[remove]})
                 self.assertEqual(data,baseline)
 
+    @requires_templates('Stu', 'Pro')
     def test_calendar_projects_use_native_clock_and_dual_archive_selectors(self):
         import mcgs_recipe_strategy as archive
         import native_format as fmt
@@ -746,6 +763,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                                      dict(request, calendar_period="minute", hour=20, minute=45, second=31)]})
                 self.assertEqual(data, minute)
 
+    @requires_templates('Stu', 'Pro')
     def test_add_and_delete_empty_custom_loop(self):
         for fixture in ("blank-project.json", "blank-project-stu.json"):
             with self.subTest(fixture=fixture):
@@ -769,6 +787,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                     dict(op="delete_loop_strategy", name=name)]})
                 self.assertEqual(data, before)
 
+    @requires_templates('Pro')
     def test_delete_nonempty_timed_strategies_preserves_survivors_and_blocks_references(self):
         import mcgs_file as m
         import mcgs_recipe_strategy as archive
@@ -836,6 +855,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 restored = m.edit_data(changed, {"strategy_edits": [{"op": "delete_user_strategy", "name": survivor}]})
                 self.assertEqual(restored, before)
 
+    @requires_templates('Stu', 'Pro')
     def test_rename_recipe_and_delete_user_strategy(self):
         for filename in ("blank-project.json", "blank-project-stu.json"):
             data = json.loads((BASE / "assets" / filename).read_text(encoding="utf-8-sig"))
@@ -852,6 +872,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
             apply_program_recipe(data, {"strategy_edits": [{"op": "delete_user_strategy", "name": st}]})
             self.assertEqual(data, original)
 
+    @requires_templates('Stu', 'Pro')
     def test_delete_first_user_strategy_keeps_surviving_ids_and_fields(self):
         for filename in ("blank-project.json", "blank-project-stu.json"):
             with self.subTest(filename=filename):
@@ -872,6 +893,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 self.assertEqual(result.triggers, expected_triggers)
                 self.assertEqual(data["Trigger"]["rows"], expected_rows)
 
+    @requires_templates('Pro')
     def test_referenced_recipe_and_strategy_guard(self):
         group, st = "BoundRecipeAlpha", "BoundStrategyAlpha"
         apply_program_recipe(self.data, {"recipe_edits": [{"op": "add_group", "name": group}],
@@ -886,6 +908,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
             apply_program_recipe(self.data, {"strategy_edits": [{"op": "delete_user_strategy", "name": st}]})
         self.assertEqual(before, self.data)
 
+    @requires_templates('Stu', 'Pro')
     def test_first_group_uses_real_family_layout(self):
         for file_name, expected in (("blank-project.json", (1134562542, ())),
                                     ("blank-project-stu.json", (1134564147, (0, 2, 0)))):
@@ -895,6 +918,7 @@ class OfflineProgramRecipeTests(unittest.TestCase):
                 recipe = recipe_state(data)[3]["first"][1]
                 self.assertEqual((recipe.format_marker, recipe.log_tail), expected)
 
+    @requires_templates('Pro')
     def test_disagreement_leaves_batch_unchanged(self):
         self.data["Trigger"]["rows"][0]["lStgyID"] += 1
         before = copy.deepcopy(self.data)

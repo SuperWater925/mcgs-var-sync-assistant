@@ -64,7 +64,7 @@ namespace TiaOpennessCollector
             throw new CollectorException(error == 5 ? "TIA_ACCESS_DENIED" : "OPENNESS_ERROR", cause.Message, cause);
         }
 
-        private static bool AccessDenied(Exception error)
+        internal static bool AccessDenied(Exception error)
         {
             for (var ex = error; ex != null; ex = ex.InnerException)
             {
@@ -110,22 +110,25 @@ namespace TiaOpennessCollector
             version = null;
             var result = new List<object>();
             var seen = new HashSet<int>();
-            foreach (var api in installed)
+            CollectorException denied = null;
+            foreach (var candidates in installed.GroupBy(a => a.Release.Key))
             {
+                AssemblyLoader api;
                 object[] processes;
                 try
                 {
-                    api.Load();
-                    processes = api.Processes().ToArray();
+                    api = AssemblyLoader.LoadForSession(candidates, candidates.First().Release, out processes);
                     if (version == null) version = "V" + api.Major;
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine("V" + api.Major + ": " + ex.GetBaseException().Message);
+                    if (ex is CollectorException failure && failure.Code == "TIA_ACCESS_DENIED") denied = failure;
+                    Console.Error.WriteLine("V" + candidates.Key + ": " + ex.GetBaseException().Message);
                     continue;
                 }
                 result.AddRange(DescribeProcesses(api, processes, seen, pool));
             }
+            if (version == null && denied != null) throw denied;
             if (version == null && installed.Count > 0)
                 throw new CollectorException("OPENNESS_UNAVAILABLE", "No installed API could enumerate TIA sessions.");
             return result;
@@ -158,7 +161,7 @@ namespace TiaOpennessCollector
                             foreach (dynamic p in (IEnumerable)((dynamic)connection).Projects)
                             {
                                 if (!SamePath(p.Path, path.FullName)) continue;
-                                modified = Optional((object)p, "IsModified") as bool?;
+                                modified = ReadModified((object)p);
                                 last = Json.Utc(Date((object)p, "LastModified"));
                                 break;
                             }
@@ -174,13 +177,8 @@ namespace TiaOpennessCollector
                 if (id != 0) seen.Add(id);
                 yield return new { process_id = id, tia_major_version = api.Major, tia_version_key = api.Release.Key,
                     project_path = path?.FullName, is_modified = modified, project_last_modified_utc = last,
-                    error_code = code, error };
+                    error_code = code, error, open_projects = Array.Empty<string>() };
             }
-        }
-
-        internal void Connect(bool trackIdentity = false)
-        {
-            Connect(api.Processes(), trackIdentity);
         }
 
         internal void Connect(IEnumerable<object> processes, bool trackIdentity)
@@ -198,6 +196,7 @@ namespace TiaOpennessCollector
                 catch (Exception ex) when (SessionPool<TiaSessionClient>.ConnectionLost(ex))
                 { Console.Error.WriteLine("Process disappeared: " + ex.Message); }
             }
+            string[] OpenPaths() => Program.NormalizeOpenProjects(open.Select(p => p.Path.FullName));
             var candidates = open.Where(p => SamePath(p.Path, ProjectPath)).Select(p => p.Process)
                 .OrderByDescending(p => (string)((dynamic)p).Mode.ToString() == "WithUserInterface").ToArray();
             if (candidates.Length != 0)
@@ -210,7 +209,12 @@ namespace TiaOpennessCollector
                     if (!startTimeUtc.HasValue)
                         throw new CollectorException("PROJECT_CHANGED", "Cannot identify the target process.");
                 }
-                portal = Attach((object)process);
+                try { portal = Attach((object)process); }
+                catch (CollectorException ex)
+                {
+                    ex.OpenProjects = OpenPaths();
+                    throw;
+                }
                 foreach (dynamic current in (IEnumerable)portal.Projects)
                     if (SamePath(current.Path, ProjectPath)) { project = current; break; }
                 if (project == null) throw new CollectorException("PROJECT_CHANGED", "The attached project changed.");
@@ -221,13 +225,12 @@ namespace TiaOpennessCollector
             }
 
             if (denied != null && !allowHeadless)
-                throw new CollectorException("TIA_ACCESS_DENIED", "Cannot read a TIA process project path.", denied);
+                throw new CollectorException("TIA_ACCESS_DENIED", "Cannot read a TIA process project path.", denied)
+                    { OpenProjects = OpenPaths() };
             if (!allowHeadless)
             {
-                var paths = open.Select(p => p.Path.FullName).Where(p => !string.IsNullOrWhiteSpace(p))
-                    .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
                 throw new CollectorException("PROJECT_NOT_OPEN", "No open TIA project matches " + ProjectPath)
-                    { OpenProjects = paths };
+                    { OpenProjects = OpenPaths() };
             }
             StartRevision();
             copy = new Isolation(ProjectPath);
@@ -259,13 +262,30 @@ namespace TiaOpennessCollector
             throw new CollectorException("ARCHIVE_UNSUPPORTED", "This Openness API has no compatible Projects.Retrieve. Restore the archive and select the restored project.");
         }
 
+        private static bool? ReadModified(object source)
+        {
+            try { return Optional(source, "IsModified") as bool?; }
+            catch (TargetInvocationException ex) when (AccessDenied(ex))
+            {
+                throw new CollectorException("TIA_ACCESS_DENIED", "Cannot read the TIA project save state.", ex);
+            }
+            catch (TargetInvocationException ex) when (!SessionPool<TiaSessionClient>.ConnectionLost(ex) &&
+                (ex.InnerException is NotSupportedException || ex.InnerException is MissingMemberException ||
+                 ex.InnerException?.GetType().Namespace == "Siemens.Engineering"))
+            {
+                // The absence of a save-state signal cannot authorize publishing an attached capture.
+                Console.Error.WriteLine("IsModified: " + ex.GetBaseException().Message);
+                return null;
+            }
+        }
+
         private void StartRevision()
         {
             BackgroundActivity = false;
             revision = Isolation.Revision(ProjectPath);
             projectRevision = Isolation.FileRevision(ProjectPath);
             savedRevision = Json.Utc(Date((object)project, "LastModified"));
-            initialModified = Optional((object)project, "IsModified") as bool?;
+            initialModified = ReadModified((object)project);
         }
 
         internal void CheckRevision()
@@ -275,7 +295,7 @@ namespace TiaOpennessCollector
             // live API when both the project marker and its save clock agree.
             if (IsAttached && savedRevision != null && projectRevision == Isolation.FileRevision(ProjectPath) &&
                 savedRevision == Json.Utc(Date((object)project, "LastModified")) &&
-                initialModified == (Optional((object)project, "IsModified") as bool?))
+                initialModified == ReadModified((object)project))
             {
                 BackgroundActivity = true;
                 return;
@@ -298,26 +318,63 @@ namespace TiaOpennessCollector
             if (!SamePath((FileInfo)project.Path, openedPath ?? ProjectPath))
                 throw new CollectorException("PROJECT_CHANGED", "The attached portal switched projects.");
             return new ProjectInfo { path = ProjectPath, tia_major_version = api.Major, tia_version_key = api.Release.Key,
-                process_id = pid, is_modified = Optional((object)project, "IsModified") as bool?,
+                process_id = pid, is_modified = ReadModified((object)project),
                 saved_last_modified_utc = Json.Utc(Date((object)project, "LastModified")) };
         }
 
-        // Older versions expose some attributes only on the explicit IEngineeringObject contract.
+        // Some releases implement properties on an explicit interface only.
+        private static PropertyInfo Property(object item, string name)
+        {
+            var type = item.GetType();
+            return type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance) ??
+                type.GetInterfaces().Select(i => i.GetProperty(name)).FirstOrDefault(p => p != null);
+        }
+
+        // Only scalar attributes use GetAttribute. A missing optional navigation
+        // property is normal on older releases, but a failing getter is not.
         internal static object Optional(object item, string name)
         {
             if (item == null) return null;
+            var property = Property(item, name);
+            if (property != null) return property.GetValue(item);
+            switch (name)
+            {
+                case "Name": case "Number": case "IsModified": case "LastModified":
+                case "ModifiedDate": case "ModifiedTimeStamp": case "InterfaceModifiedDate":
+                case "ExternalAccessible": case "ExternalVisible": case "ExternalWritable":
+                case "OfSystemLibElement": case "IsConsistent":
+                    break;
+                default: return null;
+            }
             var type = item.GetType();
+            var contract = type.GetInterface("Siemens.Engineering.IEngineeringObject");
+            var surface = contract ?? type;
+            var method = surface.GetMethod("GetAttribute", new[] { typeof(string) });
+            if (method == null) return null;
+            // E.g. a tag table may expose ModifiedTimeStamp but not ModifiedDate.
+            // Asking for a nonexistent scalar can itself throw a vendor exception.
+            var describe = surface.GetMethod("GetAttributeInfos", Type.EmptyTypes);
+            if (describe != null)
+            {
+                if (!(describe.Invoke(item, null) is IEnumerable infos) || infos is string)
+                    throw new InvalidOperationException("Invalid attribute catalog.");
+                foreach (var info in infos)
+                {
+                    if (info == null || !(Property(info, "Name")?.GetValue(info) is string key) ||
+                        string.IsNullOrWhiteSpace(key))
+                        throw new InvalidOperationException("Unnamed attribute descriptor.");
+                    if (key == name) return method.Invoke(item, new object[] { name });
+                }
+                return null;
+            }
             try
             {
-                var property = type.GetProperty(name);
-                if (property != null) return property.GetValue(item);
-                var contract = type.GetInterface("Siemens.Engineering.IEngineeringObject");
-                var method = (contract ?? type).GetMethod("GetAttribute", new[] { typeof(string) });
-                return method?.Invoke(item, new object[] { name });
+                return method.Invoke(item, new object[] { name });
             }
-            catch (TargetInvocationException ex) when (ex.InnerException is NotSupportedException ||
-                ex.InnerException is ArgumentException || ex.InnerException is MissingMemberException ||
-                ex.InnerException?.GetType().Namespace?.StartsWith("Siemens.Engineering", StringComparison.Ordinal) == true)
+            catch (TargetInvocationException ex) when (!AccessDenied(ex) && ex.InnerException?.InnerException == null &&
+                (ex.InnerException?.GetType() == typeof(NotSupportedException) ||
+                 ex.InnerException?.GetType() == typeof(ArgumentException) ||
+                 ex.InnerException?.GetType() == typeof(MissingMemberException)))
             {
                 return null;
             }
@@ -333,64 +390,229 @@ namespace TiaOpennessCollector
                 System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(item);
         }
 
-        private static IEnumerable<object> Items(object source, string name) =>
-            (Optional(source, name) as IEnumerable)?.Cast<object>() ?? Enumerable.Empty<object>();
+        // null means the member is absent. An exposed null or non-collection
+        // must never be interpreted as a successfully enumerated empty directory.
+        private static IEnumerable<object> Items(object source, string name)
+        {
+            var member = Property(source, name);
+            if (member == null) return null;
+            var value = member.GetValue(source);
+            if (value is IEnumerable items && !(value is string)) return items.Cast<object>();
+            throw new InvalidOperationException(name + " is null or is not a collection.");
+        }
+
+        // Normalize singleton group roots and repeated groups for traversal.
+        private static IEnumerable<object> Groups(object scope, string property)
+        {
+            if (!property.EndsWith("Group", StringComparison.Ordinal)) return Items(scope, property);
+            var member = Property(scope, property);
+            return member == null ? null : new[] { member.GetValue(scope) };
+        }
+
+        private sealed class Catalog
+        {
+            private readonly string scope;
+            private readonly Action<string, string, string, string> report;
+
+            internal Catalog(string scope, Action<string, string, string, string> report)
+            {
+                this.scope = scope;
+                this.report = report;
+            }
+
+            private void Failure(string path, Exception ex, string code)
+            {
+                var cause = ex.GetBaseException();
+                report(scope, path, AccessDenied(ex) ? "TIA_ACCESS_DENIED" : code,
+                    cause.GetType().Name + ": " + cause.Message);
+            }
+
+            // Keep transport failures visible to the session pool's reconnect logic.
+            private static bool Recoverable(Exception ex) =>
+                AccessDenied(ex) || !SessionPool<TiaSessionClient>.ConnectionLost(ex);
+
+            internal object Read(string path, Func<object> read)
+            {
+                try { return read(); }
+                catch (Exception ex) when (Recoverable(ex))
+                {
+                    Failure(path, ex, "CATALOG_READ_FAILED");
+                    return null;
+                }
+            }
+
+            internal object Attribute(object item, string path, string name) =>
+                Read(path + "/" + name, () => Optional(item, name));
+
+            internal string Name(object item, string path, bool optional = false)
+            {
+                path += "/Name";
+                try
+                {
+                    if (optional && Property(item, "Name") == null) return null;
+                    var name = Optional(item, "Name") as string;
+                    if (!string.IsNullOrWhiteSpace(name)) return name;
+                    if (!optional) report(scope, path, "CATALOG_MISSING_NAME", "Missing or blank name.");
+                }
+                catch (Exception ex) when (Recoverable(ex)) { Failure(path, ex, "CATALOG_READ_FAILED"); }
+                return null;
+            }
+
+            internal List<(object Item, string Path)> Children(object parent, string path, string member,
+                bool required = false)
+            {
+                path += "/" + member;
+                var result = new List<(object, string)>();
+                IEnumerable<object> children;
+                try
+                {
+                    children = Groups(parent, member);
+                    if (children == null)
+                    {
+                        if (required) report(scope, path, "CATALOG_MISSING_MEMBER", "Missing collection " + member + ".");
+                        return result;
+                    }
+                }
+                catch (Exception ex) when (Recoverable(ex))
+                {
+                    Failure(path, ex, "CATALOG_READ_FAILED");
+                    return result;
+                }
+
+                // Include GetEnumerator, MoveNext, Current and Dispose in the
+                // boundary. Preserve entries read before a failure for inspection.
+                int index = 0;
+                try
+                {
+                    foreach (object child in children)
+                    {
+                        string childPath = path + "[" + index++ + "]";
+                        if (child == null) report(scope, childPath, "CATALOG_NULL_ITEM", "Null directory entry.");
+                        else result.Add((child, childPath));
+                    }
+                }
+                catch (Exception ex) when (Recoverable(ex))
+                {
+                    Failure(path + "[" + index + "]", ex, "CATALOG_ENUMERATION_FAILED");
+                }
+                return result;
+            }
+
+            // Path is for diagnostics and contains API member names and indexes.
+            // FolderPath contains only the real group names below this scope's root.
+            internal IEnumerable<(object Item, string Path, string[] FolderPath)> Members(object source, string path,
+                string root, string collection, bool required = false)
+            {
+                string system = "System" + root + "s";
+                bool trackFolders = root == "BlockGroup" || root == "TagTableGroup" || root == "TypeGroup";
+                var pending = new Queue<(object Item, string Path, string[] FolderPath)>();
+                var visited = new HashSet<object>(ByReference.Instance);
+                void Enqueue(object parent, string prefix, string member, string[] ancestors, bool mandatory = false)
+                {
+                    foreach (var child in Children(parent, prefix, member, mandatory))
+                    {
+                        if (!visited.Add(child.Item)) continue;
+                        bool userGroup = trackFolders && member != root && member != system;
+                        string name = Name(child.Item, child.Path, optional: !userGroup);
+                        // An unreadable user group cannot be flattened into its parent.
+                        if (userGroup && name == null) continue;
+                        var folders = trackFolders && member != root && name != null
+                            ? ancestors.Append(name).ToArray() : ancestors;
+                        pending.Enqueue((child.Item, name == null ? child.Path : child.Path + "/" + name, folders));
+                    }
+                }
+                var top = Array.Empty<string>();
+                Enqueue(source, path, root, top, required);
+                Enqueue(source, path, system, top);
+                if (trackFolders) Enqueue(source, path, root + "s", top);
+                while (pending.Count != 0)
+                {
+                    var group = pending.Dequeue();
+                    foreach (var entry in Children(group.Item, group.Path, collection, required: true))
+                        yield return (entry.Item, entry.Path, group.FolderPath);
+                    if (root == "UnitGroup")
+                        foreach (var entry in Children(group.Item, group.Path, "SafetyUnits"))
+                            yield return (entry.Item, entry.Path, group.FolderPath);
+                    Enqueue(group.Item, group.Path, "Groups", group.FolderPath);
+                    if (trackFolders)
+                    {
+                        Enqueue(group.Item, group.Path, "UserGroups", group.FolderPath);
+                        Enqueue(group.Item, group.Path, root + "s", group.FolderPath);
+                    }
+                    Enqueue(group.Item, group.Path, system, group.FolderPath);
+                }
+            }
+        }
 
         internal List<Cpu> FindCpus() => FindCpus((object)project, api.PlcOf);
 
         internal static List<Cpu> FindCpus(object source, Func<object, object> plcOf)
         {
             var result = new List<Cpu>();
+            var failures = new List<(string Scope, string Path, string Code, string Reason)>();
+            var catalog = new Catalog("devices", (scope, path, code, reason) =>
+                failures.Add((scope, path, code, reason)));
             var visited = new HashSet<object>(ByReference.Instance);
-            void ReadItems(object parent, string deviceName)
+            var groups = new HashSet<object>(ByReference.Instance);
+            void ReadItems(object parent, string path, string deviceName, bool required)
             {
-                foreach (object item in Items(parent, "DeviceItems"))
+                foreach (var entry in catalog.Children(parent, path, "DeviceItems", required))
                 {
-                    if (!visited.Add(item)) continue;
-                    object plc = plcOf(item);
-                    if (plc == null) ReadItems(item, deviceName);
-                    else
+                    if (!visited.Add(entry.Item)) continue;
+                    string softwarePath = entry.Path + "/Software";
+                    object plc = catalog.Read(softwarePath, () => plcOf(entry.Item));
+                    if (plc != null)
                     {
-                        string name = Optional(plc, "Name") as string;
-                        if (!string.IsNullOrWhiteSpace(name))
+                        string name = catalog.Name(plc, softwarePath);
+                        if (name != null)
                             result.Add(new Cpu { Name = name, DeviceName = deviceName, PlcName = name, Software = plc });
                     }
+                    ReadItems(entry.Item, entry.Path, deviceName, false);
                 }
             }
-            void ReadDevices(object group)
+            void ReadDevices(object group, string path)
             {
-                foreach (object device in Items(group, "Devices")) ReadItems(device, Optional(device, "Name") as string);
-                foreach (object child in Items(group, "Groups")) ReadDevices(child);
+                if (!groups.Add(group)) return;
+                foreach (var device in catalog.Children(group, path, "Devices", required: true))
+                {
+                    string name = catalog.Name(device.Item, device.Path, optional: true);
+                    ReadItems(device.Item, name == null ? device.Path : device.Path + "/" + name, name, true);
+                }
+                foreach (var child in catalog.Children(group, path, "Groups"))
+                {
+                    string name = catalog.Name(child.Item, child.Path, optional: true);
+                    ReadDevices(child.Item, name == null ? child.Path : child.Path + "/" + name);
+                }
             }
-            ReadDevices(source);
-            foreach (var group in Items(source, "DeviceGroups")) ReadDevices(group);
-            ReadDevices(Optional(source, "UngroupedDevicesGroup"));
+            ReadDevices(source, "Project");
+            foreach (var group in catalog.Children(source, "Project", "DeviceGroups"))
+            {
+                string name = catalog.Name(group.Item, group.Path, optional: true);
+                ReadDevices(group.Item, name == null ? group.Path : group.Path + "/" + name);
+            }
+            foreach (var group in catalog.Children(source, "Project", "UngroupedDevicesGroup"))
+            {
+                catalog.Name(group.Item, group.Path, optional: true);
+                ReadDevices(group.Item, group.Path);
+            }
+
+            // A hidden station could share a visible station's name or PLC name.
+            // Every survivor carries the discovery gaps into selection and capture.
+            if (failures.Count != 0 && result.Count == 0)
+            {
+                var error = failures.OrderByDescending(e => e.Code == "TIA_ACCESS_DENIED").First();
+                throw new CollectorException(error.Code == "TIA_ACCESS_DENIED" ? error.Code : "OPENNESS_ERROR",
+                    error.Path + " (" + error.Code + "): " + error.Reason);
+            }
+            foreach (var cpu in result)
+            {
+                cpu.DiscoveryIncomplete = failures.Count > 0;
+                foreach (var error in failures)
+                    cpu.CatalogError(error.Scope, error.Path, error.Code, error.Reason);
+            }
             foreach (var duplicate in result.GroupBy(c => c.PlcName, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
                 foreach (var cpu in duplicate) cpu.Name = cpu.QualifiedName;
             return result;
-        }
-
-        // System groups may be exposed on the scope or on a nested group.
-        private static IEnumerable<object> Groups(object scope, string property)
-        {
-            string system = "System" + property + "s";
-            var pending = new Queue<object>();
-            var visited = new HashSet<object>(ByReference.Instance);
-            void Enqueue(object parent, string name)
-            {
-                foreach (object child in Items(parent, name)) pending.Enqueue(child);
-            }
-            object root = Optional(scope, property);
-            if (root != null) pending.Enqueue(root);
-            Enqueue(scope, system);
-            while (pending.Count > 0)
-            {
-                var group = pending.Dequeue();
-                if (group == null || !visited.Add(group)) continue;
-                yield return group;
-                Enqueue(group, "Groups");
-                Enqueue(group, system);
-            }
         }
 
         private static DateTime Date(object item, string property)
@@ -401,22 +623,49 @@ namespace TiaOpennessCollector
 
         private IEnumerable<object> SoftwareUnits(Cpu cpu)
         {
+            var catalog = new Catalog("software_units", cpu.CatalogError);
             object software = cpu.Software;
-            var units = Items(software, "Units").Concat(Items(software, "SoftwareUnits"))
-                .Concat(Groups(software, "UnitGroup").SelectMany(g => Items(g, "Units"))).ToList();
+            string path = cpu.QualifiedName;
+            var units = new List<object>();
+            void ReadUnits(object owner, string prefix)
+            {
+                units.AddRange(catalog.Children(owner, prefix, "Units").Select(e => e.Item));
+                units.AddRange(catalog.Children(owner, prefix, "SoftwareUnits").Select(e => e.Item));
+                units.AddRange(catalog.Children(owner, prefix, "SafetyUnits").Select(e => e.Item));
+                units.AddRange(catalog.Members(owner, prefix, "UnitGroup", "Units").Select(e => e.Item));
+            }
+            ReadUnits(software, path);
             if (units.Count == 0)
             {
-                object provider = null;
-                try { provider = api.UnitProvider(software); }
-                catch (TargetInvocationException ex) when (!SessionPool<TiaSessionClient>.ConnectionLost(ex))
-                { cpu.Warnings.Add("Software units: " + ex.GetBaseException().Message); }
+                string providerPath = path + "/PlcUnitProvider";
+                object provider = catalog.Read(providerPath, () => api.UnitProvider(software));
                 if (provider != null)
                 {
-                    units.AddRange(Items(provider, "Units"));
-                    units.AddRange(Groups(provider, "UnitGroup").SelectMany(g => Items(g, "Units")));
+                    // A missing service is optional. An acquired service must expose
+                    // at least one of the supported ways of enumerating its units.
+                    var routes = new[] { "Units", "SoftwareUnits", "SafetyUnits", "UnitGroup", "SystemUnitGroups" };
+                    if (catalog.Read(providerPath, () => routes.Any(r => Property(provider, r) != null)) is false)
+                        cpu.CatalogError("software_units", providerPath, "CATALOG_MISSING_MEMBER",
+                            "Unit provider exposes no unit collection.");
+                    else ReadUnits(provider, providerPath);
                 }
             }
             return units.Distinct(ByReference.Instance);
+        }
+
+        private static IEnumerable<(object Source, string Path, string Unit)> Scopes(Cpu cpu, IEnumerable<object> units)
+        {
+            string path = cpu.QualifiedName;
+            yield return (cpu.Software, path, null);
+            var catalog = new Catalog("software_units", cpu.CatalogError);
+            int index = 0;
+            foreach (object unit in units)
+            {
+                string unitPath = path + "/Units[" + index++ + "]";
+                string name = catalog.Name(unit, unitPath);
+                // Never reassign unreadable units to the PLC's root scope.
+                if (name != null) yield return (unit, unitPath + "/" + name, name);
+            }
         }
 
         private static string Unique(string key, ISet<string> used)
@@ -430,43 +679,45 @@ namespace TiaOpennessCollector
         internal void ReadInventory(Cpu cpu)
         {
             var visited = new HashSet<object>(ByReference.Instance);
-            void Add(object source, string unit, string collection, string kind, int? number = null)
+            void Collect((object Source, string Path, string Unit) scope, string collection, string root,
+                string member, string kind)
             {
-                if (!visited.Add(source)) return;
-                var name = Optional(source, "Name") as string;
-                if (string.IsNullOrEmpty(name))
+                var catalog = new Catalog(collection, cpu.CatalogError);
+                foreach (var entry in catalog.Members(scope.Source, scope.Path, root, member, required: true))
                 {
-                    cpu.Warnings.Add("Unnamed " + kind + " in " + (unit ?? cpu.Name));
-                    return;
-                }
-                var modified = Date(source, "ModifiedDate");
-                if (collection == "tag_tables" && modified == DateTime.MinValue)
-                    modified = Date(source, "ModifiedTimeStamp");
-                if (collection == "types")
-                {
-                    var structural = Date(source, "InterfaceModifiedDate");
-                    if (structural > modified) modified = structural;
-                }
-                cpu.Blocks.Add(new Block { Collection = collection, Name = name, SourceName = name, Unit = unit,
-                    Table = collection == "tag_tables" ? source : null, Kind = kind, Number = number,
-                    Modified = Json.Utc(modified), Export = file => api.Export(source, file) });
-            }
-            cpu.Units.AddRange(SoftwareUnits(cpu));
-            foreach (var scope in new[] { cpu.Software }.Concat(cpu.Units))
-            {
-                var unit = ReferenceEquals(scope, cpu.Software) ? null : Optional(scope, "Name") as string;
-                foreach (object group in Groups(scope, "BlockGroup"))
-                    foreach (object block in Items(group, "Blocks"))
+                    object source = entry.Item;
+                    if (collection == "db")
                     {
-                        string kind = block.GetType().Name;
-                        if (kind == "GlobalDB" || kind == "InstanceDB" || kind == "ArrayDB")
-                            Add(block, unit, "db", kind, Optional(block, "Number") as int?);
+                        kind = source.GetType().Name;
+                        if (kind != "GlobalDB" && kind != "InstanceDB" && kind != "ArrayDB") continue;
                     }
-                foreach (object group in Groups(scope, "TagTableGroup"))
-                    foreach (object table in Items(group, "TagTables"))
-                        Add(table, unit, "tag_tables", "PlcTagTable");
-                foreach (object group in Groups(scope, "TypeGroup"))
-                    foreach (object type in Items(group, "Types")) Add(type, unit, "types", "PlcType");
+                    if (!visited.Add(source)) continue;
+                    string name = catalog.Name(source, entry.Path);
+                    if (name == null) continue;
+                    string path = entry.Path + "/" + name;
+                    DateTime Timestamp(string property) =>
+                        catalog.Attribute(source, path, property) as DateTime? ?? DateTime.MinValue;
+                    var modified = Timestamp("ModifiedDate");
+                    if (collection == "tag_tables" && modified == DateTime.MinValue)
+                        modified = Timestamp("ModifiedTimeStamp");
+                    if (collection == "types")
+                    {
+                        var structural = Timestamp("InterfaceModifiedDate");
+                        if (structural > modified) modified = structural;
+                    }
+                    cpu.Blocks.Add(new Block { Collection = collection, Name = name, SourceName = name, Unit = scope.Unit,
+                        FolderPath = entry.FolderPath,
+                        Table = collection == "tag_tables" ? source : null, Kind = kind,
+                        Number = collection == "db" ? catalog.Attribute(source, path, "Number") as int? : null,
+                        Modified = Json.Utc(modified), Export = file => api.Export(source, file) });
+                }
+            }
+            foreach (var scope in Scopes(cpu, SoftwareUnits(cpu)))
+            {
+                if (scope.Unit != null) cpu.Units.Add(scope.Source);
+                Collect(scope, "db", "BlockGroup", "Blocks", null);
+                Collect(scope, "tag_tables", "TagTableGroup", "TagTables", "PlcTagTable");
+                Collect(scope, "types", "TypeGroup", "Types", "PlcType");
             }
             foreach (var collection in cpu.Blocks.GroupBy(b => b.Collection))
             {
@@ -484,20 +735,24 @@ namespace TiaOpennessCollector
 
         internal static object ReadTags(Cpu cpu, ISet<string> included = null)
         {
+            var catalog = new Catalog("tags", cpu.CatalogError);
             var data = new Dictionary<string, Dictionary<string, object>>();
             foreach (var table in cpu.In("tag_tables"))
             {
                 if (included != null && !included.Contains(table.Name)) continue;
                 var tags = data[table.Name] = new Dictionary<string, object>();
                 var names = new HashSet<string>();
-                foreach (object tag in Items(table.Table, "Tags"))
+                string path = cpu.QualifiedName + "/TagTables/" + table.Name;
+                foreach (var entry in catalog.Children(table.Table, path, "Tags", required: true))
                 {
-                    string name = Optional(tag, "Name") as string;
-                    if (string.IsNullOrEmpty(name)) continue;
+                    string name = catalog.Name(entry.Item, entry.Path);
+                    if (name == null) continue;
+                    bool? Flag(string property) =>
+                        catalog.Attribute(entry.Item, entry.Path + "/" + name, property) as bool?;
                     tags.Add(Unique(name, names), new {
-                        ExternalAccessible = Optional(tag, "ExternalAccessible") as bool?,
-                        ExternalVisible = Optional(tag, "ExternalVisible") as bool?,
-                        ExternalWritable = Optional(tag, "ExternalWritable") as bool? });
+                        ExternalAccessible = Flag("ExternalAccessible"),
+                        ExternalVisible = Flag("ExternalVisible"),
+                        ExternalWritable = Flag("ExternalWritable") });
                 }
             }
             return data;
@@ -505,15 +760,21 @@ namespace TiaOpennessCollector
 
         internal static object ReadTechnology(Cpu cpu)
         {
+            var catalog = new Catalog("technology", cpu.CatalogError);
             var objects = new List<object>();
-            foreach (var scope in new[] { cpu.Software }.Concat(cpu.Units))
-                foreach (object group in Groups(scope, "TechnologicalObjectGroup"))
-                    foreach (object item in Items(group, "TechnologicalObjects"))
-                        objects.Add(new { name = Optional(item, "Name") as string, number = Optional(item, "Number") as int?,
-                            unit_name = ReferenceEquals(scope, cpu.Software) ? null : Optional(scope, "Name") as string,
-                            block_class = item.GetType().Name,
-                            of_system_lib_element = Convert.ToString(Optional(item, "OfSystemLibElement")),
-                            is_consistent = Optional(item, "IsConsistent") as bool? });
+            foreach (var scope in Scopes(cpu, cpu.Units))
+                foreach (var entry in catalog.Members(scope.Source, scope.Path,
+                    "TechnologicalObjectGroup", "TechnologicalObjects"))
+                {
+                    string name = catalog.Name(entry.Item, entry.Path);
+                    if (name == null) continue;
+                    object Attribute(string property) =>
+                        catalog.Attribute(entry.Item, entry.Path + "/" + name, property);
+                    objects.Add(new { name, number = Attribute("Number") as int?, unit_name = scope.Unit,
+                        block_class = entry.Item.GetType().Name,
+                        of_system_lib_element = Convert.ToString(Attribute("OfSystemLibElement")),
+                        is_consistent = Attribute("IsConsistent") as bool? });
+                }
             return objects;
         }
 

@@ -16,6 +16,7 @@ public partial class MainWindow : Window
 {
     private readonly HttpClient _http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
         { Timeout = TimeSpan.FromMinutes(5) };
+    private static readonly string ReleaseVersion = typeof(MainWindow).Assembly.GetName().Version!.ToString(3);
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly CancellationTokenSource _session = new();
     private readonly EngineApiClient _api;
@@ -24,6 +25,9 @@ public partial class MainWindow : Window
     private readonly UiSettings _settings;
     private readonly string? _engineRoot;
     private readonly EventPoller _poller = new();
+    private HealthInfo? _connectedService;
+    private ReviewHistory _reviewHistory = new();
+    private readonly RestoreHistory _restoreHistory = new();
     private readonly IDesktopPrompts _prompts;
     private readonly List<string> _diagnosticMessages = [];
     private string _diagnosticSummary = "";
@@ -41,7 +45,7 @@ public partial class MainWindow : Window
         _settings = new UiSettings(UiSettings.SettingsPath(options, _engineRoot));
         _http.BaseAddress = Display.EngineEndpoint = _options.Endpoint;
         _prompts = prompts;
-        _api = new EngineApiClient(_http);
+        _api = new EngineApiClient(_http, options);
         _launcher = new EngineLauncher(_engineRoot, options, CheckHealth);
         InitializeComponent();
         ShowNotificationSetting(_settings.SystemNotificationsEnabled);
@@ -54,6 +58,10 @@ public partial class MainWindow : Window
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         Review.Requested += SubmitReview;
+        Review.ReviewSelectionChanged += () =>
+        {
+            if (Pages.SelectedIndex == 1) Note("勾选项或改名方式已变化，请重新进行写入前检查。");
+        };
         _timer.Tick += async (_, _) =>
         {
             _settings.Refresh();
@@ -178,15 +186,32 @@ public partial class MainWindow : Window
         UpdateSelection();
     }
 
+    // Run serializes foreground requests. Only follow a change made by that request,
+    // never a tab switch or a history entry opened by the user while it was awaiting.
+    private ViewIdentity _operationView;
+    private ViewIdentity CaptureView() => new(Current?.Id, Review.Plan?.RunId, Review.DisplayVersion, Review.SelectionFingerprint);
+    private bool IsCurrent(ViewIdentity view) =>
+        !_exit && view.Matches(Current?.Id, Review.Plan, Review.DisplayVersion, Review.SelectionFingerprint);
+    private ViewIdentity FollowView() => _operationView = CaptureView();
+    private bool OperationCurrent => IsCurrent(_operationView);
+
     private async Task Run(Func<Task> action, string progress)
     {
         if (_busy || _exit) return;
+        FollowView();
         SetBusy(true);
         Note(progress);
         try { await action(); }
         catch (Exception ex)
         {
-            if (_exit) return;
+            if (ex is EngineIdentityException)
+            {
+                RecordDiagnostic(ex.Message);
+                SetConnection(null);
+                if (OperationCurrent) Note(ex.Message, true);
+                return;
+            }
+            if (!OperationCurrent) return;
             RecordDiagnostic(ex.Message);
             if (ex is HttpRequestException { StatusCode: null })
             {
@@ -198,20 +223,29 @@ public partial class MainWindow : Window
         }
         finally
         {
+            // A modal editor or a stale review can consume the original exception.
+            if (_connected && _api.RequiresReconnect) SetConnection(null);
             SetBusy(false);
         }
     }
 
     private void SetConnection(HealthInfo? health)
     {
-        if (_connected && health == null) _poller.Reconnect();
+        if (_connectedService != null && (health == null || !EngineIdentity.SameInstance(_connectedService, health)))
+        {
+            _poller.Reconnect();
+            _reviewHistory = new();
+            _notice = null;
+            ReviewNotice.Visibility = Visibility.Collapsed;
+        }
         if (!_connected && health != null) _connectedAt = DateTimeOffset.UtcNow;
+        _connectedService = health;
         _connected = health != null;
-        Connection.Text = _connected ? "服务正常" : "未连接";
+        Connection.Text = _connected ? "服务正常" : _api.RequiresReconnect ? "服务实例已变更，请重新连接" : "未连接";
         Light.Fill = (Brush)FindResource(_connected ? "Accent" : "Danger");
         WatchStatus.Text = _connected ? $"自动监控 {health!.ActiveWatchers.Length} / {Projects.Items.Count} 个工程" : "无法查看监控状态";
         _diagnosticSummary = $"服务地址    {_options.Address}    ·    {Connection.Text}" +
-            (health == null ? "" : $"    ·    版本 {health.Version}") + "\n" +
+            "\n" + Display.VersionSummary(ReleaseVersion, health) + "\n" +
             _options.DescribePaths(health, _engineRoot);
         RefreshDiagnostics();
         ProjectCount.Text = _connected ? $"共 {Projects.Items.Count} 个工程，{health!.ActiveWatchers.Length} 个正在监控" : "尚未连接本地服务";
@@ -268,33 +302,55 @@ public partial class MainWindow : Window
 
     private async void ChangeTab(object sender, SelectionChangedEventArgs e)
     {
-        if (_initializing || e.OriginalSource != Pages || !_connected || Current == null || _busy) return;
+        // With no project yet, changing tabs must not discard the initial connection.
+        if (_initializing || e.OriginalSource != Pages || Current is not { } row) return;
+        if (_busy && OperationCurrent)
+            Note("已切换页面，请在同步记录中核对结果。");
+        Review.PageChanged();
+        if (!_connected || _busy) return;
         if (Pages.SelectedIndex == 2 || Pages.SelectedIndex == 1 &&
-            (Review.Plan == null || _notice?.Binding == Current.Id))
+            (Review.Plan == null || _notice?.Binding == row.Id))
             await Run(async () =>
             {
-                await LoadHistory(Current, Pages.SelectedIndex == 1);
+                if (!await LoadHistory(row, Pages.SelectedIndex == 1)) return;
                 Note(Pages.SelectedIndex == 1 && Review.Plan == null ? "暂时没有需要确认的变量。" : "已读取最新记录。");
             }, "正在读取同步记录…");
     }
 
     private async Task<HealthInfo> CheckHealth(CancellationToken token)
     {
+        if (_api.RequiresReconnect && !_connecting) throw EngineIdentityException.Changed();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        return await _api.HealthAsync(timeout.Token);
+        try { return await _api.HealthAsync(timeout.Token); }
+        catch when (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!_exit && !token.IsCancellationRequested) SetConnection(null);
+                });
+            }
+            catch (OperationCanceledException) when (_exit || Dispatcher.HasShutdownStarted) { }
+            throw;
+        }
     }
 
-    private async Task RefreshBindings(string? selectedId = null, HealthInfo? health = null)
+    private async Task<bool> RefreshBindings(string? selectedId = null, HealthInfo? health = null)
     {
+        if (!OperationCurrent) return false;
         selectedId ??= Current?.Id;
         health ??= await CheckHealth(Token);
+        if (!OperationCurrent) return false;
         var rows = (await _api.GetBindingsWithCapabilitiesAsync(Token)).Select(b =>
             new BindingRow(b, health.ActiveWatchers.Contains(b.BindingId))).ToArray();
+        if (!OperationCurrent) return false;
         Projects.ItemsSource = rows;
         Projects.SelectedItem = rows.FirstOrDefault(r => r.Id == selectedId) ?? rows.FirstOrDefault();
+        FollowView();
         SetConnection(health);
-        if (Current != null && Pages.SelectedIndex != 0) await LoadHistory(Current, true);
+        return Current == null || Pages.SelectedIndex == 0 || await LoadHistory(Current, true);
     }
 
     private async Task LoadSource()
@@ -302,6 +358,7 @@ public partial class MainWindow : Window
         Pages.SelectedIndex = 0;
         Projects.ItemsSource = null;
         ClearData();
+        FollowView();
         SetConnection(null);
         ShowMessage(Activity, "暂无监控记录");
         await EnsureLocalServiceConnectedAsync(Token);
@@ -309,7 +366,7 @@ public partial class MainWindow : Window
 
     private async void Reload(object sender, RoutedEventArgs e) => await Run(async () =>
     {
-        await RefreshBindings();
+        if (!await RefreshBindings()) return;
         Note("工程列表已刷新。");
     }, "正在刷新…");
 }

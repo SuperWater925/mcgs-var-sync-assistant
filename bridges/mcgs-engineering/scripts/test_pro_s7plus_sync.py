@@ -67,6 +67,8 @@ class FixtureQueue:
                         scalar_uint32_bytes=struct.pack("<4I", 11, 2, 0, 1).hex()) for _ in rows]
         fields = dict(uid=UID, name="设备0", records=records, driver_configuration_blob_hex=self.config.hex())
         row = dict(path=["设备0"], name="设备0", native_fields=fields)
+        if getattr(self, "include_status", False):
+            row.update(status_variable_id=7, status_variable_name="状态")
         if self.typed:
             row.update(channels=rows, channel_count=len(rows))
         return dict(module_id=1, ok=True, native_device_document_dirty_int32=0, write_attempted=False,
@@ -101,7 +103,7 @@ class FixtureQueue:
                          channels_sha256="d"*64, variables_before_count=len(self.variables()),
                          next_variable_id=11+count, changed=not self.existing or self.cache_refresh,
                          apply_available=True, aglink_loaded=True, read_only=True, write_attempted=False,
-                         native_result_may_be_partial=False, selected_count=1, channels=[channel],
+                         native_result_may_be_partial=False, requested_count=1, selected_count=1, channels=[channel],
                          channels_before_count=count, existing_channels_preserved=count,
                          selected_existing_bindings_preserved=count, planned_channels_added=1-count,
                          planned_variables_created=1-count, naming_conflicts=[], unsupported_types=[],
@@ -145,7 +147,8 @@ class FixtureQueue:
         op = request["op"]
         kind = actions[0]["kind"] if actions else op
         self.calls.append(kind)
-        identity = dict(actual_project=str(self.project), project_sha256=bridge.digest(self.project),
+        picker = op == bridge.INSPECT and len(actions) == 1 and actions[0].get("catalog_only") is True
+        identity = dict(actual_project=str(self.project), project_sha256=None if picker else bridge.digest(self.project),
                         root=self.root, process_id=45, native_thread_id=46, creation_filetime=100,
                         editor_image_sha256="a"*64)
         if request.get("capability_only"):
@@ -153,6 +156,8 @@ class FixtureQueue:
                           compiled_kinds=[pro.PLAN, pro.IMPORT, "device-tree-flush", "data-flush",
                                           "root-flush", pro.ROOT85])
         elif op == bridge.INSPECT:
+            if picker:
+                identity.update(catalog_only=True, features=["device-catalog"])
             rows = [dict(action, before=self.before(action)) for action in actions]
             result = dict(identity, inspection_completed=True, write_attempted=False,
                           all_requested_features_available=True, unsupported_actions=[], partial_inspection=False,
@@ -203,11 +208,114 @@ class SyncTests(unittest.TestCase):
 
     def invoke(self, *extra, success=True):
         stream = io.StringIO()
-        with patch.object(bridge, "configure", return_value=self.queue), contextlib.redirect_stdout(stream):
+        self.queue.include_status = True
+        with patch.object(bridge, "configure", return_value=self.queue), contextlib.redirect_stdout(stream), \
+                patch.object(pro, "_disk_status", return_value=({7: ("状态", b"status")}, {"1": ()}),
+                             side_effect=getattr(self, "disk_reads", None)):
             code = online.main(self.args + list(extra))
         report = json.loads(stream.getvalue())
         self.assertEqual((code, report["ok"]), (0, True) if success else (1, False), report)
         return report
+
+    def test_device_picker_never_hashes_a_locked_source_or_grants_an_edit(self):
+        self.output.mkdir()
+        args = SimpleNamespace(connection=None, scope_config=str(self.scope), scope_sha256=None, timeout=60,
+                               catalog_only=True)
+        real_digest = bridge.digest
+        def locked(path):
+            if Path(path) == self.project:
+                raise PermissionError("sharing violation")
+            return real_digest(path)
+        with patch.object(bridge, "configure", return_value=self.queue), patch.object(bridge, "digest", locked):
+            report = {}
+            client = bridge.ProBridge(args, self.project, self.output, report)
+            row, = client.inspect("picker", [pro.selector("device-catalog", module_id=1)], clean=False)
+            self.assertFalse(row["write_attempted"])
+            self.assertIsNone(client.expected_sha)
+            self.assertEqual(report["editor"]["process_id"], 45)
+            self.assertEqual(report["editor"]["creation_filetime"], 100)
+            for op, spec in ((bridge.EDIT, None), (bridge.REOPEN, None),
+                             (bridge.INSPECT, {"actions": [pro.selector("data-catalog", module_id=2)]})):
+                with self.assertRaisesRegex(ValueError, "fingerprintless"):
+                    client.submit("forbidden", op, specification=spec)
+            self.assertEqual(self.queue.calls, ["device-catalog"])
+            args.catalog_only = False
+            with self.assertRaises(PermissionError):
+                bridge.ProBridge(args, self.project, self.output, {})
+
+    def test_locked_hardlink_picker_requires_correlated_native_file_identity(self):
+        alias = self.root / "alternate.MCP"
+        alias.hardlink_to(self.project)
+        self.output.mkdir()
+        args = SimpleNamespace(connection=None, scope_config=str(self.scope), scope_sha256=None,
+                               timeout=60, catalog_only=True)
+        def deny_source(method):
+            def guarded(path, *args, **kwargs):
+                if path in (alias, self.project):
+                    raise AssertionError("Source opened during locked directory lookup")
+                return method(path, *args, **kwargs)
+            return guarded
+        proof = dict(catalog_same_file=True, catalog_requested_project=str(self.project))
+        with patch.object(bridge, "configure", return_value=self.queue), \
+                patch.object(Path, "open", deny_source(Path.open)), \
+                patch.object(Path, "resolve", deny_source(Path.resolve)):
+            for n, evidence in enumerate((proof, {}, dict(proof, other_project=True),
+                                          dict(proof, catalog_requested_project=str(alias)),
+                                          dict(proof, write_attempted=True), dict(proof, catalog_same_file=1))):
+                self.queue.change = lambda kind, reply: reply.update(actual_project=str(alias), **evidence)
+                client = bridge.ProBridge(args, self.project, self.output, {})
+                action = pro.selector("device-catalog", module_id=1)
+                if not n:
+                    result, = client.inspect("locked", [action], clean=False)
+                    self.assertEqual(result["devices"][0]["name"], "设备0")
+                    self.assertIsNone(client.expected_sha)
+                    with self.assertRaisesRegex(ValueError, "fingerprintless"):
+                        client.submit("invalid", bridge.EDIT)
+                else:
+                    with self.subTest(n=n), self.assertRaises(ValueError):
+                        client.inspect("invalid" + str(n), [action], clean=False)
+        self.assertEqual(self.queue.calls, ["device-catalog"] * 6)
+
+    def test_pro_both_explicit_inputs_block_preview_and_cache_mismatch_before_bridge(self):
+        path = self.root / "selected.json"
+        self.args.remove("--import-all")
+        row = dict(container_kind="plc_tag_table", gvl="Table", symbol_parts=["X"])
+        for option in ("--tags-file", "--tags-manifest"):
+            for fields in (dict(capture=dict(preview_only=True)), dict(complete=False),
+                           dict(provenance=dict(aglink_cache_sha256="0"*64))):
+                with self.subTest(option=option, fields=fields):
+                    path.write_text(json.dumps(dict(tags=[row], **fields)), "utf-8")
+                    report = self.invoke(option, str(path), success=False)
+                    self.assertTrue(report["errors"])
+                    self.assertFalse(self.queue.calls)
+                    self.assertEqual(self.project.read_bytes(), b"fixture project")
+
+    def test_pro_symbol_selection_never_publishes_native_rw_for_read_only_manifest(self):
+        self._reject_published_rw("Table")
+
+    def test_localized_table_selection_preserves_writable_denial_on_second_plan(self):
+        self._reject_published_rw("历史表")
+
+    def _reject_published_rw(self, table):
+        self.args.remove("--import-all")
+        path = self.root / "selected.json"
+        row = dict(container_kind="plc_tag_table", gvl="Table", symbol_parts=["X"], mcgs_kind=2,
+                   external_flags=dict(ExternalAccessible=True, ExternalVisible=True, ExternalWritable=False))
+        path.write_text(json.dumps(dict(tags=[row], plc=dict(name="CPU", device_name="Line-A"))), "utf-8")
+
+        def reply(kind, data):
+            if kind == pro.PLAN:
+                plan = data["action_preimages"][0]["before"]
+                plan.update(root_aliases={"CPU": "PLC"}, live_project_key="CPU", selected_project_keys=["CPU"])
+                plan["channels"][0].update(tag=f"PLC.Tags.{table}.X", rw_dir=2)
+
+        self.queue.change = reply
+        report = self.invoke("--tags-file", str(path), "--tia-plc", "Line-A",
+                             "--s7plus-direction-policy", "native", success=False)
+        self.assertEqual(self.queue.calls.count(pro.PLAN), 2, report)
+        self.assertIn("direction", report["errors"][0])
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+        self.assertEqual(self.project.read_bytes(), b"fixture project")
 
     def test_auto_family_dry_run_and_cache_out(self):
         output = self.root / "out.aglink"
@@ -478,6 +586,83 @@ class SyncTests(unittest.TestCase):
                 self.cache.write_bytes(b"drift")
         self.queue.change = change
         self.invoke(success=False)
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+
+    def test_first_import_all_alias_collision_cannot_disappear_in_second_plan(self):
+        def change(kind, reply):
+            if kind == pro.PLAN and self.queue.calls.count(kind) == 1:
+                plan = reply["action_preimages"][0]["before"]
+                plan.update(root_aliases={"CPU": "PLC"}, requested_count=2,
+                            naming_conflicts=[dict(tag="PLC.Blocks.DB.A_B", alias="A_B")])
+                plan["channels"][0].update(tag="PLC.Blocks.DB.A-B", var_name="A_B", project_key="CPU")
+        self.queue.change = change
+        report = self.invoke("--tia-plc", "CPU", success=False)
+        evidence = report["stages"]["initial_selection"]
+        self.assertIs(evidence["request"]["import_all"], True)
+        self.assertEqual(evidence["cpu"], "CPU")
+        self.assertEqual(evidence["naming_conflicts"][0]["tag"], "PLC.Blocks.DB.A_B")
+        self.assertEqual((evidence["requested_count"], evidence["selected_count"]), (2, 1))
+        self.assertEqual(self.queue.calls.count(pro.PLAN), 1)
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+
+    def test_omitted_first_plan_row_rejected_even_without_conflict_list(self):
+        def change(kind, reply):
+            if kind == pro.PLAN:
+                reply["action_preimages"][0]["before"]["requested_count"] = 2
+        self.queue.change = change
+        report = self.invoke(success=False)
+        self.assertIn("requested_count", report["errors"][0])
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+
+    def test_missing_original_count_cannot_authorize_full_import(self):
+        def change(kind, reply):
+            if kind == pro.PLAN:
+                reply["action_preimages"][0]["before"].pop("requested_count")
+        self.queue.change = change
+        report = self.invoke(success=False)
+        self.assertIn("requested_count", report["errors"][0])
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+
+    def test_second_plan_cannot_omit_a_requested_leaf_after_clean_first_plan(self):
+        def change(kind, reply):
+            if kind == pro.PLAN:
+                plan = reply["action_preimages"][0]["before"]
+                plan.update(root_aliases={"CPU": "PLC"}, selected_project_keys=["CPU"], live_project_key="CPU")
+                row = plan["channels"][0]
+                row.update(project_key="CPU")
+                if self.queue.calls.count(kind) == 1:
+                    plan["channels"].append(dict(row, tag="PLC.Tags.B", var_name="B"))
+                    plan.update(selected_count=2, requested_count=2, planned_channels_added=2, planned_variables_created=2)
+        self.queue.change = change
+        report = self.invoke("--tia-plc", "CPU", success=False)
+        self.assertEqual(report["stages"]["initial_selection"]["requested_count"], 2)
+        self.assertEqual(self.queue.calls.count(pro.PLAN), 2)
+        self.assertIn("omitted explicitly selected tags", report["errors"][0])
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+
+    def test_disk_live_status_mismatch_blocks_even_empty_device_preparation(self):
+        self.disk_reads = [({8: ("状态", b"status")}, {"1": (), "2": ()})]
+        result = self.invoke("--prepare-empty-g2", str(self.project), success=False)
+        self.assertIn("Saved and live Pro status bindings differ", result["errors"][0])
+        self.assertNotIn("device-tree-flush", self.queue.calls)
+        self.assertNotIn(pro.IMPORT, self.queue.calls)
+
+    def test_saved_window_status_drift_stops_before_root85(self):
+        self.disk_reads = [({7: ("状态", b"before")}, {"1": (), "2": ()}),
+                           ({7: ("状态", b"after")}, {"1": (), "2": ()})]
+        report = self.invoke(success=False)
+        self.assertIn("protected objects changed", report["errors"][0])
+        self.assertEqual(self.queue.calls.count("device-tree-flush"), 1)
+        self.assertNotIn(pro.ROOT85, self.queue.calls)
+
+    def test_standalone_without_bundled_reader_preserves_preview_only(self):
+        self.disk_reads = ImportError("no reader")
+        report = self.invoke("--dry-run")
+        self.assertFalse(report["stages"]["plan"]["apply_available"])
+        self.output = self.root / "write"
+        self.args[self.args.index("--out-dir") + 1] = str(self.output)
+        report = self.invoke(success=False)
+        self.assertIn("all windows", report["errors"][0])
         self.assertNotIn(pro.IMPORT, self.queue.calls)
 
     def test_conflicting_plan(self):

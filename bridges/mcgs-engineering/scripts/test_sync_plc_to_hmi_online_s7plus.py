@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -219,7 +220,7 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.assertTrue(report["stages"]["before_save_readback_verify"]["readback_ok"])
         self.assertTrue(report["stages"]["readback_verify"]["readback_ok"])
 
-    def test_g2_requires_explicit_native_acceptance_for_legacy_read_only_selection(self):
+    def test_native_direction_must_preserve_explicit_read_only_selection(self):
         self.configure_g2_direction()
         self.bridge.rows = self.bridge.rows[:1]
         self.bridge.after = self.bridge.after[:2]
@@ -233,11 +234,12 @@ class S7PlusOnlineTests(unittest.TestCase):
 
         self.bridge.calls.clear()
         status, report = self.invoke("--tags-file", str(tags), "--s7plus-direction-policy", "native")
-        self.assertEqual(status, 0, report)
-        self.assertEqual(report["stages"]["direction_policy"]["selectors_using_native_direction"], 1)
+        self.assertEqual(status, 1, report)
+        self.assertIn("changed the requested read/write direction", report["errors"][0])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
         for op, payload, _ in self.bridge.calls:
             if op in online.S7PLUS_OPS:
-                self.assertEqual(payload["tags"], [{"tag": NEW, "var_name": "炉准备"}])
+                self.assertEqual(payload["tags"], [{"tag": NEW, "var_name": "炉准备", "rw_dir": 0}])
 
     def test_g2_gate_requires_a_verified_native_plan_and_rejects_direction_drift(self):
         self.configure_g2_direction()
@@ -395,6 +397,17 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.bridge.rows[1]["rw_dir"] = 0
         self.bridge.after[0]["rw_dir"], self.bridge.after[1]["rw_dir"] = 2, 0
         return tags, previous
+
+    def test_final_l_resume_refuses_failed_publication_release_in_original_plan(self):
+        tags, previous = self.recovery_setup()
+        path = previous.parent / "04_device_s7plus_plan.json"
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        online.write_json(path, dict(plan, publish_cache_release_error="busy"))
+        status, report = self.invoke("--tags-file", str(tags), "--resume-report", str(previous))
+        self.assertEqual(status, 1, report)
+        self.assertIn("release publication resources", report["errors"][0])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+        self.assertFalse(self.bridge.save_seen)
 
     def test_resumes_only_proven_first_batch_and_preserves_partial_variable_ids(self):
         tags, previous = self.recovery_setup()
@@ -609,6 +622,65 @@ class S7PlusOnlineTests(unittest.TestCase):
                     self.assertIn("F4", report["errors"][0])
                     self.assertNotIn("project-save", self.operations)
 
+    def test_final_l_failed_plan_release_stops_before_import_compile_or_save(self):
+        for change in (dict(publish_cache_release_error="busy"), dict(publish_detached_release_error="busy"),
+                       dict(publish_disposition="prepared", publish_detached_released=False)):
+            with self.subTest(change=change):
+                self.bridge = FakeStu()
+                self.out = self.root / next(iter(change))
+                self.bridge.plan_changes.update(change)
+                status, report = self.invoke("--import-all")
+                self.assertNotEqual(status, 0)
+                self.assertIn("release publication resources", str(report))
+                self.assertEqual(self.operations[-1], online.DEVICE_S7PLUS_PLAN_COMMAND)
+                self.assertFalse(self.bridge.apply_seen or self.bridge.save_seen)
+
+    def test_f3_m_root_pinned_through_plan_import_before_save_and_saved_catalog(self):
+        self.bridge.ambiguous_device = True
+        self.bridge.target_changes.update(full_path=[DEVICE])
+        self.bridge.plan_changes.update(device=DEVICE, full_path=[DEVICE])
+        self.bridge.applied_changes.update(device=DEVICE, full_path=[DEVICE])
+        call = self.bridge.call
+
+        def wire(op, *args, **kwargs):
+            receipt = call(op, *args, **kwargs)
+            if op == "device-catalog":
+                receipt["devices"][1].update(full_path=["COM2", DEVICE],
+                                              ui_path=receipt["devices"][0]["ui_path"])
+            return receipt
+
+        self.bridge.call = wire
+        status, report = self.invoke("--import-all", "--device", DEVICE, "--stu-device-path", json.dumps([DEVICE]))
+        self.assertEqual(status, 0, report)
+        self.assertEqual(self.operations.count("device-catalog"), 3)
+        self.assertEqual([opts["full_path"] for op, opts, _ in self.bridge.calls
+                          if op in (online.DEVICE_S7PLUS_PLAN_COMMAND, online.DEVICE_S7PLUS_IMPORT_COMMAND)],
+                         [[DEVICE], [DEVICE]])
+        self.assertTrue(report["stages"]["before_save_readback_verify"]["readback_ok"])
+        self.assertTrue(report["stages"]["readback_verify"]["readback_ok"])
+
+    def test_f3_m_mismatched_plan_stops_before_import(self):
+        self.bridge.target_changes.update(full_path=[DEVICE])
+        self.bridge.plan_changes.update(device=DEVICE, full_path=["COM2", DEVICE])
+        status, report = self.invoke("--import-all", "--device", DEVICE, "--stu-device-path", json.dumps([DEVICE]))
+        self.assertNotEqual(status, 0)
+        self.assertIn("different Stu device path", str(report))
+        self.assertFalse(self.bridge.apply_seen or self.bridge.save_seen)
+
+    def test_f3_m_root_and_nested_names_need_distinct_segmented_paths(self):
+        def device(path):
+            return dict(name=path[-1], full_path=path, ui_path="Family_S7+.V2.ui",
+                        is_tag_device=True, channels=[], channel_count=0, bound_channel_count=0)
+        root, child, literal = map(device, (["PLC"], ["COM2", "PLC"], ["COM2/PLC"]))
+        catalog = dict(devices=[child, root, literal], device_count=3, total_device_count=3)
+        for target in catalog["devices"]:
+            path = target["full_path"]
+            with self.subTest(path=path):
+                self.assertEqual(online.s7plus_device_catalog(catalog, "/".join(path), path),
+                                 (target, [r for r in catalog["devices"] if r != target]))
+        with self.assertRaises(RuntimeError):
+            online.s7plus_device_catalog(catalog, "PLC", ["COM1", "PLC"])
+
     def test_full_path_disambiguates_native_leaf_and_preserves_sibling(self):
         def row(bus):
             return dict(name="-Unit", full_path=[bus, "-Unit"], ui_path="Family_S7+.V2.ui",
@@ -646,23 +718,123 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.assertTrue(report["ap21_alias_staged"])
         self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
 
+    def test_both_explicit_inputs_reject_preview_wrong_cache_and_mixed_rows_before_stu(self):
+        path = self.root / "selection.json"
+        row = dict(container_kind="plc_tag_table", gvl="T", symbol_parts=["X"], plc_tag=NEW)
+        for option in ("--tags-file", "--tags-manifest"):
+            for document in (dict(tags=[row], capture=dict(preview_only=True)),
+                             dict(tags=[row], capture=dict(complete=False)),
+                             dict(tags=[row], plc=dict(name="CPU", capture=dict(preview_only=True))),
+                             dict(tags=[], provenance=dict(aglink_cache_sha256="0"*64)),
+                             dict(tags=[row], provenance=dict(aglink_cache_sha256="0"*64)),
+                             dict(tags=[row, SECOND]), [dict(tag=NEW, external_flags=dict(ExternalWritable=False))]):
+                with self.subTest(option=option, document=document):
+                    path.write_text(json.dumps(document), "utf-8")
+                    code, report = self.invoke(option, str(path))
+                    self.assertEqual(code, 1, report)
+                    self.assertFalse(self.operations)
+        path.write_text(json.dumps([NEW]), "utf-8")
+        code, report = self.invoke("--tags-file", str(path), "--tags-manifest", str(path))
+        self.assertEqual(code, 1, report)
+        self.assertFalse(self.operations)
+        self.assertEqual(self.project.read_bytes(), b"isolated target")
+
+    def test_denied_duplicate_cannot_be_filtered_out_to_grant_an_explicit_symbol(self):
+        path = self.root / "conflict.json"
+        self.bridge.rows = [dict(plan_row("PLC.Tags.Table.X", "X"), rw_dir=2)]
+        self.bridge.plan_changes = dict(root_aliases={"CPU": "PLC"}, live_project_key="CPU")
+        rows = [dict(container_kind="plc_tag_table", gvl="Table", symbol_parts=["X"],
+                     external_flags=dict(ExternalAccessible=grant, ExternalWritable=True)) for grant in (False, True)]
+        path.write_text(json.dumps(dict(tags=rows)), "utf-8")
+        code, report = self.invoke("--tags-file", str(path), "--dry-run")
+        self.assertEqual(code, 1, report)
+        self.assertIn("ambiguous", report["errors"][0])
+        self.assertEqual(self.operations.count(online.DEVICE_S7PLUS_PLAN_COMMAND), 1)
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+
+    def test_station_selection_keeps_manifest_denial_through_second_stu_plan(self):
+        path = self.root / "symbols.json"
+        tag = "PLC.Tags.Table.X"
+        self.bridge.rows = [dict(plan_row(tag, "X"), rw_dir=2)]
+        self.bridge.plan_changes = dict(root_aliases={"Line-A/CPU_1": "PLC"}, live_project_key="Line-A/CPU_1")
+        row = dict(container_kind="plc_tag_table", gvl="Table", symbol_parts=["X"], mcgs_kind=1,
+                   external_flags=dict(ExternalAccessible=True, ExternalVisible=True, ExternalWritable=True),
+                   external_flag_evidence={"ExternalWritable": [["Table", False], ["X", True]]})
+        path.write_text(json.dumps(dict(plc=dict(name="CPU_1", device_name="Line-A"), tags=[row],
+                                        provenance=dict(aglink_cache_sha256=CACHE_SHA))), "utf-8")
+        code, report = self.invoke("--tags-manifest", str(path), "--tia-plc", "Line-A")
+        self.assertEqual(code, 1, report)
+        self.assertIn("changed the requested read/write direction", report["errors"][0])
+        plans = [opts for op, opts, _ in self.bridge.calls if op == online.DEVICE_S7PLUS_PLAN_COMMAND]
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[-1]["tags"][0]["rw_dir"], 0)
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+        self.assertEqual(self.project.read_bytes(), b"isolated target")
+        self.bridge.rows[0]["rw_dir"] = 0
+        code, report = self.invoke("--tags-file", str(path), "--tia-plc", "CPU_1", "--dry-run")
+        self.assertEqual(code, 0, report)
+
+    def test_manifest_cpu_mismatch_precedes_tag_filter_and_never_rewrites_selection(self):
+        row = dict(plan_row("PLC.Tags.Table.X", "X"), project_key="CPU-A", rw_dir=2)
+        plan = dict(root_aliases={"CPU-A": "PLC", "CPU-B": "Peer"}, channels=[row])
+        args = SimpleNamespace(tia_plc="CPU-B", var_prefix="", reuse_existing_obj=False,
+                               _symbol_selection=[dict(container_kind="plc_tag_table", gvl="Table", symbol_parts=["X"])])
+        for options in (dict(import_all=True, bind_variables=True),
+                        dict(import_all=False, bind_variables=True, tags=[dict(tag="Peer.Tags.Table.X")])):
+            source, importing = dict(manifest_cpu="CPU-A"), {}
+            before = copy.deepcopy(options)
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Manifest CPU"):
+                online.narrow_plan(plan, args, source, options, importing, {})
+            self.assertEqual((source, options, importing), (dict(manifest_cpu="CPU-A"), before, {}))
+        with self.assertRaisesRegex(ValueError, "Manifest CPU"):
+            online.requested_root({"CPU": "PLC"}, "Line-B/CPU", "Line-A/CPU")
+        self.assertEqual(online.requested_root({"CPU": "PLC"}, "line-a", "Line-A/CPU"), "CPU")
+
+    def test_online_short_cpu_requires_unique_real_root_and_never_uses_alias(self):
+        self.assertEqual(online.requested_root({"Line-A/CPU": "PLC"}, "cpu"), "Line-A/CPU")
+        self.assertEqual(online.requested_root({"CPU": "PLC"}, "Line-A/CPU"), "CPU")
+        for roots, cpu in (({"Line-A/CPU": "PLC", "Line-B/CPU": "Peer"}, "CPU"),
+                           ({"B": "A"}, "A"), ({"Line-B/CPU": "A"}, "Line-A/CPU")):
+            with self.subTest(roots=roots), self.assertRaises(ValueError):
+                online.requested_root(roots, cpu)
+
     def test_standard_metadata_selection_uses_actual_group_alias_and_indices(self):
         manifest = self.root / "plc_tags_manifest.json"
         symbol = "Cell.二.blocks.Folder.Tank.Level[-1]"
         manifest.write_text(json.dumps({
             "schema": "mcgs-plc-tags/v1", "plc": {"name": "cell-2"}, "generated": True,
+            "provenance": {"aglink_cache_sha256": CACHE_SHA},
             "tags": [{"container_kind": "array_db", "symbol_parts": ["Tank", "Level", [-1]],
+                      "folder_path": ["Folder"], "gvl": "Tank", "db_number": 17,
                       "plc_tag": "Tank.Level[-1]", "hmi_name": "温度", "mcgs_kind": 2}],
         }), encoding="utf-8")
         self.bridge.rows = [plan_row(symbol, "温度", kind=2)]
         self.bridge.plan_changes = {"root_aliases": {"Cell-2": "Cell.二"}, "live_project_key": "Cell-2"}
         code, report = self.invoke("--dry-run", "--tags-manifest", str(manifest))
+        self.assertEqual(code, 1, report)
+        self.assertIn("Write-only symbol lacks explicit TIA permission", report["errors"][0])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["tags"][0]["external_flags"] = {"ExternalAccessible": True, "ExternalWritable": True}
+        manifest.write_text(json.dumps(dict(data, provenance={})), encoding="utf-8")
+        code, report = self.invoke("--dry-run", "--tags-manifest", str(manifest))
+        self.assertEqual(code, 1, report)
+        self.assertIn("Write-only symbol lacks explicit TIA permission", report["errors"][0])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        code, report = self.invoke("--dry-run", "--tags-manifest", str(manifest))
         self.assertEqual(code, 0, report)
         self.assertEqual(self.bridge.calls[-1][1]["tags"], [{"tag": symbol, "var_name": "温度", "rw_dir": 1}])
         self.bridge.rows.append(plan_row(symbol.replace("Folder", "Alt"), "候选", kind=2))
-        code, report = self.invoke("--tags-manifest", str(manifest))
+        code, report = self.invoke("--dry-run", "--tags-manifest", str(manifest))
+        # The mock deliberately echoes the entire catalog even on the second, filtered plan.
         self.assertEqual(code, 1, report)
-        self.assertIn("ambiguous", report["errors"][0])
+        self.assertIn("unselected tag", report["errors"][0])
+        self.assertEqual([item["tag"] for item in self.bridge.calls[-1][1]["tags"]], [symbol])
+        self.bridge.rows.pop(0)
+        code, report = self.invoke("--dry-run", "--tags-manifest", str(manifest))
+        self.assertEqual(code, 1, report)
+        self.assertIn("Missing or ambiguous native S7Plus symbol", report["errors"][0])
         self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
 
     def test_empty_selection_has_no_native_side_effects(self):

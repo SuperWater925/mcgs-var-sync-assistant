@@ -214,7 +214,8 @@ raise SystemExit(code)
 """ % str(IFA / "plcopen.xml"))
             return subprocess.run(command, **kwargs)
 
-        adapter = InovanceIfaAdapter(cache_root=self.work / "cache", ifa_tool=self.work / "never-launched.exe",
+        from tests.test_ifa_sources import synthetic_ifa_tool
+        adapter = InovanceIfaAdapter(cache_root=self.work / "cache", ifa_tool=synthetic_ifa_tool(self, self.work),
                                      runner=isolated_export)
         binding = BindingConfig(plc_platform="inovance_ifa", plc_filter={"ifa_mode": "openapi"})
         tags = by_path(adapter.collect(binding))

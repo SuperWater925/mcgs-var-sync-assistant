@@ -17,46 +17,52 @@ internal sealed class ReviewRow : INotifyPropertyChanged
     public static string ReferenceWarning(int count) => $"{Usage(count)}，{ForceNotice}";
     internal static string DefaultRenameMode(DiffItem diff) => diff.AliasLocked ? Keep : Cascade;
 
-    // Legacy references identify the device leaf below a localized window and optional parents.
     internal static SyncPlan ForDevice(SyncPlan plan, string? device, string[]? fullPath = null)
     {
-        static string? DevicePath(string location)
+        static bool SingleDevice(string location, string name)
         {
             if (location.StartsWith("MCGS.", StringComparison.OrdinalIgnoreCase)) location = location[5..];
             int separator = location.IndexOf('.');
-            if (separator <= 0) return null;
-            var window = location[..separator].Replace(" ", "").Replace("_", "").ToLowerInvariant();
-            return window is "设备窗口" or "設備窗口" or "devicewindow" or "devices" or "device"
-                ? location[(separator + 1)..] : null;
+            return separator > 0 && DiffItem.IsDeviceWindow(location[..separator]) && !name.Contains('.') &&
+                location[(separator + 1)..].Equals(name, StringComparison.OrdinalIgnoreCase);
         }
-        var target = fullPath is { Length: > 0 } ? string.Join(".", fullPath) : null;
-        if (target == null && !string.IsNullOrWhiteSpace(device))
-        {
-            // A legacy leaf name can identify a nested child only when no other
-            // parent in the plan has a child with that same name.
-            var suffix = "." + device;
-            var candidates = plan.Items.SelectMany(row => row.RawHmiReferences ?? row.HmiReferences ?? [])
-                .Select(DevicePath).Where(path => path != null && (path.Equals(device, StringComparison.OrdinalIgnoreCase) ||
-                    path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)))
-                .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
-            if (candidates.Length == 1) target = candidates[0];
-        }
-        bool Own(string path) => target != null && target.Equals(DevicePath(path), StringComparison.OrdinalIgnoreCase);
+        // A legacy separator may be part of either name. Only a single undotted
+        // top-level name can be identified without structured reference segments.
+        var target = fullPath is { Length: > 0 } && !fullPath.Any(string.IsNullOrWhiteSpace) &&
+            string.Equals(fullPath[^1], device, StringComparison.OrdinalIgnoreCase) ? fullPath : null;
         DiffItem[]? changed = null;
         for (int index = 0; index < plan.Items.Length; ++index)
         {
             var source = plan.Items[index];
-            var raw = source.RawHmiReferences ?? source.HmiReferences;
+            var previous = source.FilteredReferences;
+            var raw = previous?.All ?? source.HmiReferences;
             if (raw == null) continue;
-            bool found = raw.Any(Own);
-            if (!found && source.RawHmiReferences == null) continue;
-            var business = found ? raw.Where(path => !Own(path)).ToArray() : raw;
-            if (found && source.RawHmiReferences != null && source.HmiReferences != null &&
-                source.HmiReferences.SequenceEqual(business, StringComparer.Ordinal)) continue;
+            var paths = source.ReferenceDevicePaths;
+            bool[]? own = null;
+            if (target != null && (paths == null || paths.Length == raw.Length))
+            {
+                for (int i = 0; i < raw.Length; ++i)
+                {
+                    bool match = paths?[i] is { } segments
+                        ? target.SequenceEqual(segments, StringComparer.OrdinalIgnoreCase)
+                        : target.Length == 1 && SingleDevice(raw[i], target[0]);
+                    if (match) (own ??= new bool[raw.Length])[i] = true;
+                }
+            }
+            if (own.AsSpan().SequenceEqual(previous?.Own)) continue;
             changed ??= (DiffItem[])plan.Items.Clone();
-            changed[index] = source with { HmiReferences = business, RawHmiReferences = found ? raw : null };
+            changed[index] = source with
+            {
+                HmiReferences = own == null ? raw : raw.Where((_, i) => !own[i]).ToArray(),
+                FilteredReferences = own == null ? null : (raw, own)
+            };
         }
-        return changed == null ? plan : Display.WithItems(plan, changed);
+        if (changed != null) return Display.WithItems(plan, changed);
+        // Legacy engines can count a referenced DELETE as automatic even when
+        // no location could be filtered. Do not carry that count into review.
+        if (plan.Summary.AutoApplyCount == 0 || !plan.Items.Any(i => i.HmiReferences is { Length: > 0 })) return plan;
+        var reviewed = Display.WithItems(plan, plan.Items);
+        return reviewed.Summary.AutoApplyCount < plan.Summary.AutoApplyCount ? reviewed : plan;
     }
 
     private readonly DiffItem item;
@@ -67,8 +73,8 @@ internal sealed class ReviewRow : INotifyPropertyChanged
     public ReviewRow(DiffItem item, bool canApply, bool policyB, string? mode = null)
     {
         this.item = item;
-        if (item.RawHmiReferences is { } original)
-            OwnDevicePath = original.Except(item.HmiReferences ?? [], StringComparer.Ordinal).FirstOrDefault();
+        if (item.FilteredReferences is { } original)
+            OwnDevicePath = original.All[Array.IndexOf(original.Own, true)];
         _renameMode = DefaultRenameMode(item);
         var reason = Display.ReviewReason(item.Reason);
         _nameIssue = NamingIssue(item, reason);
@@ -77,15 +83,15 @@ internal sealed class ReviewRow : INotifyPropertyChanged
         BlockReason = Blocked ? Display.Friendly(blocked) : "";
         ChangeReason = reason.Length == 0 ? "" : Display.Friendly(reason);
         Available = canApply && !Blocked;
-        // An explicit empty list supersedes legacy review flags. Missing reference
-        // data may inherit auto_apply only for actions supported by older engines.
-        Safe = !Blocked && !policyB && !(Rename && item.AliasLocked) &&
+        // Old plans may omit blocked. An empty scan or auto_apply cannot override review_only.
+        Safe = !Blocked && !ReviewOnly && !policyB && !(Rename && item.AliasLocked) &&
             (item.HmiReferences is { Length: 0 } ||
              (item.HmiReferences is null && item.ExecutionTier == "auto_apply" &&
               item.Action is "ADD" or "UPDATE_METADATA" or "UPDATE_ACCESS"));
         _selected = Available && Safe;
     }
     public DiffItem Item => item;
+    private bool ReviewOnly => string.Equals(item.CleanupMode, "review_only", StringComparison.OrdinalIgnoreCase);
     public bool Rename => item.Action == "RENAME_CANDIDATE";
     public bool Orphan => item.Action == Display.OrphanAction;
     public bool Cleanup => Display.IsCleanup(item.Action);
@@ -123,9 +129,9 @@ internal sealed class ReviewRow : INotifyPropertyChanged
             return string.IsNullOrWhiteSpace(reason) ? "服务报告此项无法写入，请核对变更详情。" : reason;
         return "";
     }
-    public string[] ReferenceLines => (item.RawHmiReferences ?? item.HmiReferences)?
+    public string[] ReferenceLines => (item.FilteredReferences?.All ?? item.HmiReferences)?
         .Select((reference, index) => $"{index + 1}.  {Display.ReferenceLocation(reference)}" +
-            (OwnDeviceBinding && !(item.HmiReferences ?? []).Contains(reference) ? "（本设备连接）" : "")).ToArray() ?? [];
+            (item.FilteredReferences?.Own[index] == true ? "（本设备连接）" : "")).ToArray() ?? [];
     public bool Available { get; }
     public bool Safe { get; }
     public bool ReviewAdd => item.Action == "ADD" && !Safe;
@@ -170,13 +176,13 @@ internal sealed class ReviewRow : INotifyPropertyChanged
     private static readonly KeyValuePair<string, string>[] KeepOnly = [new(Keep, KeepLabel)];
     private static readonly KeyValuePair<string, string>[] Strategies = [new(Cascade, CascadeLabel), new(Keep, KeepLabel)];
     public KeyValuePair<string, string>[] Modes => item.AliasLocked ? KeepOnly : Strategies;
-    public string Path => Orphan ? (DeleteBoth ? "未找到对应的 PLC 变量" : "未连接 PLC 通道")
+    public string Path => Orphan ? (Unlinked ? "未连接 PLC 通道" : "未找到对应的 PLC 变量")
         : Rename ? $"{item.OldSymbolicPath} → {item.SymbolicPath}" : item.SymbolicPath;
     public string ChangeReason { get; }
     public bool ShowBlockReason => Blocked && !NamingConflict && BlockReason != ChangeReason;
     public string Reason => NamingConflict ? $"变量名冲突 · {BlockReason}"
         : Rename ? Join($"改名可能性 {item.Confidence:P0}", ChangeReason)
-        : Cleanup ? Join(Display.CleanupDescription, ChangeReason)
+        : Cleanup ? Join(CleanupSummary, ChangeReason)
         : ReviewAdd && Available ? Join("需手动选择", ChangeReason) : ChangeReason;
     public string Alias => item.AliasLocked ? "名称已锁定" : "名称未锁定";
     internal static string? Access(string? value) => value switch
@@ -187,7 +193,7 @@ internal sealed class ReviewRow : INotifyPropertyChanged
     public string Type => item.Action == "UPDATE_ACCESS" && item.OldAccess != null
         ? AccessChange : Change(item.OldType, item.NewType);
     public string Comment => Change(item.OldComment, item.NewComment);
-    public string Impact => item.HmiReferences switch
+    internal string ReferenceImpact => item.HmiReferences switch
     {
         { Length: > 0 } refs => (Available ? ReferenceWarning(refs.Length) : Usage(refs.Length)) +
             " · " + string.Join("、", refs.Select(Display.ReferenceLocation)),
@@ -196,6 +202,24 @@ internal sealed class ReviewRow : INotifyPropertyChanged
         { Length: 0 } => "画面未用到",
         _ => NeedsCheck ? "未提供画面使用情况" : "—"
     };
+    public string Impact => Join(ReferenceImpact, ChannelSummary);
+
+    // The engine may supply only the approved paths. Neither list proves the other.
+    private bool HasChannelInfo => item.BoundChannels != null || item.ApprovedChannelPaths != null;
+    internal string BoundChannelText => item.BoundChannels switch
+    {
+        null => Cleanup || HasChannelInfo ? "未提供通道清单" : "",
+        [] => "无关联通道",
+        var paths => string.Join("、", paths)
+    };
+    internal string ApprovedChannelText => item.ApprovedChannelPaths switch
+    {
+        null => Cleanup || HasChannelInfo ? "未提供获批路径" : "",
+        [] => "无获批路径",
+        var paths => string.Join("、", paths)
+    };
+    public string ChannelSummary => HasChannelInfo
+        ? $"全部关联通道 {BoundChannelText} · 获批通道路径 {ApprovedChannelText}" : "";
     public string ActionName => item.Action switch
     {
         "ADD" => "新增", "UPDATE_METADATA" => "修改注释", "UPDATE_ACCESS" => "修改读写权限",
@@ -209,9 +233,22 @@ internal sealed class ReviewRow : INotifyPropertyChanged
         "UPDATE_ACCESS" => "改权限",
         _ => ActionName
     };
-    private bool DeleteBoth => Cleanup && (OwnDeviceBinding || item.BoundChannels is { Length: > 0 } ||
-        item.CleanupMode == "delete_channel_and_variable");
-    private string CleanupSummary => DeleteBoth ? Display.CleanupDescription : "删除触摸屏变量";
+    private bool Unlinked => item.CleanupMode == "delete_variable" && !OwnDeviceBinding &&
+        item.BoundChannels is not { Length: > 0 } && item.ApprovedChannelPaths is not { Length: > 0 };
+
+    // A binding identifies a possible impact, never permission to remove a channel.
+    // Earlier plans can explicitly specify joint deletion without enumerating paths.
+    internal string CleanupSummary => item.CleanupMode switch
+    {
+        _ when Blocked => "已拦截，不能同步",
+        _ when ReviewOnly => "仅供审阅，请核对清理范围",
+        "delete_variable" when item.ApprovedChannelPaths is { Length: > 0 } => "清理方式与获批路径不一致，请重新对比",
+        "delete_variable" => "仅删除触摸屏变量",
+        _ when item.ApprovedChannelPaths is [] => "无获批通道，请核对清理范围",
+        _ when item.ApprovedChannelPaths is { Length: > 0 } => "同时删除获批通道和触摸屏变量",
+        "delete_channel_and_variable" => $"可能{Display.CleanupDescription}，请核对获批范围",
+        _ => "可能涉及设备通道，请核对获批范围"
+    };
     private static string Join(params string?[] fields) =>
         string.Join(" · ", fields.Where(text => !string.IsNullOrWhiteSpace(text)));
     public string ShortSummary
@@ -225,6 +262,10 @@ internal sealed class ReviewRow : INotifyPropertyChanged
                 "UPDATE_METADATA" => Comment,
                 "UPDATE_TYPE" => Type,
                 "UPDATE_ACCESS" => AccessChange,
+                _ when Cleanup && HasChannelInfo => Join(
+                    item.BoundChannels is { } bound ? $"关联 {bound.Length} 条" : "关联数未知",
+                    item.ApprovedChannelPaths is { } approved ? $"获批 {approved.Length} 条" : "未提供获批路径",
+                    CleanupSummary),
                 _ when Cleanup => CleanupSummary,
                 _ => Blocked ? BlockReason : ChangeReason
             });
@@ -258,7 +299,7 @@ internal sealed class ReviewRow : INotifyPropertyChanged
                 Cleanup ? CleanupSummary :
                 item.Action == "UPDATE_TYPE" ? $"类型 {Type}" :
                 item.Action == "UPDATE_ACCESS" ? $"权限 {AccessChange}" : null;
-            string text = Display.SingleLine(Join(reference, change, comment,
+            string text = Display.SingleLine(Join(reference, change, ChannelSummary, comment,
                 Blocked || ChangeReason == change ? null : ChangeReason));
             return text.Length == 0 ? ShortSummary : text;
         }
@@ -290,6 +331,12 @@ internal sealed class ReviewRow : INotifyPropertyChanged
             selected.Where(r => r.Rename).ToDictionary(r => r.Item.ItemId, r => r.RenameMode), dryRun);
     }
 
+    // The engine checks exact path membership, independent of inventory order.
+    // Compare sorted copies to preserve both the display order and duplicate counts.
+    private static bool SameApproval(string[]? before, string[]? after) =>
+        before == null || after == null ? before == after :
+        before.Length == after.Length && before.Order(StringComparer.Ordinal).SequenceEqual(after.Order(StringComparer.Ordinal));
+
     // Confirm the identities again. If a default selection acquired references,
     // let the user see its new warning and opt in before forcing the operation.
     public static void CheckSelection(SyncPlan reviewed, SyncPlan latest, ApplyRequest request)
@@ -317,14 +364,17 @@ internal sealed class ReviewRow : INotifyPropertyChanged
                 row.RenameMode = requested;
             }
             if (!row.Available) throw new InvalidOperationException($"{item.HmiVarName} · {row.BlockReason}");
-            if (row.Cleanup && (!(original.BoundChannels ?? []).SequenceEqual(item.BoundChannels ?? []) ||
-                (original.CleanupMode is "delete_variable" or "delete_channel_and_variable" &&
-                 item.CleanupMode is "delete_variable" or "delete_channel_and_variable" &&
-                 original.CleanupMode != item.CleanupMode)))
-                throw new InvalidOperationException("关联设备通道或清理方式已变化，请重新对比。");
-            if (row.HasReferences && original.HmiReferences is not { Length: > 0 } &&
+            if (!SameApproval(original.ApprovedChannelPaths, item.ApprovedChannelPaths))
+                throw new InvalidOperationException("获批通道路径已变化，请重新对比。");
+            if ((row.HasReferences || row.ReviewOnly) && original.HmiReferences is not { Length: > 0 } &&
                 new ReviewRow(original, true, reviewed.Policy == "option_b").Safe)
-                throw new InvalidOperationException($"有新的画面或脚本用到 {item.HmiVarName}，请查看最新结果后手动勾选。");
+                throw new InvalidOperationException(row.ReviewOnly
+                    ? $"{item.HmiVarName} 已改为仅供审阅，请查看最新结果后手动勾选。"
+                    : $"有新的画面或脚本用到 {item.HmiVarName}，请查看最新结果后手动勾选。");
+            // For legacy plans without an approved list, the mode can be the only scope evidence.
+            if (row.Cleanup && (!(original.BoundChannels ?? []).SequenceEqual(item.BoundChannels ?? []) ||
+                (original.CleanupMode ?? "") != (item.CleanupMode ?? "")))
+                throw new InvalidOperationException("关联设备通道或清理方式已变化，请重新对比。");
         }
     }
 }

@@ -68,9 +68,9 @@ internal static class ReportTests
             "删除画面正在使用的变量时保留位置与强制执行提醒，忽略旧版拦截标记");
         Check(rows[3]["拦截原因"] == "" && rows[3]["画面使用情况"] == "未提供画面使用情况" &&
             rows[4]["拦截原因"].Contains("冲突"), "清单缺失与真实通道冲突区分");
-        const string associatedCleanup = "同时删除设备通道和触摸屏变量";
-        Check(rows[2]["同步说明"] == associatedCleanup && rows[3]["同步说明"] == associatedCleanup &&
-            rows[2]["关联设备通道"] == "未提供通道清单", "删除和 PLC 取消外部访问均说明同时删除的范围，缺失通道清单不能冒充空清单");
+        const string uncertainCleanup = "可能涉及设备通道，请核对获批范围";
+        Check(rows[2]["同步说明"] == uncertainCleanup && rows[3]["同步说明"] == uncertainCleanup &&
+            rows[2]["关联设备通道"] == "未提供通道清单", "删除和 PLC 取消外部访问缺少范围证据时提醒核对获批路径");
 
         var report = File.ReadAllText(md, new UTF8Encoding(false, true));
         Check(report.Contains("记录号") && report.Contains("工程编号") && report.Contains("变更编号") &&
@@ -90,7 +90,8 @@ internal static class ReportTests
             report.Contains("画面或脚本用到 2 处") && report.Contains("勾选后将强制执行") && report.Contains("需手动选择"),
             "Markdown 管道符、使用位置与执行提醒");
         Check(report.Contains("<br>&lt;script&gt; &amp; \\[链接\\]") && !report.Contains("<script>"), "Markdown 转义");
-        Check(report.Split(associatedCleanup).Length == 3, "Markdown 逐项列明两处连删说明");
+        Check(report.Split(uncertainCleanup).Length == 3 && !report.Contains("同时删除"),
+            "Markdown 对两处清理范围未知的操作均提示核对");
 
         var optionB = plan with { Policy = "option_b", Summary = new(5, 0, 5) };
         PlanReportExporter.ExportCsv(optionB, csv);
@@ -111,7 +112,7 @@ internal static class ReportTests
         var orphan = new DiffItem
         {
             Action = orphanAction, ItemId = "o1", ExecutionTier = "require_confirm", HmiVarName = "备用温度",
-            HmiReferences = [], ReferenceChecked = true, Reason = "未绑定设备"
+            HmiReferences = [], ReferenceChecked = true, Reason = "未绑定设备", CleanupMode = "delete_variable"
         };
         var cleanup = plan with
         {
@@ -151,8 +152,9 @@ internal static class ReportTests
             cleanupText.Contains("勾选后将强制执行") && cleanupText.Contains("未提供画面使用情况") &&
             !cleanupText.Contains("引用扫描") && !cleanupText.Contains("未覆盖区域"),
             "Markdown 多余变量的名称、画面与使用情况");
-        Check(cleanupRows.All(r => r["同步说明"] == associatedCleanup) && cleanupText.Contains(associatedCleanup) &&
-            cleanupRows[0]["变更原因"] == Display.Friendly(orphan.Reason), "两种报告都列明多余变量清理范围与原因");
+        Check(cleanupRows.All(r => r["同步说明"] == "仅删除触摸屏变量" && r["具体操作"] == r["同步说明"]) &&
+            cleanupText.Contains("仅删除触摸屏变量") && !cleanupText.Contains("同时删除") &&
+            cleanupRows[0]["变更原因"] == Display.Friendly(orphan.Reason), "两种报告都列明只删除变量的清理范围与原因");
 
         const string ownPath = "MCGS.设备窗口.加热炉";
         const string otherPath = "MCGS.设备窗口.加热炉备用";
@@ -163,7 +165,7 @@ internal static class ReportTests
                 orphan with { HmiReferences = [ownPath], ScanComplete = false },
                 plan.Items[2] with { HmiReferences = [ownPath, "温控画面", otherPath] }
             ]
-        }, "加热炉");
+        }, "加热炉", ["加热炉"]);
         PlanReportExporter.ExportCsv(byDevice, csv);
         PlanReportExporter.ExportMarkdown(byDevice, md);
         var deviceRows = ReadCsv(csv);
@@ -178,6 +180,86 @@ internal static class ReportTests
         Check(deviceText.Contains("本设备连接") && deviceText.Contains("画面未用到 | " + ownPath) &&
             deviceText.Contains("画面或脚本用到 2 处") && deviceText.Contains(otherPath) && deviceText.Contains("温控画面"),
             "Markdown 同时保留原始绑定路径与画面位置");
+
+        const string ambiguous = "MCGS.设备窗口.TCP.Dev.2";
+        var flat = plan.Items[2] with { ItemId = "flat", HmiReferences = [ambiguous], ExecutionTier = "auto_apply" };
+        var bySegments = ReviewRow.ForDevice(plan with
+        {
+            Items =
+            [
+                flat,
+                flat with { ItemId = "other-parent", ReferenceDevicePaths = [["TCP.Dev", "2"]] },
+                flat with { ItemId = "own", ReferenceDevicePaths = [["TCP", "Dev", "2"]] }
+            ]
+        }, "2", ["TCP", "Dev", "2"]);
+        PlanReportExporter.ExportCsv(bySegments, csv);
+        PlanReportExporter.ExportMarkdown(bySegments, md);
+        var segmentRows = ReadCsv(csv);
+        Check(segmentRows.Count == 3 && segmentRows.All(r => r["可自动同步"] == "1" &&
+            r["需手动选择"] == "2" && r["画面或脚本正在使用"] == "2") &&
+            segmentRows[2]["本设备连接"] == ambiguous && segmentRows[2]["画面使用情况"] == "画面未用到" &&
+            segmentRows[2]["处理方式"] == "可自动同步", "CSV 仅统计分段完全匹配的结构化引用为本设备连接");
+        var segmentLines = File.ReadAllLines(md).Select(line => System.Net.WebUtility.HtmlDecode(line)).ToArray();
+        Check(segmentLines.Single(line => line.EndsWith(" | own |", StringComparison.Ordinal))
+            .Contains($"画面未用到 | {ambiguous} |"), "Markdown 将结构化匹配的路径单列为本设备连接");
+        foreach (string id in new[] { "flat", "other-parent" })
+        {
+            var entry = segmentRows.Single(r => r["变更编号"] == id);
+            Check(entry["本设备连接"] == "" && entry["处理方式"].Contains("需手动选择") &&
+                entry["画面使用情况"].Contains(ambiguous) && entry["画面使用情况"].Contains(ReviewRow.ForceNotice) &&
+                segmentLines.Single(line => line.EndsWith($" | {id} |", StringComparison.Ordinal))
+                    .Contains($" | {entry["画面使用情况"]} | — |"),
+                $"CSV 和 Markdown 保留多段扁平引用或其他父设备的同名引用及手选提醒（{id}）");
+        }
+
+        var shared = plan.Items[2] with
+        {
+            CleanupMode = "delete_channel_and_variable", HmiReferences = [], HmiVarName = "共享温度",
+            ApprovedChannelPaths = ["A.Blocks.DB.X", "A.Blocks.DB.Y"]
+        };
+        var channels = ReviewRow.ForDevice(plan with
+        {
+            Items =
+            [
+                shared,
+                shared with { ItemId = "subset", BoundChannels = ["=通道|甲", "通道乙"],
+                    ApprovedChannelPaths = ["=通道|甲"], HmiReferences = [ambiguous] },
+                shared with { ItemId = "legacy", BoundChannels = ["通道丙"], ApprovedChannelPaths = null,
+                    CleanupMode = "review_only", Reason = "旧计划仅供审阅" },
+                orphan with { BoundChannels = [], ApprovedChannelPaths = [] },
+                shared with { ItemId = "empty", ApprovedChannelPaths = [] },
+                shared with { ItemId = "bound", BoundChannels = ["通道丁"], ApprovedChannelPaths = null, CleanupMode = null },
+                shared with { ItemId = "old", ApprovedChannelPaths = null }
+            ]
+        }, "2", ["TCP.Dev", "2"]);
+        PlanReportExporter.ExportCsv(channels, csv);
+        PlanReportExporter.ExportMarkdown(channels, md);
+        var channelRows = ReadCsv(csv);
+        Check(channelRows[0]["关联设备通道"] == "未提供通道清单" &&
+            channelRows[0]["获批通道路径"] == "A.Blocks.DB.X、A.Blocks.DB.Y" &&
+            channelRows[1]["关联设备通道"] == "'=通道|甲、通道乙" && channelRows[1]["获批通道路径"] == "'=通道|甲",
+            "CSV 独立导出所有关联通道和获批路径，保持公式转义");
+        Check(channelRows[1]["本设备连接"] == "" && channelRows[1]["画面使用情况"].Contains(ambiguous) &&
+            !channelRows[1]["画面使用情况"].Contains("通道乙") && channelRows[1]["处理方式"].Contains("需手动选择"),
+            "带点号的父链无法核实，保留使用位置，通道清单不混入引用列");
+        Check(channelRows[2]["关联设备通道"] == "通道丙" && channelRows[2]["获批通道路径"] == "未提供获批路径" &&
+            channelRows[3]["关联设备通道"] == "无关联通道" && channelRows[3]["获批通道路径"] == "无获批路径",
+            "CSV 区分旧计划缺失与显式空清单");
+        var channelText = File.ReadAllText(md);
+        var lines = channelText.Split('\n', StringSplitOptions.TrimEntries);
+        string[] expectedNotes = ["同时删除获批通道和触摸屏变量", "同时删除获批通道和触摸屏变量",
+            "仅供审阅，请核对清理范围", "仅删除触摸屏变量", "无获批通道，请核对清理范围",
+            uncertainCleanup, "可能同时删除设备通道和触摸屏变量，请核对获批范围"];
+        Check(channelRows.Select(r => r["具体操作"]).SequenceEqual(expectedNotes) &&
+            channelRows.Select(r => r["同步说明"]).SequenceEqual(expectedNotes) &&
+            channelRows.All(r => lines.Single(line => line.EndsWith($" | {r["变更编号"]} |", StringComparison.Ordinal))
+                .Contains($" | {r["同步说明"]} |")),
+            "清理说明按获批、仅审阅、仅变量、无获批、仅关联和旧版明确连删区分，两份报告逐行一致");
+        Check(channelText.Contains("关联设备通道 | 获批通道路径 | 画面使用情况") &&
+            channelText.Contains("未提供通道清单 | A.Blocks.DB.X、A.Blocks.DB.Y |") &&
+            channelText.Contains("=通道\\|甲、通道乙 | =通道\\|甲 |") && channelText.Contains(ambiguous) &&
+            channelText.Contains("通道丙 | 未提供获批路径 |") && channelText.Contains("无关联通道 | 无获批路径 |"),
+            "Markdown 分列保留清单范围、特殊字符、未知和空值");
 
         string[] actions = ["ADD", "UPDATE_METADATA", "UPDATE_ACCESS", "RENAME_CANDIDATE", "UPDATE_TYPE",
             "DELETE", "VISIBILITY_REVOKED", orphanAction];
@@ -263,7 +345,8 @@ internal static class ReportTests
         PlanReportExporter.ExportCsv(empty, csv);
         PlanReportExporter.ExportMarkdown(empty, md);
         var zero = ReadCsv(csv).Single();
-        Check(zero["变更总数"] == "0" && zero["变更统计"] == "无变更" && zero["变更编号"].Length == 0, "CSV 无变更");
+        Check(zero["变更总数"] == "0" && zero["变更统计"] == "无变更" && zero["变更编号"].Length == 0 &&
+            zero["获批通道路径"] == "", "CSV 无变更");
         Check(File.ReadAllText(md).Contains("无变更") && !File.ReadAllText(md).Contains("DB.旧"), "Markdown 无变更");
         var previous = File.ReadAllBytes(csv);
         try
@@ -274,6 +357,18 @@ internal static class ReportTests
         catch (EncoderFallbackException)
         {
             Check(previous.SequenceEqual(File.ReadAllBytes(csv)), "编码失败后旧报告应保持完整");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            bool denied = false;
+            using (File.Open(csv, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                try { PlanReportExporter.ExportCsv(plan, csv); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { denied = true; }
+            }
+            Check(denied && previous.SequenceEqual(File.ReadAllBytes(csv)), "持续占用时拒绝替换，原报告保持完整");
+            PlanReportExporter.ExportCsv(plan, csv);
+            Check(bytes.SequenceEqual(File.ReadAllBytes(csv)), "解除占用后完整导出");
         }
         Check(dir.EnumerateFiles().Count() == 2, "写入结束未遗留临时文件");
         File.Delete(csv);

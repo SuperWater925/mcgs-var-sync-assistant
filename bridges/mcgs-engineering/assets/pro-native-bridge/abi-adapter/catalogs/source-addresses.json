@@ -1075,7 +1075,7 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeDataEngineering.cs",
-      "source_sha256": "515f69498db6b86cdc84d44e0a8c6e77ce35398887e374852299756c7c429d3d",
+      "source_sha256": "cb6531758397e25de1035e2e3aa725f85c9289bcc9d5b7d4d96bf79a3391eb24",
       "start": 7171,
       "end": 7179,
       "original_literal": "0xFBB578",
@@ -1097,7 +1097,7 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeDataEngineering.cs",
-      "source_sha256": "515f69498db6b86cdc84d44e0a8c6e77ce35398887e374852299756c7c429d3d",
+      "source_sha256": "cb6531758397e25de1035e2e3aa725f85c9289bcc9d5b7d4d96bf79a3391eb24",
       "start": 8192,
       "end": 8200,
       "original_literal": "0xFBB578",
@@ -1119,7 +1119,7 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeDataEngineering.cs",
-      "source_sha256": "515f69498db6b86cdc84d44e0a8c6e77ce35398887e374852299756c7c429d3d",
+      "source_sha256": "cb6531758397e25de1035e2e3aa725f85c9289bcc9d5b7d4d96bf79a3391eb24",
       "start": 8292,
       "end": 8300,
       "original_literal": "0xD57684",
@@ -1207,9 +1207,9 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeEngineeringBatch.cs",
-      "source_sha256": "f100b77ae9c89b1b829d8d4d971999d5556e6e272e6d38e05ba8445c3f85109d",
-      "start": 19895,
-      "end": 19903,
+      "source_sha256": "12139f5e2446c10197580add688552e63e00b8f7c2129653c1833234bc04b5dc",
+      "start": 16049,
+      "end": 16057,
       "original_literal": "0xFBB578",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -1220,9 +1220,9 @@
       ],
       "consumers": [
         {
-          "line": 132,
+          "line": 106,
           "call": "engine.Address",
-          "offset": 19880
+          "offset": 16034
         }
       ],
       "value_type": "int"
@@ -7127,7 +7127,7 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.DeviceTree.v3.cs",
-      "source_sha256": "6d64a9ffa1f7e4aa14ba71651cfd8d1bcb7de7ad47afe7773aed51261d7ef9cd",
+      "source_sha256": "1940595ffb65cf20de188d2e5b095a02be7c165dfbeffc355b89b2712204da8a",
       "start": 10914,
       "end": 10922,
       "original_literal": "0xFB3FF0",
@@ -7149,9 +7149,9 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.DeviceTree.v3.cs",
-      "source_sha256": "6d64a9ffa1f7e4aa14ba71651cfd8d1bcb7de7ad47afe7773aed51261d7ef9cd",
-      "start": 33194,
-      "end": 33202,
+      "source_sha256": "1940595ffb65cf20de188d2e5b095a02be7c165dfbeffc355b89b2712204da8a",
+      "start": 33710,
+      "end": 33718,
       "original_literal": "0xF8DD55",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7162,18 +7162,18 @@
       ],
       "consumers": [
         {
-          "line": 144,
+          "line": 155,
           "call": "e.Address",
-          "offset": 33184
+          "offset": 33700
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.DeviceTree.v3.cs",
-      "source_sha256": "6d64a9ffa1f7e4aa14ba71651cfd8d1bcb7de7ad47afe7773aed51261d7ef9cd",
-      "start": 39730,
-      "end": 39738,
+      "source_sha256": "1940595ffb65cf20de188d2e5b095a02be7c165dfbeffc355b89b2712204da8a",
+      "start": 40246,
+      "end": 40254,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7184,9 +7184,9 @@
       ],
       "consumers": [
         {
-          "line": 152,
+          "line": 163,
           "call": "core.Engine.Address",
-          "offset": 39710
+          "offset": 40226
         }
       ],
       "value_type": "int"
@@ -7699,9 +7699,9 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 10507,
-      "end": 10514,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 24455,
+      "end": 24462,
       "original_literal": "0x2A356",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7712,18 +7712,18 @@
       ],
       "consumers": [
         {
-          "line": 54,
+          "line": 395,
           "call": "Engine.Address",
-          "offset": 10492
+          "offset": 24440
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 10966,
-      "end": 10973,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 24914,
+      "end": 24921,
       "original_literal": "0x53864",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7734,18 +7734,18 @@
       ],
       "consumers": [
         {
-          "line": 55,
+          "line": 396,
           "call": "Engine.Address",
-          "offset": 10951
+          "offset": 24899
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 16360,
-      "end": 16368,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 30308,
+      "end": 30316,
       "original_literal": "0xCF3F0C",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7756,18 +7756,18 @@
       ],
       "consumers": [
         {
-          "line": 68,
+          "line": 409,
           "call": "Engine.Address",
-          "offset": 16345
+          "offset": 30293
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 16638,
-      "end": 16645,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 30586,
+      "end": 30593,
       "original_literal": "0x36448",
       "module": "mfc",
       "address_kind": "PE_RVA_literal",
@@ -7778,18 +7778,18 @@
       ],
       "consumers": [
         {
-          "line": 68,
+          "line": 409,
           "call": "NativeMemory.Add",
-          "offset": 16617
+          "offset": 30565
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 16907,
-      "end": 16915,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 30855,
+      "end": 30863,
       "original_literal": "0xCEAFA8",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7800,18 +7800,18 @@
       ],
       "consumers": [
         {
-          "line": 68,
+          "line": 409,
           "call": "Engine.Address",
-          "offset": 16892
+          "offset": 30840
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 17858,
-      "end": 17865,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 31729,
+      "end": 31736,
       "original_literal": "0x362B8",
       "module": "mfc",
       "address_kind": "PE_RVA_literal",
@@ -7822,18 +7822,18 @@
       ],
       "consumers": [
         {
-          "line": 68,
+          "line": 409,
           "call": "NativeMemory.Add",
-          "offset": 17837
+          "offset": 31708
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 22381,
-      "end": 22389,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 36252,
+      "end": 36260,
       "original_literal": "0xF8DD55",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7844,18 +7844,18 @@
       ],
       "consumers": [
         {
-          "line": 82,
+          "line": 423,
           "call": "engine.Address",
-          "offset": 22366
+          "offset": 36237
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 22458,
-      "end": 22466,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 36329,
+      "end": 36337,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7866,18 +7866,18 @@
       ],
       "consumers": [
         {
-          "line": 82,
+          "line": 423,
           "call": "engine.Address",
-          "offset": 22443
+          "offset": 36314
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 23194,
-      "end": 23202,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 37065,
+      "end": 37073,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7888,18 +7888,18 @@
       ],
       "consumers": [
         {
-          "line": 82,
+          "line": 423,
           "call": "engine.Address",
-          "offset": 23179
+          "offset": 37050
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 28321,
-      "end": 28329,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 42192,
+      "end": 42200,
       "original_literal": "0xF8DD55",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7910,18 +7910,18 @@
       ],
       "consumers": [
         {
-          "line": 87,
+          "line": 428,
           "call": "api.Engine.Address",
-          "offset": 28302
+          "offset": 42173
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 28945,
-      "end": 28953,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 42816,
+      "end": 42824,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7932,18 +7932,18 @@
       ],
       "consumers": [
         {
-          "line": 87,
+          "line": 428,
           "call": "api.Engine.Address",
-          "offset": 28926
+          "offset": 42797
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 30881,
-      "end": 30889,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 44752,
+      "end": 44760,
       "original_literal": "0xF8DD55",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7954,18 +7954,18 @@
       ],
       "consumers": [
         {
-          "line": 90,
+          "line": 431,
           "call": "api.Engine.Address",
-          "offset": 30862
+          "offset": 44733
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 30932,
-      "end": 30940,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 44803,
+      "end": 44811,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7976,18 +7976,18 @@
       ],
       "consumers": [
         {
-          "line": 90,
+          "line": 431,
           "call": "api.Engine.Address",
-          "offset": 30913
+          "offset": 44784
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 32360,
-      "end": 32368,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 46231,
+      "end": 46239,
       "original_literal": "0xF8DD55",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -7998,18 +7998,18 @@
       ],
       "consumers": [
         {
-          "line": 91,
+          "line": 432,
           "call": "api.Engine.Address",
-          "offset": 32341
+          "offset": 46212
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 32411,
-      "end": 32419,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 46282,
+      "end": 46290,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -8020,18 +8020,18 @@
       ],
       "consumers": [
         {
-          "line": 91,
+          "line": 432,
           "call": "api.Engine.Address",
-          "offset": 32392
+          "offset": 46263
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 33103,
-      "end": 33111,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 46974,
+      "end": 46982,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -8042,18 +8042,18 @@
       ],
       "consumers": [
         {
-          "line": 91,
+          "line": 432,
           "call": "api.Engine.Address",
-          "offset": 33084
+          "offset": 46955
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 36413,
-      "end": 36421,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 50284,
+      "end": 50292,
       "original_literal": "0xF8DD55",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -8064,18 +8064,18 @@
       ],
       "consumers": [
         {
-          "line": 91,
+          "line": 432,
           "call": "api.Engine.Address",
-          "offset": 36394
+          "offset": 50265
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 36464,
-      "end": 36472,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 50335,
+      "end": 50343,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -8086,18 +8086,18 @@
       ],
       "consumers": [
         {
-          "line": 91,
+          "line": 432,
           "call": "api.Engine.Address",
-          "offset": 36445
+          "offset": 50316
         }
       ],
       "value_type": "int"
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "source_sha256": "400e4070447fc8ba2dab507de52c2ec0c6e78b38dacbdb3a20f5478b0d9e802e",
-      "start": 37494,
-      "end": 37502,
+      "source_sha256": "629ecb1c4c365c1bb0196f836ebe6c04b7d1489d703cb80a0f51c6832faae7b2",
+      "start": 51365,
+      "end": 51373,
       "original_literal": "0xFB3FF0",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -8108,9 +8108,9 @@
       ],
       "consumers": [
         {
-          "line": 91,
+          "line": 432,
           "call": "api.Engine.Address",
-          "offset": 37475
+          "offset": 51346
         }
       ],
       "value_type": "int"
@@ -12063,7 +12063,7 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeUsableDeviceBatch.v10.cs",
-      "line": 53,
+      "line": 400,
       "call": "NativeMemory.Add",
       "base": "modules[module]",
       "reason": "Variable/parameter module ownership not proven by local syntax"

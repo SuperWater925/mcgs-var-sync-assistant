@@ -18,7 +18,7 @@ internal static class ScanWorkflowTests
         }
 
         using var wire = new ContractTransport();
-        using var http = new HttpClient(wire);
+        using var http = wire.CreateClient();
         var api = new EngineApiClient(http);
         var binding = new BindingInfo { BindingId = "b" };
         var deletion = new DiffItem { ItemId = "d", Action = "DELETE", ExecutionTier = "auto_apply",

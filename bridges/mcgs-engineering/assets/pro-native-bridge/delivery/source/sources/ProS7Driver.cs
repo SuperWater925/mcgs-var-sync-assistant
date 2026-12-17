@@ -9,10 +9,23 @@ namespace McgsInternalBridge {
     // methods are called on its live wrapper, cache, selection or document.
     internal static class ProS7Driver {
         internal static bool IsTagDriver(string path) {
-            return !String.IsNullOrEmpty(path) && Path.GetExtension(path).Equals(".ui", StringComparison.OrdinalIgnoreCase)
+            return !String.IsNullOrEmpty(path) && !Array.Exists(path.ToCharArray(), Char.IsControl)
+                && Path.GetExtension(path).Equals(".ui", StringComparison.OrdinalIgnoreCase)
                 && System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(path), @"s7[ _.-]*(?:plus|\+)",
                         System.Text.RegularExpressions.RegexOptions.IgnoreCase |
                         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        }
+        internal static Dictionary<string,object> StoreIdentity(string uid, string configuration, string image) {
+            if (!String.Equals(SelectedImage(uid), image, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("S7Plus probe and STORE driver paths differ.");
+            var info = FileVersionInfo.GetVersionInfo(image);
+            var version = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart, info.FilePrivatePart);
+            if (version.Equals(new Version(0,0,0,0)))
+                throw new InvalidDataException("Missing S7Plus STORE driver file version.");
+            return new Dictionary<string,object> {
+                {"uid",uid}, {"configuration_sha256",configuration}, {"file_version",version.ToString()},
+                {"image_sha256",NativeMemory.Hash(image)}, {"supported",true}, {"write_attempted",false}
+            };
         }
         private const uint SearchLoadDirectory = 0x100;
         private const uint SearchApplicationDirectory = 0x200;
@@ -75,8 +88,11 @@ namespace McgsInternalBridge {
             try {
                 var roles = ProS7RoleBinding.Resolve(module, image);
                 receipt["driver_location"] = roles.Describe();
-                using (var controller = ProS7Native.OpenDetached(roles, tree.Inner))
-                    return ProS7Native.ReadChannels(roles, controller, tree.Paths);
+                using (var controller = ProS7Native.OpenDetached(roles, tree.Inner)) {
+                    var rows = ProS7Native.ReadChannels(roles, controller, tree.Paths);
+                    tree.VerifyChannels(rows,tree,rows);
+                    return rows;
+                }
             } finally {
                 FreeLibrary(module);
             }

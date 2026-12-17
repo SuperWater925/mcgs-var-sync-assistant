@@ -91,7 +91,8 @@ class ScanCacheTests(unittest.TestCase):
         self.capture = dict(ok=True, schema=SCHEMA, command="export", cpu_name="CPU", raw_root=str(self.raw),
                             project=dict(path=str(self.project), tia_major_version=21,
                                          saved_last_modified_utc="2026-12-12T01:02:03Z", is_modified=False),
-                            capture=dict(saved_revision_stable=True), cache_index={"db/DB_工艺.xml": self.index})
+                            access_mode="attach", capture=dict(saved_revision_stable=True, complete=True,
+                                save_state_known=True, preview_only=False), cache_index={"db/DB_工艺.xml": self.index})
 
     def test_project_stamp_and_revision_reuse_only_when_unchanged(self):
         with patch.object(cache, "_fingerprints", wraps=cache._fingerprints) as calculate:

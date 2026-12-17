@@ -3,15 +3,19 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Xml.Linq;
+using PlcMcgsSync.App;
 
 namespace PlcMcgsSync.UiCheck;
 
 // Verify the declarations without constructing any WPF control or connecting to a project.
-internal static class Program
+internal static partial class Program
 {
     private static readonly XNamespace X = "http://schemas.microsoft.com/winfx/2006/xaml";
+    private static int _checks;
 
     private static XDocument Markup(string file)
     {
@@ -26,6 +30,7 @@ internal static class Program
     private static void Require(bool condition, string description)
     {
         if (!condition) throw new InvalidOperationException(description);
+        _checks++;
     }
 
     private static void CheckButton(XDocument window, string name, string caption, string handler)
@@ -143,12 +148,78 @@ internal static class Program
     private static string Source(string file, string? keepLiteral = null)
     {
         const string trivia = """
-            "(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/
+            @"(?:""|[^"])*"|'(?:\\.|[^'\\])'|"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/
             """;
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(file)
             ?? throw new InvalidOperationException("缺少静态检查资源 " + file);
         using var reader = new StreamReader(stream);
         return Regex.Replace(reader.ReadToEnd(), trivia, m => m.Value == keepLiteral ? m.Value : " ");
+    }
+
+    private static void CheckIfaFields(XDocument editor)
+    {
+        var fields = Named(editor, "IfaFields");
+        var inputs = fields.Descendants().Where(e => e.Name.LocalName == "TextBox").ToArray();
+        Require(inputs.Length == 2 && inputs.Contains(Named(editor, "GvlNames")) &&
+            inputs.Contains(Named(editor, "IfaAddress")) && inputs.All(e => (bool?)e.Attribute("IsReadOnly") != true),
+            "iFA 仅保留可编辑的全局变量表和在线地址");
+        var online = Named(editor, "UseOpenApi");
+        Require(online.Name.LocalName == "CheckBox" && online.Ancestors().Contains(fields) &&
+            (string?)online.Attribute("Content") == "从 iFA 在线读取", "保留 iFA 在线读取开关");
+        Require(!fields.Descendants().Any(e => e.Name.LocalName is "Button" or "ComboBox") &&
+            !editor.Descendants().Any(e => (string?)e.Attribute(X + "Name") is "IfaTool" or "IfaToolButton" ||
+                (string?)e.Attribute("Click") == "BrowseIfaTool") &&
+            !Regex.IsMatch(Source("BindingWindow.xaml.cs"), @"\b(?:BrowseIfaTool|IfaTool)\b"),
+            "工程设置不能选择、回填或提交 iFA 工具路径");
+
+        var hint = Named(editor, "IfaServiceHint");
+        var style = editor.Descendants().Single(e => (string?)e.Attribute(X + "Key") == "Hint");
+        string? Setting(string property) => (string?)hint.Attribute(property) ??
+            (string?)style.Elements().SingleOrDefault(e => (string?)e.Attribute("Property") == property)?.Attribute("Value");
+        Require(hint.Name.LocalName == "TextBlock" && hint.Parent == fields &&
+            (string?)hint.Attribute("Style") == "{StaticResource Hint}" && (int?)hint.Attribute("Grid.ColumnSpan") == 2 &&
+            (Setting("Visibility") is null or "Visible") &&
+            Setting("TextWrapping") == "Wrap" && Setting("TextTrimming") == "None",
+            "iFA 服务提示须为跨两列、自动换行且不截断的只读文字");
+        string text = (string?)hint.Attribute("Text") ?? "";
+        Require(text.Contains("汇川 OpenAPI 工具路径仅由本机服务环境变量") && text.Contains("不通过界面提交") &&
+            Regex.IsMatch(text, @"\bMCGS_IFA_TOOL\b") && Regex.IsMatch(text, @"\bMCGS_IFA_TOOL_SHA256\b"),
+            "iFA 提示须同时列出工具路径和校验值的环境变量，并说明界面不提交路径");
+
+        var cpu = Source("BindingWindow.Cpus.cs");
+        var window = Source("BindingWindow.xaml.cs");
+        Require(cpu.Contains("IfaAddress.TextChanged += IfaSourceChanged") &&
+            cpu.Contains("UseOpenApi.Checked += IfaSourceChanged") && cpu.Contains("UseOpenApi.Unchecked += IfaSourceChanged") &&
+            window.Contains("PlatformOptions.PublicFilter(Result, dropRawRoot: true)") &&
+            window.Contains("OfflineXml.Visibility = offline ? Visibility.Visible : Visibility.Collapsed"),
+            "切换 iFA 方式或地址立即清除离线目录和提示");
+        Require(window.Contains("CurrentOptions().CanKeepEmptyPath(Result, _plc)") &&
+            window.Contains("CurrentOptions().Prepare(Result, draft") &&
+            cpu.Contains("CurrentOptions().PrepareCpuInspection(Result, _plc, PlcPath.Text"),
+            "旧工程空路径提示、保存与 CPU 探测共用原始工程身份");
+        var legacy = new BindingInfo
+        {
+            BindingId = "old", Name = "旧工程", PlcPlatform = PlatformOptions.Ifa, PlcProjectPath = "",
+            HmiProjectPath = @"D:\样例\旧工程.MCS", PlcFilter =
+            {
+                ["ifa_mode"] = JsonSerializer.SerializeToElement("openapi"),
+                ["raw_root"] = JsonSerializer.SerializeToElement("cached"),
+                ["ifa_tool"] = JsonSerializer.SerializeToElement("obsolete"),
+                ["ifa_tool_path"] = JsonSerializer.SerializeToElement("obsolete")
+            }
+        };
+        var draft = legacy with { PlcFilter = PlatformOptions.PublicFilter(legacy) };
+        var options = PlatformOptions.FromBinding(draft);
+        Require(draft.PlcFilter.Keys.SequenceEqual(["ifa_mode"]) && options.CanKeepEmptyPath(draft, draft.PlcPlatform) &&
+            !options.CanKeepEmptyPath(draft with { BindingId = null }, draft.PlcPlatform) &&
+            !new BindingRow(legacy, false).Plc.Contains("已导出的变量文件"),
+            "旧在线工程不再显示旧导出目录，只有已存在的空路径工程可继续留空");
+        Require(options.Prepare(draft, draft, out var saved) == null &&
+            options.PrepareCpuInspection(draft, draft.PlcPlatform, "", out var probe) == null &&
+            new[] { saved, probe }.All(item => item.PlcProjectPath == "" && item.PlcFilter.Count == 2 &&
+                item.PlcFilter["ifa_mode"].GetString() == "openapi" && item.PlcFilter.ContainsKey("ifa_addr")),
+            "原样保存和探测旧在线工程均不附带旧工具或导出目录");
+        Console.WriteLine("PASS  K + U iFA source changes and empty-path migration (static wiring + model)");
     }
 
     private static void CheckLocalService()
@@ -161,7 +232,30 @@ internal static class Program
             "首次启动和重新连接应共用服务检查和启动流程");
         Require(events.Contains("RecordDiagnostic(start.Detail)") && window.Contains("_busy && !_connecting") &&
             window.Contains("_session.Cancel()"), "记录服务启动错误并允许退出等待");
+        string editor = Source("BindingWindow.xaml.cs");
+        Require(editor.Contains("_openingSession = (api as EngineApiClient)?.CurrentSession") &&
+            editor.Contains("client.SaveFromEditorAsync(saved, _openingSession!") &&
+            events.Contains("_api.RequiresReconnect") && window.Contains("_api.RequiresReconnect && !_connecting"),
+            "实例冲突后禁止后台静默重连，表单保存须绑定原会话");
+        Require(!window.Contains("RequestHeaderEncodingSelector") && window.Contains("AllowAutoRedirect = false"),
+            "身份头仅使用 ASCII，禁止原始 UTF-8 请求头及自动重定向");
         Console.WriteLine("PASS  startup + reconnect share service launch and diagnostics (static only)");
+    }
+
+    private static void CheckVersions()
+    {
+        using var project = Assembly.GetExecutingAssembly().GetManifestResourceStream("Desktop.csproj")!;
+        var release = XDocument.Load(project).Descendants("Version").Single().Value;
+        var service = new App.HealthInfo("PlcMcgsSync.Engine", "0.1.0", []);
+        string text = App.Display.VersionSummary(release, service);
+        Require(release == "0.1.3" && text.Contains("桌面发行版 v0.1.3") && text.Contains("引擎接口版本 0.1.0"),
+            "健康接口版本和桌面发行版本分别取值");
+        Require(App.Display.VersionSummary(release, null).Contains("引擎接口版本 未获取"),
+            "断开连接后不保留上个服务版本");
+        string window = Source("MainWindow.xaml.cs");
+        Require(window.Contains("Assembly.GetName().Version") && window.Contains("Display.VersionSummary(ReleaseVersion, health)"),
+            "诊断信息从桌面程序集和当前健康回执分别读取版本");
+        Console.WriteLine("PASS  N29 desktop release and engine versions");
     }
 
     private static void CheckSystemNotifications(XDocument main)
@@ -297,23 +391,23 @@ internal static class Program
             "移除、导入名称和恢复前确认");
     }
 
-    public static int Main(string[] args)
+    public static async Task<int> Main(string[] args)
     {
         if (args.Length != 0) return 2;
         var main = Markup("MainWindow");
         var editor = Markup("BindingWindow");
         var panel = Markup("DiffPanel");
         CheckWording(main, editor, panel);
-        CheckButton(editor, "IfaToolButton", "选择工具", "BrowseIfaTool");
+        CheckIfaFields(editor);
         Require(Named(editor, "HmiDevice").Name.LocalName == "TextBox" &&
             (bool?)Named(editor, "HmiDevice").Attribute("IsReadOnly") != true, "可手动填写设备名称");
         Require((bool?)Named(editor, "Vendor").Attribute("IsEditable") == true &&
-            Named(Markup("App"), "PART_EditableTextBox").Name.LocalName == "TextBox" &&
-            Named(editor, "IfaTool").Name.LocalName == "TextBox", "厂商自由输入和 iFA 工具路径");
+            Named(Markup("App"), "PART_EditableTextBox").Name.LocalName == "TextBox", "允许自由输入厂商");
         Require(new[] { "VerticalScrollBarVisibility", "HorizontalScrollBarVisibility" }.All(property =>
             (string?)Named(main, "WindowViewport").Attribute(property) == "Auto"), "小窗口双向滚动");
         Require(!Source("MainWindow.xaml.cs").Contains("Workspace.IsEnabled"), "等待服务时仍可查看对比与历史");
         CheckLocalService();
+        CheckVersions();
         CheckButton(main, "ReviewNotice", "查看待处理项", "OpenPending");
         CheckSystemNotifications(main);
         CheckAlwaysOnTop(main);
@@ -353,6 +447,12 @@ internal static class Program
         foreach (string name in new[] { "Export", "DryButton", "ApplyButton" })
             Require(Named(panel, name).Attribute("Click") != null, name);
         Console.WriteLine("PASS  XAML contracts + non-modal review (static only)");
+        await CheckReviewWorkflow(main, panel);
+        await CheckInstanceAsync();
+        await CheckCatalogAsync();
+        await CheckRestoreHistoryAsync();
+        CheckRetry();
+        Console.WriteLine($"PASS  UiCheck  |  {_checks} checks  |  no GUI, in-memory transport only");
         return 0;
     }
 }

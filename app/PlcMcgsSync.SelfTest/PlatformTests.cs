@@ -107,6 +107,7 @@ internal static class PlatformTests
                 "在线地址保留端口和大小写");
         foreach (string address in new[] { "ftp://localhost:9000", "invalid" })
             Reject(ifaDraft, "IfaAddress", new(UseOpenApi: true, IfaAddress: address));
+        CheckIfaSources(ifa, Check);
 
         var table = Save(ifa, ifa with { PlcPlatform = "tabular_plc", PlcProjectPath = @"D:\试验\表.XLSX" },
             new(Vendor: "siemens", Prefixes: "DB10., DB11.;DB10."));
@@ -139,5 +140,100 @@ internal static class PlatformTests
         var cleared = Save(legacy, legacy);
         Check(cleared.PlcFilter.Count == 1 && cleared.PlcFilter["custom"].GetInt32() == 42, "清除旧别名，不影响其他属性");
         return assertions;
+    }
+
+    private static void CheckIfaSources(BindingInfo ifa, Action<bool, string> check)
+    {
+        const string root = @"D:\试验\旧导出";
+        const string address = "https://example.invalid/LineA";
+        var cached = ifa with
+        {
+            PlcFilter = new(ifa.PlcFilter)
+            {
+                ["ifa_mode"] = JsonSerializer.SerializeToElement("openapi"),
+                ["ifa_addr"] = JsonSerializer.SerializeToElement(address),
+                ["ifa_tool"] = JsonSerializer.SerializeToElement("old.exe"),
+                ["raw_root"] = JsonSerializer.SerializeToElement(root)
+            }
+        };
+        var offline = cached with
+        {
+            PlcFilter = new(cached.PlcFilter) { ["ifa_mode"] = JsonSerializer.SerializeToElement("offline") }
+        };
+
+        void CheckSource(BindingInfo result, string path, PlatformOptions options, bool keepRoot, string step)
+        {
+            var filter = result.PlcFilter;
+            check(result.BindingId == cached.BindingId && result.PlcPlatform == PlatformOptions.Ifa &&
+                result.PlcProjectPath == path && filter["ifa_mode"].GetString() == (options.UseOpenApi ? "openapi" : "offline") &&
+                filter["ifa_addr"].GetString() == options.IfaAddress, step + " · 工程和来源设置");
+            bool hasRoot = filter.TryGetValue("raw_root", out var directory);
+            check(keepRoot ? hasRoot && directory.GetString() == root : !hasRoot,
+                step + (keepRoot ? " · 保留原离线目录" : " · 移除旧离线目录"));
+            check(!filter.ContainsKey("ifa_tool") && filter["extra"].GetProperty("custom").GetBoolean() &&
+                filter["include_gvls"].GetRawText() == ifa.PlcFilter["include_gvls"].GetRawText(),
+                step + " · 清除旧工具，保留 GVL 和扩展");
+        }
+
+        // 固定工程路径和 CPU，单独验证模式、地址对离线目录的影响。
+        foreach (var original in new[] { offline, cached })
+        foreach (var mode in new[] { "offline", "openapi" })
+        foreach (var target in new[] { address, "https://example.invalid/LineB" })
+        {
+            var previous = original.PlcFilter["ifa_mode"].GetString();
+            var options = new PlatformOptions("GVL_工艺, GVL_温度", mode == "openapi", target);
+            var step = $"iFA {previous} → {mode}，地址{(target == address ? "不变" : "变更")}";
+            var before = JsonSerializer.Serialize(original.PlcFilter);
+            check(options.Prepare(original, original, out var saved) == null, step + " · 保存");
+            CheckSource(saved, original.PlcProjectPath, options,
+                previous == "offline" && mode == "offline" && target == address, step + " · 保存");
+            check(options.PrepareCpuInspection(original, PlatformOptions.Ifa, original.PlcProjectPath, out var probe) == null,
+                step + " · 查找 CPU");
+            CheckSource(probe, original.PlcProjectPath, options, false, step + " · 查找 CPU");
+            check(JsonSerializer.Serialize(original.PlcFilter) == before, step + " · 不改写原筛选");
+        }
+
+        var legacy = cached with { PlcProjectPath = "" };
+        var online = PlatformOptions.FromBinding(legacy);
+        check(online.Prepare(legacy, legacy, out var migrated) == null, "旧 iFA OpenApi 工程允许保留空路径");
+        CheckSource(migrated, "", online, false, "旧 iFA OpenApi 空路径保存");
+        check(online.PrepareCpuInspection(legacy, PlatformOptions.Ifa, "", out var inspected) == null,
+            "旧 iFA OpenApi 工程允许空路径查找 CPU");
+        CheckSource(inspected, "", online, false, "旧 iFA OpenApi 空路径查找 CPU");
+        check(online.Prepare(legacy, legacy with { HmiProjectPath = "" }, out _)?.Field == nameof(BindingInfo.HmiProjectPath),
+            "旧 iFA 空路径兼容仍需验证触摸屏工程路径");
+
+        void RejectSource(BindingInfo original, PlatformOptions options, string reason,
+            string platform = PlatformOptions.Ifa, string path = "", string field = nameof(BindingInfo.PlcProjectPath))
+        {
+            // 草稿带有旧工程标识和在线设置，不能替代原绑定的资格检查。
+            var draft = legacy with { PlcPlatform = platform, PlcProjectPath = path };
+            check(options.Prepare(original, draft, out var saved)?.Field == field && ReferenceEquals(saved, original),
+                reason + " · 拒绝保存并保留原工程");
+            check(options.PrepareCpuInspection(original, platform, path, out var probe)?.Field == field &&
+                ReferenceEquals(probe, original), reason + " · 拒绝查找 CPU 并保留原工程");
+        }
+
+        RejectSource(new BindingInfo(), online, "新建 iFA OpenApi 工程缺少路径");
+        foreach (var id in new string?[] { null, "", "  " })
+            RejectSource(legacy with { BindingId = id }, online, "原 iFA 工程没有有效标识");
+        RejectSource(cached, online, "清空已有 iFA OpenApi 工程路径");
+        RejectSource(cached, online, "用空白清空已有路径", path: "  ");
+        RejectSource(legacy, online, "旧 iFA 空路径改为相对路径", path: "项目.fasln");
+        var local = online with { UseOpenApi = false };
+        var pathlessOffline = offline with { PlcProjectPath = "" };
+        RejectSource(pathlessOffline, local, "离线 iFA 工程缺少路径");
+        RejectSource(pathlessOffline, online, "离线切到 OpenApi 时缺少路径");
+        RejectSource(legacy with { PlcFilter = new() }, online, "旧 iFA 未指定模式时不能按 OpenApi 保留空路径");
+        RejectSource(legacy, local, "OpenApi 切到离线时缺少路径");
+        foreach (var platform in new[] { PlatformOptions.Tia, PlatformOptions.Table, PlatformOptions.Xml })
+        {
+            var other = legacy with { PlcPlatform = platform };
+            RejectSource(other, local, $"{platform} 工程缺少路径", platform);
+            RejectSource(legacy, online, $"空路径 iFA 切到 {platform}", platform);
+            RejectSource(other, online, $"空路径 {platform} 切到 iFA");
+        }
+        RejectSource(legacy, online with { IfaAddress = "invalid" }, "旧 iFA 空路径仍需验证在线地址",
+            field: nameof(PlatformOptions.IfaAddress));
     }
 }

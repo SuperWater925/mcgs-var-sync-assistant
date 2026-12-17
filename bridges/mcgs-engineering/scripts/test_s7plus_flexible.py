@@ -61,7 +61,19 @@ class FlexibleArchives(unittest.TestCase):
         tree.by_name()[tree.root].members[0].name = "Other.Root"
         new = replace(pro.selection(), tree=tree, channels=tuple(
             replace(row, path=row.path.replace("PLC.", "Other.Root.", 1)) for row in pro.selection().channels))
-        plan = pro.plan(pro.wnd(private=owner.encode()), native=new, cpu=name, explicit_tags=[pro.INPUT])
+        source_path = pro.INPUT.replace("PLC.", "Other.Root.", 1)
+        from hashlib import sha256
+        approval = dict(old_cpu=pro.CPU, new_cpu=name, old_identity=codec.cpu_identity(owner.cache, owner.tree, pro.CPU),
+                        new_identity=codec.cpu_identity(new.cache, new.tree, name),
+                        old_cache_sha256=sha256(owner.cache).hexdigest(), new_cache_sha256=sha256(new.cache).hexdigest())
+        def migrate(grant):
+            return pro.plan(pro.wnd(private=owner.encode()), native=new, cpu=name,
+                            approved_cpu_rename=grant, explicit_tags=[source_path])
+        for invalid in (None, dict(approval, new_identity="other"), dict(approval, old_identity="x", new_identity="x"), dict(approval, old_cache_sha256="a"*64)):
+            with self.assertRaisesRegex(codec.CodecError, "rename"):
+                migrate(invalid)
+        plan = migrate(approval)
+        self.assertEqual([row["path"] for row in plan["allocated_objects"]], [pro.INPUT])
         result = pro.decode(plan["new_wd_raw"]).require_selection_source().select_cpu(name)
         self.assertEqual(result.alias, "PLC")
         self.assertEqual(result.project_list, (codec.SymbolProject(name, 7),))
@@ -185,7 +197,10 @@ class FlexibleArchives(unittest.TestCase):
         self.assertFalse(codec.allocate_hmi_name("2区", "key", set())[0].isdigit())
         native = stu.selection()
         rows = tuple(replace(row, access=1) for row in native.channels)
-        plan = stu.plan(native=replace(native, channels=rows), explicit_tags=[stu.INPUT])
+        write_only = replace(native, channels=rows)
+        with self.assertRaisesRegex(ValueError, "manifest_access_denied"):
+            stu.plan(native=write_only, explicit_tags=[stu.INPUT], direction_policy="tia")
+        plan = stu.plan(native=write_only, explicit_tags=[stu.INPUT], direction_policy="native")
         self.assertEqual(codec.checked_archive(plan["new_wd_raw"]).device.channels[0].rw_dir, 1)
         manifest = pro.manifest()
         manifest["tags"][0]["logical_address"] = "%EX1.5"

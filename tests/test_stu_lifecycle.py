@@ -484,7 +484,7 @@ class LifecycleTests(TestCase):
         self.assertFalse(lifecycle._native_ro(self.binding, [ro, replace(ro, access="RW")]))
         for tag in (replace(ro, hmi_channel_path="Other.Old"), replace(ro, hmi_var_id=3),
                     replace(ro, hmi_var_name="Old2"), replace(ro, mcgs_kind=2),
-                    replace(ro, access="RW"), replace(ro, external_writable=True)):
+                    replace(ro, access="RW"), replace(ro, external_writable=True), replace(ro, external_writable=None)):
             self.assertFalse(lifecycle._matches_image(original, opened, lifecycle._native_ro(self.binding, [tag])))
         for binding in (replace(self.binding, s7plus_direction_policy="tia"),
                         replace(self.binding, plc_platform="inovance_ifa")):

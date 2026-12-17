@@ -801,63 +801,74 @@ def write_device_patch(export, row_key, out, wd_raw, od_raw, plan, **details):
     return {'manifest':str(out/'manifest.json'),**proof}
 
 
-def load_explicit_s7plus_tags(path):
+def load_explicit_s7plus_tags(path, *, tia_plc=None, expected_sha256=None):
     if not path:
         return None
-    raw = load(Path(path))
-    if isinstance(raw, dict):
-        raw = raw.get('tags')
-        if isinstance(raw, list) and raw and all(isinstance(r, dict) and r.get("symbol_parts") for r in raw):
-            return raw
-    if not isinstance(raw, list):
-        raise ValueError('Siemens --tags-file requires a list of native paths')
-    paths = [item.get('plc_tag', item.get('tag')) if isinstance(item, dict) else item for item in raw]
-    if any(not isinstance(tag, str) or not tag.strip() for tag in paths):
-        raise ValueError('Siemens --tags-file contains an empty or invalid path')
-    if len(set(paths)) != len(paths):
-        raise ValueError('Siemens --tags-file contains duplicate paths')
-    return paths
+    from plc_export_tia_tags import read_explicit_selection
+    selected, digest = read_explicit_selection(path, tia_plc=tia_plc)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError('Siemens selection changed during loading')
+    return selected
 
 
 def s7plus_manifest_storage(manifest):
-    evidence = (manifest.get('provenance') or {}).get('snapshot_files_sha256') or {}
+    provenance = manifest.get('provenance') or {}
+    evidence = provenance.get('snapshot_files_sha256') or provenance.get('tia_snapshot_files_sha256') or {}
     return {key.replace('\\', '/'): value for key, value in evidence.items()}
 
 
-def s7plus_snapshot_matches(manifest, staged_hashes):
-    stated = s7plus_manifest_storage(manifest)
-    stated = {key.casefold(): value for key, value in stated.items()}
-    copied = {key.replace('\\', '/').casefold(): value for key, value in staged_hashes.items()}
-    from s7plus_aglink import TIA_PROJECT
-    components = {key for key in stated.keys() | copied.keys() if re.fullmatch(r"System/PEData[^/]*\.(?:plf|idx)", key, re.I)}
-    if any(stated.get(key) != copied.get(key) for key in components):
+def s7plus_snapshot_matches(manifest, staged_hashes, *, source_sha256=None):
+    """Compare the complete inner snapshot after AGLink receipt validation."""
+    from s7plus_aglink import TIA_PROJECT, STORAGE, expected_staging, normalized_files
+    try:
+        stated = normalized_files(s7plus_manifest_storage(manifest))
+        copied = normalized_files(staged_hashes)
+        archives = {k: v for k, v in stated.items() if Path(k).suffix.startswith('.zap')}
+        outer = {k: v for k, v in copied.items() if Path(k).suffix.startswith('.zap')}
+        if outer and source_sha256 is not None and list(outer.values()) != [source_sha256]:
+            return False
+        if archives:
+            if len(stated) != 1 or not TIA_PROJECT.fullmatch(Path(next(iter(archives))).suffix):
+                return False
+            # Check both layers independently, including the complete PEData set.
+            files = manifest['provenance'].get('zap_project_files_sha256')
+            return copied == expected_staging(files, 's7plusinput.ap20' in copied, archives)
+        files = {k: v for k, v in stated.items() if STORAGE.fullmatch(k)
+                 or ('/' not in k and TIA_PROJECT.fullmatch(Path(k).suffix))}
+        # An AP snapshot pins the inner bytes, independent of packaging.
+        # _read_receipt binds the single ZAP hash to the source and its staged copy.
+        return copied == expected_staging(files, 's7plusinput.ap20' in copied, outer or None)
+    except ValueError:
         return False
-    stated_metadata = {value for key, value in stated.items()
-                       if TIA_PROJECT.fullmatch(Path(key).suffix)}
-    copied_metadata = {value for key, value in copied.items()
-                       if TIA_PROJECT.fullmatch(Path(key).suffix)}
-    return bool(stated_metadata & copied_metadata)
 
 
 def check_s7plus_manifest_source(manifest, cache_receipt, project_path, cache_path):
     if manifest is None:
         return
+    from plc_export_tia_tags import require_writable_manifest
+    require_writable_manifest(manifest)
+    expected = (manifest.get("provenance") or {}).get("aglink_cache_sha256")
+    if expected is not None and (not isinstance(expected, str) or len(expected) != 64
+                                 or any(c not in '0123456789abcdef' for c in expected)):
+        raise ValueError("Invalid Siemens manifest cache hash")
+    if cache_receipt:
+        from s7plus_native_source import _read_receipt
+        _, evidence = _read_receipt(Path(cache_receipt), Path(project_path) if project_path else None,
+                                    Path(cache_path) if cache_path else None)
+        if expected and evidence['cache_sha256'] != expected:
+            raise ValueError("Siemens manifest and cache receipt refer to different caches")
     if not s7plus_manifest_storage(manifest):
-        expected = (manifest.get("provenance") or {}).get("aglink_cache_sha256")
         if not expected:
             return "detached_manifest_no_fingerprint"
-        if cache_receipt and load(Path(cache_receipt)).get("cache", {}).get("sha256") != expected:
-            raise ValueError("Siemens manifest and cache receipt refer to different caches")
         if cache_path and sha(Path(cache_path).read_bytes()) != expected:
             raise ValueError("Siemens manifest and cache hash differ")
         return "manifest_cache_hash"
     if cache_receipt:
-        receipt = load(Path(cache_receipt))
-        if s7plus_snapshot_matches(manifest, receipt.get('staged_project_pre_post_sha256', {})):
+        if s7plus_snapshot_matches(manifest, evidence['staged_project_pre_post_sha256'],
+                                   source_sha256=evidence['cache_source_sha256']):
             return 'manifest_snapshot_and_receipt'
         raise ValueError('Siemens manifest and cache receipt refer to different or unverified saved project bytes')
     if cache_path:
-        expected = manifest.get('provenance', {}).get('aglink_cache_sha256')
         if expected and sha(Path(cache_path).read_bytes()) == expected:
             return 'manifest_cache_hash'
         raise ValueError('Siemens manifest with a standalone cache needs a matching --cache-receipt or manifest cache hash')
@@ -866,6 +877,49 @@ def check_s7plus_manifest_source(manifest, cache_receipt, project_path, cache_pa
         check_snapshot(Path(project_path), s7plus_manifest_storage(manifest))
         return 'manifest_snapshot_and_project'
     raise ValueError('Siemens manifest lacks saved TIA provenance for the chosen source; supply a matching cache receipt')
+
+
+def check_pro_patch_directions(plan):
+    """An ADD can replace the device cache, affecting retained channels as well."""
+    from pro_s7plus_sync import check_native_directions
+    first = plan['before_stats'].get('channel_count')
+    count = plan.get('added_channel_count')
+    total = plan['after_stats'].get('channel_count')
+    if (type(first) is not int or first < 0 or type(count) is not int or count < 0
+            or plan.get('rebound_channel_count') or plan.get('retired_channels')
+            or type(total) is not int or total != first + count):
+        raise ValueError('Pro 通道的读写方向证据不完整')
+    # Only the selected CPU was probed. Unselected slots must be accounted
+    # for separately, at the original ordinal, with exact byte preservation.
+    remaining = set(range(first))
+    siblings = plan.get('retained_siblings', [])
+    if not isinstance(siblings, list):
+        raise ValueError('Pro 保留通道证据不完整')
+    for row in siblings:
+        if not isinstance(row, dict):
+            raise ValueError('Pro 保留通道缺少原始字节证据')
+        index, key = row.get('ch_index'), row.get('project_key')
+        selected, roots = plan.get('selected_project_key'), plan.get('root_aliases', {})
+        digest, parts = row.get('before_sha256'), row.get('parts')
+        if (type(index) is not int or index not in remaining or not isinstance(roots, dict)
+                or not isinstance(key, str) or not isinstance(selected, str)
+                or key.casefold() == selected.casefold() or not roots.get(selected) or not roots.get(key)
+                or not isinstance(roots[key], str) or not isinstance(roots[selected], str)
+                or roots[key].casefold() == roots[selected].casefold()
+                or not isinstance(parts, list) or len(parts) < 3 or parts[0] != roots[key]
+                or not all(isinstance(p, str) and p for p in parts) or '.'.join(parts) != row.get('path')
+                or not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest)
+                or digest != row.get('after_sha256')):
+            raise ValueError('Pro 其他 CPU 的原始槽位或字节证据不符')
+        remaining.remove(index)
+    for rows, indices in ((plan.get('retained_directions', []), remaining),
+                          (plan.get('allocated_objects'), set(range(first, total)))):
+        if not isinstance(rows, list) or len(rows) != len(indices):
+            raise ValueError('Pro 通道的读写方向证据不完整')
+        check_native_directions(rows)
+        if (any(type(row.get('ch_index')) is not int for row in rows)
+                or {row['ch_index'] for row in rows} != indices):
+            raise ValueError('Pro 通道的读写方向证据与通道索引不符')
 
 
 def s7plus_source_hashes(**paths):
@@ -880,11 +934,11 @@ def s7plus_source_hashes(**paths):
 def sync_s7plus_offline(export, output, *, device_row='1', device_name=None, tags_manifest=None,
                        tia_project=None, tia_plc=None, aglink_cache=None, cache_receipt=None,
                        driver_dir=None, native_timeout=60, include_udts=False,
-                       explicit_tags=None, prefixes=None, globs=None, regexes=None,
+                       explicit_tags=None, tags_file=None, prefixes=None, globs=None, regexes=None,
                        direction_policy='tia', reuse_existing_obj=False, var_prefix=''):
     from mcs_device_s7plus import plan_s7plus_sync
     from s7plus_native_source import prepare_selection
-    from plc_export_tia_tags import load_manifest
+    from plc_export_tia_tags import explicit_selection, load_manifest, require_writable_manifest
 
     family = s7plus_project_family(export)
     out = Path(output).resolve()
@@ -907,8 +961,25 @@ def sync_s7plus_offline(export, output, *, device_row='1', device_name=None, tag
     if native_timeout <= 0:
         raise ValueError('--native-timeout must be positive')
     sources = dict(tags_manifest=tags_manifest, aglink_cache=aglink_cache, cache_receipt=cache_receipt)
+    if tags_file:
+        sources['tags_file'] = tags_file
+    if tia_project and (cache_receipt or not aglink_cache) and Path(tia_project).suffix.casefold().startswith('.zap'):
+        sources['tia_archive'] = tia_project
     source_hashes = s7plus_source_hashes(**sources)
     manifest = load_manifest(Path(tags_manifest), tia_plc=tia_plc) if tags_manifest else None
+    if tags_file:
+        if explicit_tags is not None:
+            raise ValueError('Specify only one explicit Siemens selection')
+        explicit_tags = load_explicit_s7plus_tags(
+            tags_file, tia_plc=tia_plc, expected_sha256=source_hashes['tags_file'])
+    elif explicit_tags is not None:
+        explicit_tags = explicit_selection(explicit_tags, tia_plc=tia_plc)
+    symbolic = isinstance(explicit_tags, dict)
+    if symbolic:
+        if manifest is not None and manifest != explicit_tags:
+            raise ValueError('Conflicting Siemens manifests: use a plain path list with --tags-manifest')
+        manifest = explicit_tags
+        explicit_tags = manifest['tags']
     attestation = check_s7plus_manifest_source(manifest, cache_receipt, tia_project, aglink_cache)
     out.parent.mkdir(parents=True, exist_ok=True)
     source_work = Path(tempfile.mkdtemp(prefix=f'{out.name}-native-', dir=out.parent))
@@ -929,20 +1000,40 @@ def sync_s7plus_offline(export, output, *, device_row='1', device_name=None, tag
         driver_dir=Path(driver_dir).resolve(strict=True) if driver_dir else None,
         timeout=native_timeout, tia_plc=tia_plc, manifest=manifest,
     )
-    if explicit_tags and isinstance(explicit_tags[0], dict):
+    requested_directions = {}
+    if symbolic:
         from mcs_device_s7plus import manifest_selection, _tree_paths, selection_cpu, select_root
         cpu = selection_cpu(selection, manifest, tia_plc)
         alias = select_root(selection.tree, cpu).name
         available = {path: parts for path, parts in _tree_paths(selection.tree)[0].items() if parts[0] == alias}
-        explicit_tags = [path for path, _ in manifest_selection(explicit_tags, available)]
-    elif explicit_tags and selection.provenance.get('projected_prefixes'):
+        if family == 'Pro':
+            # Match explicit symbols against the same selected-root projection as the patch planner.
+            from pro_s7plus_payload import table_manifest
+            projected = table_manifest(manifest, available, selection.provenance.get('projected_prefixes'),
+                                       cache=selection.cache, provenance=selection.provenance)
+            explicit_tags = projected['tags']
+        matched = manifest_selection(explicit_tags, available)
+        if not matched:
+            raise ValueError('No authorized Siemens symbol survived selection')
+        explicit_tags = [path for path, _ in matched]
+        requested_directions = {path: row['rw_dir'] for path, row in matched if 'rw_dir' in row}
+    elif explicit_tags:
         from pro_s7plus_payload import project_path
-        explicit_tags = [project_path(t, selection.provenance['projected_prefixes']) for t in explicit_tags]
-    if attestation == 'manifest_cache_hash':
-        if sha(selection.cache) != manifest['provenance']['aglink_cache_sha256']:
-            raise ValueError('Staged Siemens cache differs from its manifest hash')
-    elif attestation and attestation != "detached_manifest_no_fingerprint":
-        if not s7plus_snapshot_matches(manifest, selection.provenance.get('staged_project_pre_post_sha256', {})):
+        paths = []
+        for item in explicit_tags:
+            row = {'tag': item} if isinstance(item, str) else item
+            path = row.get('tag') or row.get('plc_tag') or row.get('path')
+            path = project_path(path, selection.provenance.get('projected_prefixes') or {})
+            paths.append(path)
+            if 'rw_dir' in row:
+                requested_directions[path] = row['rw_dir']
+        explicit_tags = paths
+    expected_cache = ((manifest or {}).get('provenance') or {}).get('aglink_cache_sha256')
+    if (expected_cache or attestation == 'manifest_cache_hash') and sha(selection.cache) != expected_cache:
+        raise ValueError('Staged Siemens cache differs from its manifest hash')
+    if attestation and attestation not in ('manifest_cache_hash', 'detached_manifest_no_fingerprint'):
+        if not s7plus_snapshot_matches(manifest, selection.provenance.get('staged_project_pre_post_sha256', {}),
+                                       source_sha256=selection.provenance.get('cache_source_sha256')):
             raise ValueError('Staged Siemens source changed after manifest validation')
         selection.provenance['cache_snapshot_matched'] = True
     if attestation:
@@ -957,10 +1048,26 @@ def sync_s7plus_offline(export, output, *, device_row='1', device_name=None, tag
     )
     if plan.get('project_family', family) != family:
         raise ValueError('Siemens patch codec disagrees with the exported project family')
+    if family == 'Pro':
+        from pro_s7plus_sync import check_status, window_status
+        status = window_status(export, objdata)
+        check_status(status, plan['allocated_objects'])
+        if status != window_status(export, plan['new_od_raw']):
+            raise ValueError('Pro global device status objects changed')
     if (source_hashes != s7plus_source_hashes(**sources)
             or (aglink_cache and source_hashes['aglink_cache'] != sha(selection.cache))
+            or ('tia_archive' in sources and source_hashes['tia_archive'] != selection.provenance.get('cache_source_sha256'))
             or (cache_receipt and source_hashes['cache_receipt'] != selection.provenance.get('cache_receipt_sha256'))):
-        raise ValueError('Siemens manifest, cache or receipt changed during patch preparation')
+        raise ValueError('Siemens manifest, archive, cache or receipt changed during patch preparation')
+    require_writable_manifest(manifest)
+    for row in plan['allocated_objects']:
+        if row['path'] in requested_directions:
+            direction = requested_directions[row['path']]
+            if (type(direction) is not int or direction not in (0, 1, 2)
+                    or direction != row.get('planned_access', row.get('access'))):
+                raise ValueError('Siemens patch differs from the explicit read/write direction')
+    if family == 'Pro':
+        check_pro_patch_directions(plan)
     plan.update(project_family=family, project_version=export.index.get('project_version'),
                 wnddevice_sha256=sha(plan['new_wd_raw']), objdata_sha256=sha(plan['new_od_raw']),
                 source_file_hashes=source_hashes)
@@ -1054,7 +1161,7 @@ def main():
             tia_project=args.tia_project,tia_plc=args.tia_plc,aglink_cache=args.aglink_cache,
             cache_receipt=args.cache_receipt,driver_dir=args.s7plus_driver_dir,
             native_timeout=args.native_timeout if args.native_timeout is not None else 60,
-            include_udts=args.include_udts,explicit_tags=load_explicit_s7plus_tags(args.tags_file),
+            include_udts=args.include_udts,tags_file=args.tags_file,
             prefixes=args.tag_prefix,globs=args.filter,regexes=args.regex,
             direction_policy=args.s7plus_direction_policy or 'tia',
             reuse_existing_obj=args.reuse_existing_obj, var_prefix=args.var_prefix,

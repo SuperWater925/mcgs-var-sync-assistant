@@ -124,6 +124,12 @@ namespace McgsInternalBridge {
                         Directions.Add(path,(int)selector["rw_dir"]);
                     }
                 }
+                if (input.ContainsKey("path_prefixes") && Prefixes.Count == 0)
+                    throw new ArgumentException("Empty S7Plus path prefixes.");
+                if (input.ContainsKey("tags") && Tags.Count == 0 && (write || Prefixes.Count != 0 || Output != null))
+                    throw new ArgumentException("Empty S7Plus tags cannot import, export or select by prefix.");
+                if (write && !All && Tags.Count == 0 && Prefixes.Count == 0)
+                    throw new ArgumentException("Missing S7Plus selection.");
                 if (!HasSource && (write || Output != null || input.ContainsKey("tags") || input.ContainsKey("path_prefixes")))
                     throw new ArgumentException("A source is required for selection, export or import.");
             }
@@ -158,8 +164,8 @@ namespace McgsInternalBridge {
             internal readonly List<S7Channel> Final, Added = new List<S7Channel>(), Created = new List<S7Channel>();
             internal readonly Dictionary<int,S7Channel> Rebind = new Dictionary<int,S7Channel>();
             internal readonly List<Row> Rows = new List<Row>(), Conflicts = new List<Row>(), Unsupported = new List<Row>();
-            internal int Tags, Blocks, UdtsSkipped, Preserved;
-            internal bool Valid { get { return Conflicts.Count == 0 && Unsupported.Count == 0; } }
+            internal int Tags, Blocks, UdtsSkipped, Preserved, Requested;
+            internal bool Valid { get { return Requested > 0 && Rows.Count == Requested && Conflicts.Count == 0 && Unsupported.Count == 0; } }
 
             static bool Legal(int value) {
                 return value == '_' || Char.IsLetterOrDigit(Char.ConvertFromUtf32(value), 0);
@@ -206,7 +212,7 @@ namespace McgsInternalBridge {
                     ProS7Native.Channel next;
                     if (old.Path != row.Tag || old.NativeType != row.Kind ||
                         !byPath.TryGetValue(row.Tag,out next) || old.NativeType != next.NativeType ||
-                        old.DataType != next.DataType || old.RwDir != next.RwDir)
+                        old.ProjectKey != next.ProjectKey || old.DataType != next.DataType || old.RwDir != next.RwDir)
                         Problem(row.Tag,row.Variable,"existing_driver_metadata_changed");
                 }
             }
@@ -240,16 +246,18 @@ namespace McgsInternalBridge {
                     int pos;
                     bool old = existing.TryGetValue(tag,out pos);
                     if (old && current[pos].Kind != leaf.NativeType) Problem(tag,current[pos].Variable,"existing_channel_type_changed");
-                    int split = tag.IndexOf('.');
-                    var group = split > 0 ? tag.Substring(split + 1) : "";
-                    if (group.StartsWith("Tags.",StringComparison.OrdinalIgnoreCase)) ++Tags;
-                    else if (group.StartsWith("Blocks.",StringComparison.OrdinalIgnoreCase)) ++Blocks;
-                    else if (group.StartsWith("UDTs.",StringComparison.OrdinalIgnoreCase) && !options.Udts) {
+                    // Group comes from the second actual member in the type tree.
+                    // A display alias can itself contain dots or the word "Blocks".
+                    if (leaf.Group == "tags") ++Tags;
+                    else if (leaf.Group == "blocks") ++Blocks;
+                    else if (leaf.Group == "udts" && !options.Udts) {
                         ++UdtsSkipped;
                         if (options.Tags.ContainsKey(tag)) Problem(tag,null,"udt_excluded");
                         continue;
                     }
                     if (!options.Selected(tag)) continue;
+                    // Count the request before direction, type and alias checks can drop a row.
+                    ++Requested;
                     int requested;
                     if (leaf.NativeType < 1 || leaf.NativeType > 3 ||
                         (options.Directions.TryGetValue(tag,out requested) && requested != leaf.RwDir)) {
@@ -320,7 +328,8 @@ namespace McgsInternalBridge {
                         Rebind.Add(pos,row);
                         Final[pos] = row;
                     }
-                    Rows.Add(new Row {{"tag",tag},{"var_name",row.Variable},{"native_type",row.Kind},{"data_type",leaf.DataType},
+                    Rows.Add(new Row {{"tag",tag},{"project_key",leaf.ProjectKey},{"var_name",row.Variable},
+                        {"native_type",row.Kind},{"data_type",leaf.DataType},
                         {"rw_dir",leaf.RwDir},{"existing_channel",old},{"create_variable",create}});
                 }
                 foreach (string tag in existing.Keys) if (!paths.Contains(tag)) Problem(tag,null,"replacement_loses_existing_channel");

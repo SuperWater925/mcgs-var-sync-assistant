@@ -1,4 +1,5 @@
 """Known existing ObjData alarm layouts and metadata-only mutations."""
+from test_factory_data import requires_templates
 import copy
 from pathlib import Path
 import struct
@@ -31,6 +32,7 @@ def sample_project(family, *, default_source=False, messages=('Test alarm descri
 
 
 class OfflineAlarmTests(unittest.TestCase):
+    @requires_templates('Stu', 'Pro')
     def test_alarm_enabled_edits_only_the_selected_checkbox_word(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -60,6 +62,7 @@ class OfflineAlarmTests(unittest.TestCase):
                 m.edit_data(data, {'alarm_edits': [{**identity, 'sha256': selected['sha256'], 'enabled': True}]})
                 self.assertEqual(data, original)
 
+    @requires_templates('Stu', 'Pro')
     def test_message_retarget_preserves_the_application_dictionary_and_other_alarms(self):
         for family, start in (('Stu',16), ('Pro',12)):
             with self.subTest(family=family):
@@ -94,6 +97,7 @@ class OfflineAlarmTests(unittest.TestCase):
                 changed_blob = m.f.archive(m.system(data,'ObjData')['lbContext'])
                 self.assertEqual(len(original_blob)-len(changed_blob),6)
 
+    @requires_templates('Stu', 'Pro')
     def test_upper_limit_uses_native_width_and_retains_unknown_parameter_sources(self):
         for family, format_code in (('Stu','<d'), ('Pro','<f')):
             with self.subTest(family=family):
@@ -123,6 +127,7 @@ class OfflineAlarmTests(unittest.TestCase):
                 after, = m.inspect_data(data)['alarm_definitions']
                 self.assertEqual(after['upper_limit_value'],struct.unpack(format_code,encoded)[0])
 
+    @requires_templates('Stu', 'Pro')
     def test_switch_equals_uses_native_base_value_only_for_exact_default_source(self):
         for family, format_code in (('Stu','<d'), ('Pro','<f')):
             with self.subTest(family=family):
@@ -161,6 +166,7 @@ class OfflineAlarmTests(unittest.TestCase):
                 m.edit_data(data,{'alarm_edits':[{**selection,'switch_equals_value':0}]})
                 self.assertEqual(data,original)
 
+    @requires_templates('Stu', 'Pro')
     def test_existing_metadata_preserves_all_other_bytes_and_rejects_unknown_mirrors(self):
         for family in ('Stu','Pro'):
             with self.subTest(family=family):
@@ -196,6 +202,7 @@ class OfflineAlarmTests(unittest.TestCase):
                 self.assertEqual([(old,new) for old,new in zip(before_raw,after_raw) if old!=new],[(7,42)])
                 self.assertEqual(set(k for k in data if data[k]!=original[k]),{'System'})
 
+    @requires_templates('Stu', 'Pro')
     def test_nonempty_physical_table_reports_objdata_without_authorizing_edits(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):

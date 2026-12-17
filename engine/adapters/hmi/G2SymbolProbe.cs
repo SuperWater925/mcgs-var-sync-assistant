@@ -245,7 +245,7 @@ internal static class G2SymbolProbe
     {
         input = Path.GetFullPath(input);
         output = Path.GetFullPath(output);
-        Check(File.Exists(input) && !File.Exists(output) &&
+        Check(File.Exists(input) && !File.Exists(output) && !Directory.Exists(output) &&
               IsTiaProject(input) && output.EndsWith(".aglink", StringComparison.OrdinalIgnoreCase),
               "input_or_output");
         string previous = Environment.CurrentDirectory;
@@ -257,12 +257,17 @@ internal static class G2SymbolProbe
             Environment.CurrentDirectory = Path.GetDirectoryName(output);
             uint status = load(AnsiPath(input),out root,0);
             report["load"] = "0x" + status.ToString("X8");
+            report["root_nonnull"] = root != IntPtr.Zero;
+            Check(!File.Exists(output) && !Directory.Exists(output) &&
+                  (!tree || (!File.Exists(output + ".tree") && !Directory.Exists(output + ".tree"))),
+                  "unexpected_load_output");
             if (status == 0xFFFA0075 && root == IntPtr.Zero && CanRetryAlias(input))
                 return report;
             Check(status == 0 && root != IntPtr.Zero, "project_load_0x" + status.ToString("X8"));
             uint count;
             Check(children(root,out count) == 0 && count > 0, "empty_symbols");
             report["children"] = count;
+            Check(!File.Exists(output) && !Directory.Exists(output), "unexpected_save_output");
             uint saved = save(root,AnsiPath(output));
             Check(saved == 0 && File.Exists(output), "save_0x" + saved.ToString("X8"));
             report["save"] = saved;

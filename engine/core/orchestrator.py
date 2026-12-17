@@ -17,9 +17,10 @@ from engine.adapters.hmi import driver_registry, stu_inventory
 from engine.adapters.plc.codesys_plcopen import CodesysPlcopenAdapter
 from engine.adapters.plc.inovance_ifa import InovanceIfaAdapter
 from engine.adapters.plc.tabular_plc import TabularPlcAdapter
-from engine.adapters.plc.tia_portal import TiaPortalAdapter
+from engine.adapters.plc.tia_portal import TiaPortalAdapter, _catalog_incomplete, _is_preview
 from engine.adapters.plc.tia_daemon import TiaDaemonClient
 from engine.ir.models import BindingConfig, CanonicalTagIR, DiffAction, new_id
+from .diff_engine import align_ifa_programs
 from .errors import report_error
 from .execution import evidence, mode_of, public_evidence, writable
 from .ifa_watcher import IfaProjectWatcher
@@ -139,6 +140,9 @@ def _source_evidence(binding):
             if not digest:
                 raise ValueError("缺失同源符号或连接回执，请重新扫描")
             result[key] = digest
+    if options.get("logical_device_row") is not None:
+        result["device"] = [str(options["logical_device_row"]), str(options["window_key"]),
+                            binding.hmi_device, options.get("full_path")]
     return result
 
 
@@ -262,17 +266,23 @@ class Orchestrator:
         return self.pro if binding.hmi_platform == "mcgs_pro" else self.hmi
 
     @staticmethod
-    def _for_cpu(binding, cpu):
-        # Keep the stored binding
-        # on auto, but pin the same controller for snapshot and later apply.
+    def _for_cpu(binding, cpu, identity=None):
+        # Only the verified receipt (or the saved scan context on replay)
+        # establishes station identity. Never consult user HMI options here.
+        if binding.plc_platform == "tia_portal" and identity:
+            from engine.adapters.plc.tia_portal import _check_cpu
+            key = _check_cpu(dict(identity, cpu_name=cpu or identity.get("plc_name")), binding.plc_cpu)
+            return replace(binding, plc_cpu=key)
         if not cpu:
             # A detached XML directory can lack a collector receipt entirely.
             # It remains useful for a read-only diff, never guess a CPU name.
             return binding
         if not isinstance(cpu, str) or not cpu.strip():
             raise ValueError("采集回执的 CPU 名称无效")
-        if (binding.plc_cpu and binding.plc_cpu.casefold() != cpu.casefold()
-                and binding.plc_cpu.casefold() not in cpu.casefold().split("/")):
+        allowed = {cpu.casefold()}
+        if "/" in cpu:
+            allowed.update(cpu.casefold().split("/", 1))
+        if binding.plc_cpu and binding.plc_cpu.casefold() not in allowed:
             raise ValueError("采集 CPU 与绑定不符，请重新扫描")
         return replace(binding, plc_cpu=cpu)
 
@@ -384,15 +394,19 @@ class Orchestrator:
                         collected = plc.collect(binding, raw_root=raw_root, force_full=force_full, **options)
                 trace.collected(plc.last_receipt)
                 cpu = plc.last_receipt.get("resolved_cpu") or plc.last_receipt.get("cpu_name")
-                preview = bool(plc.last_receipt.get("preview_only"))
+                identity = {k: plc.last_receipt.get(k) for k in
+                            ("device_name", "plc_name", "qualified_name") if plc.last_receipt.get(k)} if tia else {}
+                receipt = plc.last_receipt
+                incomplete = (_catalog_incomplete(receipt) if tia else receipt.get("complete") is not True)
+                partial = bool(incomplete or receipt.get("partial_export") or receipt.get("skipped_blocks")
+                               or receipt.get("incomplete_reasons") or receipt.get("catalog_errors"))
+                preview = bool(incomplete or (_is_preview(receipt) if tia else
+                               receipt.get("preview_only") or partial))
                 if preview:
                     can_write = False
-                if tia and binding.plc_cpu and binding.plc_cpu.casefold() == str(
-                        plc.last_receipt.get("device_name") or "").casefold():
-                    binding = replace(binding, plc_cpu=cpu)
-                binding = self._for_cpu(binding, cpu)
+                binding = self._for_cpu(binding, cpu, identity)
                 tags = filter_view(binding, collected, baseline)
-                if tia and plc.last_receipt.get("partial_export"):
+                if partial:
                     # An omitted block is not evidence that its variables disappeared.
                     observed_keys = {t.normalized_key for t in tags}
                     tags = [*tags, *(replace(t, eligibility="pending_validation", content_hash="")
@@ -422,6 +436,8 @@ class Orchestrator:
                     channels, variables, refs = self._snapshot(binding, raw, tags, sha, device_evidence=device_evidence,
                                                               baseline=baseline)
                 trace.snapshot_complete = True
+                if binding.hmi_mode == "online_stu" and (trace.hmi_preview or not self._clean_stu_scan(trace)):
+                    preview, can_write = True, False
                 if hmi.fingerprint(binding) != sha:
                     raise ValueError("读取期间 HMI 已变化，请重新扫描")
                 # Only an observed module identifies the two Pro subtypes with
@@ -429,54 +445,82 @@ class Orchestrator:
                 planning = binding if can_write else replace(binding, hmi_options=dict(
                     binding.hmi_options, observed_ui_module=device_evidence.get("module", "")))
                 with stage("diff_ms"):
-                    retired = retired_mappings(planning, baseline, tags, channels, variables)
+                    moves, review = [], set()
+                    if binding.plc_platform == "inovance_ifa" and not partial:
+                        baseline, channels, moves, review = align_ifa_programs(
+                            binding, receipt, tags, baseline, channels, variables)
+                    retired = [] if partial or preview else retired_mappings(
+                        planning, baseline, tags, channels, variables)
+                    if review:
+                        # A coalesced removal can be represented by a different
+                        # channel of the same variable. Protect both the ledger
+                        # and live IDs before archiving, adopting or projecting.
+                        blocked_ids = {row.hmi_var_id for rows in (baseline, channels) for row in rows
+                                       if row.hmi_var_id is not None
+                                       and (row.canonical_key or "ifa::" + row.symbolic_path).casefold() in review}
+                        retired = [t for t in retired if t.normalized_key not in review
+                                   and t.hmi_var_id not in blocked_ids]
                     if retired:
                         keys = {t.normalized_key for t in retired}
                         baseline = [t for t in baseline if t.normalized_key not in keys]
                     refresh = []
                     plan, adopted = plan_inventory(planning, run_id, baseline, tags, channels, variables, refs,
                                                    refresh=refresh)
+                if review:
+                    plan = replace(plan, items=[
+                        replace(i, action=DiffAction.CONFLICT_HMI_DRIFT, execution_tier="require_confirm",
+                                cleanup_mode="review_only", approved_channel_paths=(),
+                                reason="旧程序与当前实例无法唯一对应，请核对控制器、程序声明和通道")
+                        if (i.canonical_key.casefold() in review or (i.old_key or "").casefold() in review
+                            or i.hmi_var_id in blocked_ids
+                            or i.old_tag and i.old_tag.hmi_var_id in blocked_ids) else i for i in plan.items])
+                    adopted = [t for t in adopted if t.normalized_key not in review and t.hmi_var_id not in blocked_ids]
+                    refresh = [t for t in refresh if t.normalized_key not in review and t.hmi_var_id not in blocked_ids]
                 scan_info = evidence(config, binding, dict(project_sha256=sha, channel_count=len(channels),
                                                             variable_count=len(variables)))
                 if preview:
                     scan_info.update(real_write_supported=False, execution_mode="read_only")
                     scan_info["receipt"].update(real_write_supported=False, execution_mode="read_only")
-                if tia and plc.last_receipt.get("partial_export"):
+                if partial:
                     # A cold-start inventory may also contain untracked points.
-                    uncertain = {DiffAction.DELETE, DiffAction.RENAME_CANDIDATE, DiffAction.ORPHAN_HMI_VARIABLE}
+                    uncertain = {DiffAction.DELETE, DiffAction.RENAME_CANDIDATE, DiffAction.ORPHAN_HMI_VARIABLE,
+                                 DiffAction.VISIBILITY_REVOKED}
                     plan = replace(plan, items=[
                         replace(i, action=DiffAction.CONFLICT_HMI_DRIFT, execution_tier="require_confirm",
-                                reason="部分块未能导出，无法据此推断变量已删除或改名")
+                                cleanup_mode="review_only", approved_channel_paths=(), reason="来源不完整，无法据此推断变量已删除、撤权或改名")
                         if i.action in uncertain else i for i in plan.items])
                 plan = replace(plan, **scan_info)
                 safe = [i.item_id for i in plan.items if i.execution_tier == "auto_apply"]
                 risks = plan.summary["require_confirm_count"]
                 status = "pending_confirmation" if risks else ("planned" if safe else "unchanged")
                 context = {k: plc.last_receipt.get(k) for k in ("xml_path", "xml_sha256")}
-                context["preview_only"] = preview
+                context.update(preview_only=preview, partial_export=partial, cpu_identity=identity,
+                               plan_safety_version=self.db.PLAN_SAFETY_VERSION)
                 context["source_pin"] = source_pin
-                if preview:
+                if preview or partial:
                     adopted = []
                 context["adoptable"] = [tag.to_dict() for tag in adopted]
-                refresh_now = can_write and (binding.hmi_mode != "online_stu" or self._clean_stu_scan(trace))
+                refresh_now = can_write and not partial and (binding.hmi_mode != "online_stu" or self._clean_stu_scan(trace))
                 archive_now = retired and refresh_now
-                if retired and not archive_now:
+                if retired and not archive_now and not preview and not partial:
                     context["retired_mappings"] = [t.to_dict() for t in retired]
                 with self.db.transaction():
                     self.db.save_plan(plan, status, sha, raw_root=str(raw) if raw else None,
                                       context=context, resolved_cpu=binding.plc_cpu)
                     if archive_now:
                         self.db.archive_retired_mappings(bid, retired)
+                    if refresh_now and moves:
+                        self.db.migrate_program_keys(bid, moves)
                     if refresh_now and refresh:
                         self.db.save_mappings(bid, refresh)
                         updates = {t.normalized_key: t for t in refresh}
                         baseline = [updates.get(t.normalized_key, t) for t in baseline]
-                    if auto_execute_safe and can_write and config.sync_policy == "option_a" and adopted:
+                    if auto_execute_safe and can_write and not partial and config.sync_policy == "option_a" and adopted:
                         self._refresh_matches(bid, baseline, adopted)
                 result = None
                 if safe and auto_execute_safe and can_write:
                     if tia and binding.hmi_mode == "online_stu" and trace.preimage is not None:
-                        trace.auto_route = (config, self._for_cpu(route, cpu))
+                        trace.auto_route = (config, self._for_cpu(route, cpu, identity))
                     with stage("apply_ms"):
                         result = self.apply(bid, run_id, item_ids=safe, automatic=True)
                     if result["applied_count"]:
@@ -490,7 +534,8 @@ class Orchestrator:
                     "xml_cache_hits", "support_counts", "elapsed_ms", "tag_count", "filtered_count",
                     "ir_cache_hit", "reused_connection", "connect_ms", "collection_ms",
                     "warnings", "skipped_blocks", "preview_only")}
-                collection["resolved_cpu"] = binding.plc_cpu
+                collection.update(resolved_cpu=binding.plc_cpu, preview_only=preview, complete=not partial,
+                                  partial_export=partial, **identity)
                 diagnostics = trace.finish()
                 scan_info["receipt"].update(diagnostics)
                 if result is not None:
@@ -506,7 +551,7 @@ class Orchestrator:
                 # ID), or an already recorded, provably read-only refusal.
                 current = self.db.get_run(bid, run_id)
                 if current["status"] != "failed" and not current.get("error_message"):
-                    self.db.fail_run(bid, run_id, message)
+                    self.db.fail_run(bid, run_id, error)
                 if message != str(error) and type(error) in (RuntimeError, ValueError):
                     raise type(error)(message) from None
                 raise
@@ -553,11 +598,12 @@ class Orchestrator:
                 raise ValueError("请先扫描存量工程")
             self.db.assert_current(bid, run_id)
             row = self.db.get_run(bid, run_id)
-            if row["context"].get("preview_only"):
-                raise ValueError("未保存的 PLC 预览不能更新正式台账")
+            if row["context"].get("preview_only") or row["context"].get("partial_export"):
+                raise ValueError("来源不完整或保存状态未确认，预览不能更新正式台账")
             if (not row["plan"] or row["status"] in ("failed", "superseded")
                     or self._hmi(binding).fingerprint(binding) != row["snapshot_sha256"]):
                 raise ValueError("对账证据缺失或 HMI 已变化，请重新扫描")
+            self.db.require_safe_plan(row)
             rows = [CanonicalTagIR.from_dict(t) for t in row["context"].get("adoptable", ())]
             # A partial commit may already have superseded the scanned
             # metadata or removed the identity on another linked channel.
@@ -695,11 +741,16 @@ class Orchestrator:
             row = self.db.get_run(bid, run_id)
             self.db.assert_current(bid, run_id)
             if row["context"].get("preview_only"):
-                raise ValueError("未保存的博图工程仅供预览，请保存后重新扫描再写入")
+                raise ValueError("未保存或未确认完整保存的工程仅供预览，请保存后重新扫描再写入")
             plan, done = row["plan"], row["applied_ids"]
             if not plan or row["status"] in ("failed", "superseded"):
                 raise ValueError("计划不可执行，请重新扫描")
-            binding = self._for_cpu(config, row["resolved_cpu"])
+            # A caller may replay an old mixed plan with only a subset selected.
+            # Gate the entire plan before routing, preflight, dry run or backups.
+            if any(i.action not in (DiffAction.ADD, DiffAction.UPDATE_METADATA)
+                   or i.approved_channel_paths or i.cleanup_mode for i in plan.items):
+                self.db.require_safe_plan(row)
+            binding = self._for_cpu(config, row["resolved_cpu"], row["context"].get("cpu_identity"))
             choices = {i.item_id: i for i in plan.items}
             # Only an explicit selection on this request can override business
             # references. Never persist the grant, including across dry runs.
@@ -713,6 +764,16 @@ class Orchestrator:
             if automatic and any(choices[k].execution_tier != "auto_apply" for k in item_ids):
                 raise ValueError("禁止自动执行待确认项")
             selected = [choices[k] for k in item_ids if k not in done]
+            for item in selected:
+                if item.action == DiffAction.CONFLICT_HMI_DRIFT and item.cleanup_mode == "review_only":
+                    raise ValueError("当前绑定无法核实或未获完整退役授权，请先核对")
+                if item.action in (DiffAction.DELETE, DiffAction.VISIBILITY_REVOKED,
+                                   DiffAction.RENAME_CANDIDATE, DiffAction.ORPHAN_HMI_VARIABLE):
+                    if row["context"].get("partial_export"):
+                        raise ValueError("来源不完整或尚未取得全部绑定授权，禁止删除或改名")
+                if binding.hmi_platform == "mcgs_pro" and item.new_tag is not None:
+                    from .comments import checked_comment
+                    checked_comment(item.new_tag.comment, max_units=4096)
             online_delete = (plan.execution_mode in ("online_stu", "online_stu_freetag")
                              and any(i.action in stu_inventory._HOT_REMOVALS for i in selected))
             if online_delete:
@@ -727,7 +788,10 @@ class Orchestrator:
             if automatic and trace and trace.run_id == run_id and trace.auto_route:
                 from engine.adapters.hmi.auto_route import verify_stu_reuse
                 expected, routed = trace.auto_route
-                if expected != config or routed.plc_cpu != binding.plc_cpu or done:
+                # Reconcile both cached and configured selectors against the same
+                # station/software pair before reusing the live connection.
+                routed = self._for_cpu(routed, binding.plc_cpu, row["context"].get("cpu_identity"))
+                if expected != config or routed.plc_cpu.casefold() != binding.plc_cpu.casefold() or done:
                     raise ValueError("自动提交前绑定或执行进度已变化，请重新扫描")
                 with stage("route_recheck_ms"):
                     binding = verify_stu_reuse(routed, self.root, row["context"]["source_pin"]["connection"])
@@ -851,14 +915,19 @@ class Orchestrator:
                         applied_count=len(accepted), skipped_count=skipped, backup_id=backup_id,
                         details=details, **evidence(config, binding, receipt, committed=bool(backup_id)))
 
-    def rollback(self, bid, backup_id, *, published_copy=None, force=False):
+    def rollback(self, bid, backup_id, *, published_copy=None, force=False, confirm_backup_id=None):
         if type(force) is not bool:
             raise ValueError("force 须为布尔值")
         with self._lock(bid), self.db.transaction():
             config = self._binding(bid)
+            writable(config, required=True)
             record = self.db.get_backup(bid, backup_id)
-            if not force and (record["execution_mode"] == "archived" or record["restored_at"]):
+            if record["investigation_only"]:
+                raise ValueError("写入结果未确认，该备份仅供调查，禁止回滚")
+            if record["execution_mode"] == "archived" or record["restored_at"]:
                 raise ValueError("旧工程备份或已还原的备份不能用于本次回滚")
+            if force and (not backup_id or confirm_backup_id != backup_id or published_copy is not None):
+                raise ValueError("强制恢复须明确确认同一备份 ID，且不可指定发布副本")
             if force:
                 from engine.adapters.hmi.auto_route import assert_offline_available
                 mode = "offline_mcp" if config.hmi_platform == "mcgs_pro" else "offline_mcs"

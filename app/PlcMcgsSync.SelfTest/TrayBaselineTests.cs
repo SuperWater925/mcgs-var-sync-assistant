@@ -34,7 +34,7 @@ internal static class TrayBaselineTests
         }
 
         using var transport = new ContractTransport();
-        using var http = new HttpClient(transport);
+        using var http = transport.CreateClient();
         IEngineApi client = new EngineApiClient(http);
         const string route = "POST /api/bindings/old%2Fline%20%231/adopt-baseline";
         const string id = "old/line #1";
@@ -111,8 +111,8 @@ internal static class TrayBaselineTests
                 ReferenceChecked = false, ScanComplete = false, BlockedByReferences = true
             };
             var automatic = new ReviewRow(legacy, true, false);
-            Check(automatic is { Safe: true, Selected: true, Available: true, Blocked: false },
-                action + " · explicit [] overrides legacy risk flags");
+            Check(automatic is { Safe: false, Selected: false, Available: true, Blocked: false },
+                action + " · review_only still needs manual selection when references are empty");
             var policyB = new ReviewRow(legacy, true, true);
             Check(policyB is { Safe: false, Selected: false, Available: true }, action + " · policy B is manual");
             foreach (var item in new[] { legacy with { HmiReferences = null },

@@ -16,12 +16,16 @@
     <EmbeddedResource Include="../PlcMcgsSync.App/DiffPanel.xaml" LogicalName="DiffPanel.xaml" />
     <Compile Include="../PlcMcgsSync.App/Contracts.cs" Link="Contracts.cs" />
     <Compile Include="../PlcMcgsSync.App/EngineApiClient.cs" Link="EngineApiClient.cs" />
+    <Compile Include="../PlcMcgsSync.App/EngineIdentity.cs" Link="EngineIdentity.cs" />
     <Compile Include="../PlcMcgsSync.App/ReviewRow.cs" Link="ReviewRow.cs" />
+    <Compile Include="../PlcMcgsSync.App/ViewIdentity.cs" Link="ViewIdentity.cs" />
+    <Compile Include="../PlcMcgsSync.App/RestoreHistory.cs" Link="RestoreHistory.cs" />
     <Compile Include="../PlcMcgsSync.App/ReviewSelection.cs" Link="ReviewSelection.cs" />
     <Compile Include="../PlcMcgsSync.App/ExecutionBadge.cs" Link="ExecutionBadge.cs" />
     <Compile Include="../PlcMcgsSync.App/StartupOptions.cs" Link="StartupOptions.cs" />
     <Compile Include="../PlcMcgsSync.App/EngineLauncher.cs" Link="EngineLauncher.cs" />
     <Compile Include="../PlcMcgsSync.App/UiSettings.cs" Link="UiSettings.cs" />
+    <Compile Include="../PlcMcgsSync.App/AtomicFile.cs" Link="AtomicFile.cs" />
     <Compile Include="../PlcMcgsSync.App/TrayService.Core.cs" Link="TrayService.Core.cs" />
     <Compile Include="../PlcMcgsSync.App/PlatformOptions.cs" Link="PlatformOptions.cs" />
     <Compile Include="../PlcMcgsSync.App/DriverSelection.cs" Link="DriverSelection.cs" />

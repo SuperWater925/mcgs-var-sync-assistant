@@ -72,6 +72,7 @@ namespace TiaOpennessCollector
         private static int Main(string[] args)
         {
             Console.OutputEncoding = Json.Utf8;
+            var output = Console.Out; // Daemon.Run redirects Console.Out to diagnostics.
             var watch = Stopwatch.StartNew();
             try
             {
@@ -92,19 +93,61 @@ namespace TiaOpennessCollector
             }
             catch (Exception error)
             {
-                string code = Report(error, out string message);
-                Console.WriteLine(Json.Codec.Serialize(new { ok = false, error_code = code, error = message,
-                    open_projects = (error as CollectorException)?.OpenProjects }));
+                output.WriteLine(Failure(error, args.FirstOrDefault(), out string code));
                 return code == "INVALID_ARGUMENT" ? 2 : 1;
             }
         }
 
-        internal static string Report(Exception error, out string message)
+        internal static string[] NormalizeOpenProjects(IEnumerable<string> paths)
+        {
+            // Diagnostic data only. Do not resolve shares, probe files or turn relative
+            // paths into apparently valid projects under the collector's working directory.
+            var result = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var invalid = Path.GetInvalidFileNameChars();
+            foreach (var raw in paths ?? Array.Empty<string>())
+            {
+                if (string.IsNullOrWhiteSpace(raw) || raw.Any(char.IsControl)) continue;
+                var path = raw.Trim().Replace('/', '\\');
+                if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) path = @"\\" + path.Substring(8);
+                else if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) path = path.Substring(4);
+                bool unc = path.StartsWith(@"\\", StringComparison.Ordinal);
+                if (!unc && (path.Length < 3 || path[1] != ':' || path[2] != '\\' ||
+                    !((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')))) continue;
+                var parts = path.Substring(unc ? 2 : 3).Split('\\');
+                if ((unc && parts.Length < 3) || parts.Any(p => string.IsNullOrWhiteSpace(p) ||
+                    p.IndexOfAny(invalid) >= 0 || p == "." || p == "..")) continue;
+                if (TiaRelease.ForProject(path) != null) result.Add(path);
+            }
+            return result.ToArray();
+        }
+
+        internal static string Failure(Exception error, string command, out string code)
+        {
+            code = Report(error, out string message, out string[] projects);
+            return Json.Codec.Serialize(new { ok = false, schema = Json.Schema, command,
+                error_code = code, error = message, open_projects = projects });
+        }
+
+        internal static string Report(Exception error, out string message) => Report(error, out message, out _);
+
+        internal static string Report(Exception error, out string message, out string[] projects)
         {
             while (error is TargetInvocationException && error.InnerException != null) error = error.InnerException;
-            string code = (error as CollectorException)?.Code ?? (error is IOException ? "IO_ERROR" :
-                error is UnauthorizedAccessException ? "ACCESS_DENIED" : "OPENNESS_ERROR");
-            message = error.Message;
+            // Keep the first authoritative code, message and paths together, even
+            // through wrappers. Project names can contain arbitrary error keywords.
+            for (var cause = error; cause != null; cause = cause.InnerException)
+                if (cause is CollectorException failure && !string.IsNullOrWhiteSpace(failure.Code))
+                {
+                    error = failure;
+                    break;
+                }
+            var reported = error as CollectorException;
+            string code = reported?.Code;
+            if (string.IsNullOrWhiteSpace(code))
+                code = TiaSessionClient.AccessDenied(error) ? "TIA_ACCESS_DENIED" :
+                    error is IOException ? "IO_ERROR" : "OPENNESS_ERROR";
+            message = string.IsNullOrWhiteSpace(error.Message) ? code : error.Message;
+            projects = NormalizeOpenProjects(reported?.OpenProjects);
             if (error is CollectorException && error.InnerException == null) Console.Error.WriteLine(code + ": " + message);
             else Console.Error.WriteLine(error);
             return code;
@@ -119,13 +162,11 @@ namespace TiaOpennessCollector
 
         internal static TiaSessionClient Connect(List<AssemblyLoader> installed, Options options, bool trackIdentity)
         {
-            var api = installed.SingleOrDefault(a => a.Release.Key == options.Release.Key);
-            if (api == null) throw new CollectorException("OPENNESS_NOT_FOUND", "No .NET Framework PublicAPI for " + options.Release.ApiFolder);
-            api.Load();
+            var api = AssemblyLoader.LoadForSession(installed, options.Release, out var processes);
             var session = new TiaSessionClient(api, options);
             try
             {
-                session.Connect(trackIdentity);
+                session.Connect(processes, trackIdentity);
                 return session;
             }
             catch
@@ -139,9 +180,11 @@ namespace TiaOpennessCollector
         {
             bool Matches(string value) => string.Equals(selector, value, StringComparison.OrdinalIgnoreCase);
             var matches = cpus.Where(c => string.IsNullOrWhiteSpace(selector) || Matches(c.Name) ||
-                Matches(c.PlcName) || Matches(c.DeviceName) || Matches(c.QualifiedName)).ToArray();
+                Matches(c.SoftwareName) || Matches(c.DeviceName) || Matches(c.QualifiedName)).ToArray();
             if (matches.Length == 0) throw new CollectorException("CPU_NOT_FOUND", selector ?? "No PLC software found.");
-            if (matches.Length > 1) throw new CollectorException("CPU_AMBIGUOUS",
+            if (matches.Length > 1 || matches[0].DiscoveryIncomplete &&
+                (string.IsNullOrWhiteSpace(matches[0].DeviceName) || !Matches(matches[0].QualifiedName)))
+                throw new CollectorException("CPU_AMBIGUOUS",
                 "Select one CPU with --cpu: " + string.Join(", ", matches.Select(c => c.QualifiedName ?? c.Name)));
             return matches[0];
         }

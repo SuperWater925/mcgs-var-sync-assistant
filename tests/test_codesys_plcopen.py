@@ -24,6 +24,37 @@ class CodesysPlcopenTests(unittest.TestCase):
                                 plc_cpu=cpu, plc_filter=filters)
         return self.adapter.collect(binding, raw_root=raw_root)
 
+    def test_receipt_distinguishes_actual_filtering_from_a_complete_controller(self):
+        source = self.write("""<project><instances><configurations>
+          <configuration name="A"><globalVars name="First"><variable name="X"><type><INT/></type></variable>
+          </globalVars><globalVars name="Second"><variable name="Y"><type><BOOL/></type></variable></globalVars>
+          </configuration><configuration name="B"><globalVars name="Other">
+          <variable name="Z"><type><BOOL/></type></variable></globalVars></configuration>
+          </configurations></instances></project>""")
+        for retain in (False, True):
+            self.adapter = CodesysPlcopenAdapter(retain_filtered=retain)
+            self.assertEqual(len(self.collect(source, "A", include_containers=["First", "Second"])), 2)
+            self.assertIs(self.adapter.last_receipt["complete"], True)
+            for names, count in ((["First"], 1), (["Other"], 2)):
+                self.collect(source, "A", include_containers=names)
+                self.assertEqual(self.adapter.last_receipt["filtered_count"], count)
+                self.assertIs(self.adapter.last_receipt["complete"], False)
+                self.assertIn("binding_filter", self.adapter.last_receipt["incomplete_reasons"])
+
+    def test_receipt_does_not_treat_unresolved_subtrees_or_empty_source_as_complete(self):
+        path = self.write("""<project><globalVars name="Cell">
+          <variable name="OK"><type><INT/></type></variable>
+          <variable name="Unknown"><type><derived name="Missing"/></type></variable>
+          </globalVars></project>""")
+        self.assertEqual(len(self.collect(path)), 2)
+        self.assertIs(self.adapter.last_receipt["complete"], False)
+        self.assertIn("unresolved_declaration", self.adapter.last_receipt["incomplete_reasons"])
+        self.assertEqual(len(self.collect(path, eligible_only=True)), 1)
+        self.assertIs(self.adapter.last_receipt["complete"], False)
+        with self.assertRaises(ValueError):
+            self.collect(self.write("<project/>"))
+        self.assertIs(self.adapter.last_receipt["complete"], False)
+
     def test_roles_override_conventional_names_and_survive_partial_members(self):
         source = self.write("""<SymbolConfiguration>
           <Header><ProjectInfo DeviceName="Line-A" AppName="Controller-α"/></Header>
@@ -60,6 +91,36 @@ class CodesysPlcopenTests(unittest.TestCase):
                          [(f"{app}.{group}.Motor.Ready", group, kind, dtype)
                           for app, dtype in [("Cell-A", "Bool"), ("Cell-B", "Int32")]
                           for group, kind in [("Cycle", "program"), ("Panel", "gvl")]])
+
+    def test_program_coverage_is_verified_per_resource_before_claiming_completeness(self):
+        program = """<pou name="Drive" pouType="program"><interface><localVars>
+          <variable name="Running" type="BOOL"/></localVars></interface></pou>"""
+        reference = '<pouInstance name="Active" typeName="Drive"/>'
+        for declarations, uses, issue in (
+                ("", reference, "missing_program"),
+                ("", '<pouInstance name="Active"/>', "missing_program"),
+                (program + program.replace("Drive", "drive"), reference, "ambiguous_program"),
+                ('<pou name="Drive" pouType="program"/>', reference, "missing_program_interface"),
+                (program.replace("</pou>", "<interface/></pou>"), reference, "ambiguous_program_interface"),
+                (program + program.replace("Drive", "Other"),
+                 reference + '<pouInstance name="active" typeName="Other"/>', "ambiguous_instance"),
+                (program, reference + reference, None)):
+            with self.subTest(issue=issue, uses=uses):
+                source = self.write(f"""<project><configuration name="Line">
+                  <resource name="A"><globalVars name="G"><variable name="Good" type="BOOL"/></globalVars>
+                  <types><pous>{declarations}</pous></types><task>{uses}</task></resource>
+                  <resource name="B"><types><pous>{program}</pous></types><task>{reference}</task></resource>
+                  </configuration></project>""")
+                paths = [tag.symbolic_path for tag in self.collect(source, "A")]
+                self.assertEqual(paths, ["G.Good"] if issue else ["G.Good", "Active.Running"])
+                receipt = self.adapter.last_receipt
+                self.assertIs(receipt["complete"], issue is None)
+                if issue:
+                    self.assertIn("unresolved_program_instance", receipt["incomplete_reasons"])
+                    self.assertIn(issue, {item["code"] for item in receipt["diagnostics"]})
+                other, = self.collect(source, "B")
+                self.assertEqual(other.symbolic_path, "Active.Running")
+                self.assertIs(self.adapter.last_receipt["complete"], True)
 
     def test_tc6_instances_and_application_local_constants(self):
         apps = "".join(f"""<application name="{app}"><globalVars name="State">

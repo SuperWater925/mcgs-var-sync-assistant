@@ -17,7 +17,8 @@ from . import mcgs_stu_bridge
 from .mcgs_stu import StuBridge
 from .mcgs_stu_cleanup import McgsStuCleanupBridge
 from .mcgs_stu_freetag import McgsStuFreeTagBridge
-from .stu_delete_proof import device_edge, under_reference_path
+from .stu_bindings import device_candidates
+from .stu_delete_proof import device_edge, reference_identity, under_reference_path
 
 _DELETES = {Action.DELETE, Action.VISIBILITY_REVOKED, Action.ORPHAN_HMI_VARIABLE}
 _UPDATES = {Action.UPDATE_TYPE, Action.UPDATE_METADATA, Action.UPDATE_ACCESS}
@@ -36,18 +37,23 @@ def _references(binding, sha, *, warm=False):
             for key, value in report.variables.items()}
 
 
-def business_edges(response, device, name, *, verified_binding):
+def business_edges(response, device, name, *, verified_binding, unique_leaf=False):
     """Subtract the proven owner edges, never a screen/strategy or sibling device."""
     state = response.get("before_reference", {})
     edges = response["registered_incoming_edges"]
     target = (state.get("target_linker") or "").casefold()
-    owner = (state.get("first_reference_linker") or "").casefold()
+    owner = state.get("first_reference_linker") or ""
     if (not verified_binding or not state.get("status") or
             not (target == name.casefold() or target.endswith("." + name.casefold()))):
         return tuple(e["source"] for e in edges)
-    return tuple(e["source"] for e in edges if not (
-        device_edge(e["source"], device) and under_reference_path(e["target"], {target})
-        and (e["source"].casefold() == owner or not device_edge(owner, device))))
+    hits = [e["source"] for e in edges if not (
+        device_edge(e["source"], device, unique_leaf) and under_reference_path(e["target"], {target}))]
+    # The first linker is another consumer if the graph omitted it. It never
+    # proves ownership of another edge with the same leaf name.
+    if owner and not any(e["source"].casefold() == owner.casefold() for e in edges) and (
+            not hits or not device_edge(owner, device, unique_leaf)):
+        hits.append(owner)
+    return tuple(hits)
 
 
 def _candidates(binding, tags, channels, variables, baseline=()):
@@ -61,6 +67,8 @@ def _candidates(binding, tags, channels, variables, baseline=()):
     native = driver == "siemens_s7plus" and binding.s7plus_direction_policy == "native"
     for ch in channels:
         bound.add(ch.hmi_var_id)
+        if ch.occupancy_only:
+            continue
         key = ch.canonical_key.casefold()
         tag, old = live.get(key), history.get(key)
         if not tag:
@@ -86,7 +94,7 @@ def _candidates(binding, tags, channels, variables, baseline=()):
 
 
 # Orchestrator fingerprints the file before and after the scan. Cache only
-# immutable, per-channel type proofs from that exact file, never live values,
+# immutable type and decoded owner proofs from that exact file, never live values,
 # comments, references, session state or a previous PLC export.
 _TYPE_CACHE = OrderedDict()
 _TYPE_LOCK = Lock()
@@ -103,7 +111,8 @@ def _saved_types(binding, work, sha):
     inventory = reader.read_offline(replace(binding, hmi_mode="offline_mcs"))
     if not sha or inventory.receipt["project_sha256"] != sha:
         raise ValueError("核对原生类型时工程已改变，请重新扫描")
-    saved = {c.hmi_channel_path: (c.hmi_var_id, c.hmi_var_name, c.mcgs_kind, c.canonical_type, c.string_length)
+    saved = {c.hmi_channel_path: (c.hmi_var_id, c.hmi_var_name, c.mcgs_kind, c.canonical_type, c.string_length,
+                                  c.native_cpu, c.native_root, c.native_scope)
              for c in inventory.channels}
     if len(saved) != len(inventory.channels):
         raise ValueError("已保存工程中存在重复通道，无法确认原生类型")
@@ -142,7 +151,7 @@ def _typed_online(binding, channels, baseline, work, sha, *, unsaved=False):
             if (not actual or actual[:3] != identity
                     or kind and kind != "Unknown" and kind != actual[3]):
                 raise ValueError(f"在线与已保存通道身份不一致，请先保存工程。{ch.hmi_channel_path}")
-            kind, length = actual[3:]
+            kind, length = actual[3:5]
             if not kind or kind == "Unknown":
                 raise ValueError(f"无法核实已保存通道的原生类型 {ch.hmi_channel_path}")
         merged.append(replace(ch, canonical_type=kind, string_length=length,
@@ -151,15 +160,44 @@ def _typed_online(binding, channels, baseline, work, sha, *, unsaved=False):
     return merged
 
 
-def _online(binding, raw, tags, work, sha, baseline):
-    records = []
+def _online_channels(binding, raw, work, sha, records):
     if native_driver(binding) == "inovance_freetag":
         # A fresh export may legitimately omit an old symbol. Validate its
         # replacement against the XML at write time, not while reading it.
-        channels = McgsStuFreeTagBridge(work_root=work).read_online(binding, records=records)
+        return McgsStuFreeTagBridge(work_root=work).read_online(binding, records=records)
     else:
-        channels = mcgs_stu_bridge.read_online(binding, raw_root=raw, records=records)
+        evidence = {}
+        if raw and binding.hmi_project_path:
+            # Resolve only after live dirty flags are known. Unsaved previews cannot
+            # borrow ownership or retirement authority from the last saved file.
+            evidence["saved_types"] = lambda: _saved_types(binding, work, sha)
+        return mcgs_stu_bridge.read_online(binding, raw_root=raw, records=records, **evidence)
+
+
+def _online(binding, raw, tags, work, sha, baseline):
+    from contextlib import nullcontext
+    from engine.core.sync_trace import current_scan, scan_trace
+    records = []
+    trace = current_scan()
+    # Capture this read's complete native catalog even for standalone snapshots.
+    # Never infer leaf uniqueness from a channel subset or from the first linker.
+    with (nullcontext(trace) if trace and not trace.snapshot_complete else scan_trace(None)) as read:
+        prior = read.preimage
+        channels = _online_channels(binding, raw, work, sha, records)
+        reference_path, unique_leaf = (), False
+        if read.preimage and read.preimage is not prior:
+            selected, (catalog, _) = read.preimage
+            targets = device_candidates(catalog["devices"], selected.hmi_device, selected.hmi_options)
+            if len(targets) == 1:
+                reference_path, unique_leaf = reference_identity(catalog, targets[0])
     unsaved = any(r.get("unsaved_preview") for r in records)
+    if trace:
+        if trace.preimage:
+            device, data = trace.preimage[1]
+            unsaved |= device.get("device_doc_dirty") != 0 or data.get("data_module_dirty") != 0
+        else:
+            unsaved = True
+        trace.hmi_preview |= unsaved
     channels = _typed_online(binding, channels, baseline, work, sha, unsaved=unsaved)
     variables = []
     for row in records:
@@ -207,7 +245,8 @@ def _online(binding, raw, tags, work, sha, baseline):
             response = bridge.references(var_id=v.var_id, native_type=v.mcgs_kind, name=v.var_name)
             paths = bound.get((v.var_id, v.var_name))
             matched = bool(paths and static and Counter(paths) == Counter(static.device_channels))
-            labels = business_edges(response, binding.hmi_device, v.var_name, verified_binding=matched)
+            labels = business_edges(response, reference_path, v.var_name, verified_binding=matched,
+                                    unique_leaf=unique_leaf)
             if static:
                 v.bound_channels = tuple(static.device_channels)
                 refs[key] = replace(static, external_references=tuple(dict.fromkeys(
@@ -253,6 +292,9 @@ def _candidate_evidence(binding, reader, candidates, sha):
 
 
 def snapshot_full(binding, raw, tags, sha, work, *, baseline=()):
+    if raw and binding.plc_platform == "tia_portal":
+        from .s7_cache import pin_capture_cpu
+        binding = pin_capture_cpu(binding, raw)
     if binding.hmi_mode == "online_stu":
         return _online(binding, raw, tags, work, sha, baseline)
     reader = McgsStuCleanupBridge(work_root=work)
@@ -302,6 +344,8 @@ def native_executor(binding, selected, modes, row, work, allow_static_cleanup):
         manual_ids = row.get("manual_item_ids", frozenset())
         for item in selected:
             manual = item.item_id in manual_ids
+            if item.old_tag and any(c.occupancy_only for c in peers[item.old_tag.hmi_var_id]):
+                raise ValueError("其他 CPU 或未知分组占用该变量，禁止自动或手动编辑")
             if item.action in _DELETES:
                 if not item.old_tag or (not manual and (item.blocked_by_references or item.hmi_references)):
                     raise ValueError("有业务引用或缺少完整引用证据，禁止清理")
@@ -311,6 +355,9 @@ def native_executor(binding, selected, modes, row, work, allow_static_cleanup):
                     raise ValueError("待删除通道已改变")
                 var = variables.get(item.old_tag.hmi_var_id)
                 linked = linked_channel_paths(var, peers[item.old_tag.hmi_var_id], manual=manual)
+                approved_paths = item.approved_channel_paths
+                if (len(linked) > 1 or approved_paths) and set(approved_paths) != set(linked):
+                    raise ValueError("共享变量当前绑定与获准退役路径不同，禁止整组删除")
                 validate_cleanup_references(var, ch, refs.get(item.hmi_var_name.casefold()), linked_paths=linked,
                                             manual=manual)
                 item = replace(item, cleanup_mode="delete_variable" if orphan else "delete_channel_and_variable")

@@ -36,10 +36,13 @@ SOFTWARE.
 
 | 组件与用途 | 许可与随包文件 |
 | --- | --- |
-| Microsoft .NET 8.0.21 Windows Desktop Runtime，供 WPF 和 Windows Forms 桌面端使用 | [.NET Runtime](https://github.com/dotnet/runtime/blob/v8.0.21/LICENSE.TXT) 与 [WPF](https://github.com/dotnet/wpf/blob/v8.0.21/LICENSE.TXT) 的开源代码采用 MIT。随包的 Microsoft 二进制发行条款与第三方声明见 `app/PlcMcgsSync.App/bin/Release/net8.0-windows/` 下的 `DOTNET-LICENSE.txt` 和 `DOTNET-ThirdPartyNotices.txt`。 |
+| Microsoft .NET Windows Desktop Runtime 8.0.21（`Microsoft.WindowsDesktop.App`），供 WPF 和 Windows Forms 桌面端使用 | [WPF](https://github.com/dotnet/wpf/blob/v8.0.21/LICENSE.TXT) 和 [Windows Forms](https://github.com/dotnet/winforms/blob/v8.0.21/LICENSE.TXT) 开源代码采用 MIT。 |
+| Microsoft .NET Core Runtime 8.0.22（`Microsoft.NETCore.App`），提供公共语言运行时和基础类库 | [.NET Runtime](https://github.com/dotnet/runtime/blob/v8.0.22/LICENSE.TXT) 开源代码采用 MIT。 |
 | Python 3.14.7 嵌入式发行版，供同步引擎、SQLite 台账与桥接脚本使用 | Python Software Foundation License（PSF）及所含依赖声明见 `runtime/python/LICENSE.txt`。本包调整了 `python314._pth`，使解释器按相对路径加载引擎和桥接脚本。 |
 | Capstone 5.0.9（发行元数据版本，Python 模块自报 5.0.7），供 McgsPro 的 ABI 适配使用 | BSD 三条款许可，版权与许可原文见 `runtime/python/Lib/site-packages/capstone-5.0.9.dist-info/LICENSE.TXT`。 |
 | Pillow 13.0.0，供桥接脚本处理图像 | 本版按 [Pillow 官方说明](https://pillow.readthedocs.io/en/stable/about.html#license) 和发行文件标注为 MIT-CMU。旧版 HPND 标识不适用于本次分发。Pillow 和所含库的许可见 `runtime/python/Lib/site-packages/pillow-13.0.0.dist-info/licenses/LICENSE`。 |
+
+两套 .NET 组件的版本均可在 `app/PlcMcgsSync.App/bin/Release/net8.0-windows/PlcMcgsSync.App.runtimeconfig.json` 的 `includedFrameworks` 中核对。Microsoft 二进制发行条款与第三方声明见同目录的 `DOTNET-LICENSE.txt` 和 `DOTNET-ThirdPartyNotices.txt`。
 
 Pillow 所含字体与图像处理组件保留下列署名。
 

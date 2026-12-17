@@ -165,7 +165,9 @@ class OnlineDelete(TestCase):
         self.db.save_mappings(b.binding_id, [i.old_tag for i in items if i.old_tag])
         self.db.begin_run(b, p.run_id, "manual")
         self.db.save_plan(p, "planned", f.original, raw_root=str(f.root), resolved_cpu=b.plc_cpu,
-                          context={"source_pin": _source_evidence(b)})
+                          context={"plan_safety_version": self.db.PLAN_SAFETY_VERSION,
+                                   "partial_export": False, "preview_only": False,
+                                   "source_pin": _source_evidence(b)})
 
     def commit(self, *items, manual=False):
         self.plan(*items)

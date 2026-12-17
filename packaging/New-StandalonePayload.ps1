@@ -14,9 +14,9 @@ $bridge = 'bridges/mcgs-engineering'
 $assets = "$bridge/assets/pro-native-bridge"
 $inputRoot = (Get-Item -LiteralPath $BridgeStagingDir -Force).FullName
 . "$PSScriptRoot\Portable-Inventory.ps1"
-if ($DesktopPath -notmatch '^app/PlcMcgsSync\.App/bin/Release/net\d+\.\d+(?:-windows[\d.]*)?$') {
-    throw '无效的桌面端相对输出目录。'
-}
+. "$PSScriptRoot\Portable-AllowList.ps1"
+$expectedPayload = @(Get-PortablePayloadAllowList -DesktopPath $DesktopPath)
+$list = Read-PortableAllowList
 
 function Assert-PlainEntry([string]$Path) {
     if (Test-RedirectedEntry (Get-Item -LiteralPath $Path -Force)) {
@@ -36,38 +36,68 @@ function Copy-Asset([string]$Source, [string]$Target, [switch]$AllowIdentical) {
     [IO.File]::Copy($Source, $Target, $false)
 }
 
-function Copy-Tree([string]$From, [string]$To) {
-    Assert-PlainEntry $From
-    foreach ($item in Get-ChildItem -LiteralPath $From -Force) {
-        Assert-PlainEntry $item.FullName
-        $target = Join-Path $To $item.Name
-        if ($item.PSIsContainer) {
-            if ($item.Name -in '.git','__pycache__','.venv','obj','bin','state','.tmp','.smoke') { continue }
-            if ($From -eq $proSource -and $item.Name -in 'sources','artifacts') { continue }
-            Copy-Tree $item.FullName $target
-        } else {
-            if ($item.Name -match '\.(pyc|pyo|pdb|bak|log|sqlite3.*|mcs|mcp|(?:ap|als|ams|zap)\d+(?:_\d+)?|chm)$') {
-                throw "发现不应交付的文件 $($item.Name)"
-            }
-            Copy-Asset $item.FullName $target
+# 枚举仅用于发现清单差异。包括隐藏文件，在进入子目录前检查重定向。
+function Get-PayloadFileName([string]$Directory, [switch]$DesktopSource) {
+    function Read-Directory([IO.DirectoryInfo]$Folder, [string]$Prefix) {
+        if ($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "拒绝从重定向位置打包 $($Folder.FullName)"
+        }
+        foreach ($entry in $Folder.EnumerateFileSystemInfos()) {
+            $relative = $Prefix + $entry.Name
+            if ($entry -is [IO.DirectoryInfo]) {
+                # 桌面项目已有的编译输出与独立离线发布无关，不读取其内容。
+                if ($DesktopSource -and $relative -in 'bin','obj') { continue }
+                Read-Directory $entry "$relative/"
+            } elseif ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "拒绝从重定向位置打包 $relative"
+            } else { $relative }
         }
     }
+    Read-Directory ([IO.DirectoryInfo]::new($Directory)) ''
 }
 
-# 目标目录必须还不存在，防止意外覆盖。只取确切要求的 staging 子树。
-Assert-PlainEntry $inputRoot
+# 在创建输出、启动 Python 或 dotnet 前，对所有输入树做双向清点。
 if (Test-Path -LiteralPath $output) { throw '构建临时目录已存在。' }
-foreach ($part in 'runtime','bundle','pro-assets','pro-assets/abi-adapter','pro-assets/abi-adapter/catalogs',
-                  'pro-assets/delivery','pro-assets/delivery/source') {
-    Assert-PlainEntry (Join-Path $inputRoot $part)
+$staged = @(Get-PayloadFileName $inputRoot)
+$repoFiles = @(Get-PayloadFileName "$root/$bridge")
+$contract = [IO.File]::ReadAllText("$root/$assets/delivery/source/source-and-dependency-manifest.json") | ConvertFrom-Json
+$pythonFiles = $list.pythonRuntime + $list.thirdPartyPython
+$shared = $list.proShared
+$stageFiles = @(
+    $pythonFiles
+    $list.bridgeEngine
+    # 旧版原始资料允许省略发布模板和仓内已有的模块表。
+    if ('bundle/bundle.json' -in $staged) { 'bundle/bundle.json' }
+    foreach ($name in $shared + $list.proExternal) {
+        if ($name -eq 'abi-adapter/catalogs/build-modules.json' -and "pro-assets/$name" -notin $staged) { continue }
+        "pro-assets/$name"
+    }
+    # 原始资料只认仓内合同列出的逐个路径。已脱敏内包必须与公开记录成对提供。
+    if ($staged -match '^pro-assets/delivery/source/pro-source-') {
+        foreach ($name in $list.proArchive) { "pro-assets/$name" }
+    } else {
+        foreach ($row in $contract.owned_artifacts) { "pro-assets/delivery/source/artifacts/$($row.task_relative_file)" }
+    }
+)
+Assert-PortablePathSet $staged $stageFiles '桥接暂存区'
+$bridgeFiles = @(
+    $list.bridgeSources
+    $list.thirdPartyBridge
+    foreach ($name in $shared) { "assets/pro-native-bridge/$name" }
+)
+$proInputs = @(foreach ($row in $contract.sources) { "assets/pro-native-bridge/delivery/source/sources/$($row.name)" })
+Assert-PortablePathSet $repoFiles ($bridgeFiles + $proInputs) '桥接源码'
+Assert-PortablePathSet @(Get-PayloadFileName "$root/app/PlcMcgsSync.App" -DesktopSource) $list.desktopSources '桌面源码'
+
+foreach ($name in $bridgeFiles) {
+    Copy-Asset "$root/$bridge/$name" "$output/$bridge/$name"
 }
-$proSource = [IO.Path]::GetFullPath("$root/$assets/delivery/source")
-Copy-Tree (Join-Path $root $bridge) (Join-Path $output $bridge)
-Copy-Tree "$inputRoot/bundle/engine" "$output/$bridge/bundle/engine"
-Copy-Tree "$inputRoot/runtime/python" "$output/runtime/python"
-foreach ($name in 'abi-adapter/catalogs/reference.json.gz','abi-adapter/catalogs/source-addresses.json',
-                   'delivery/source/source-and-dependency-manifest.json') {
-    Copy-Asset "$inputRoot/pro-assets/$name" "$output/$assets/$name" -AllowIdentical
+foreach ($name in $list.bridgeEngine) { Copy-Asset "$inputRoot/$name" "$output/$bridge/$name" }
+foreach ($name in $pythonFiles) { Copy-Asset "$inputRoot/$name" "$output/$name" }
+foreach ($name in $shared + $list.proExternal) {
+    if ("pro-assets/$name" -in $stageFiles) {
+        Copy-Asset "$inputRoot/pro-assets/$name" "$output/$assets/$name" -AllowIdentical
+    }
 }
 
 # 使用构建机 Python，仅读取暂存区资料，不在构建期间执行内置解释器或加载桥接 DLL。
@@ -78,10 +108,8 @@ if ($LASTEXITCODE) { throw '内置解释器、桥接或源码清单校验未通�
 # 从独立项目副本离线发布，所有输出均留在本次临时目录。
 $project = Join-Path $WorkDir 'app/PlcMcgsSync.App'
 Copy-Asset "$root/app/Directory.Build.targets" "$WorkDir/app/Directory.Build.targets"
-foreach ($file in Get-ChildItem -LiteralPath "$root/app/PlcMcgsSync.App" -File) {
-    if ($file.Extension -in '.cs','.csproj','.ico','.xaml','.targets','.ps1') {
-        Copy-Asset $file.FullName (Join-Path $project $file.Name)
-    }
+foreach ($name in $list.desktopSources) {
+    Copy-Asset "$root/app/PlcMcgsSync.App/$name" "$project/$name"
 }
 $publish = Join-Path $output $DesktopPath
 $oldTelemetry = $env:DOTNET_CLI_TELEMETRY_OPTOUT
@@ -105,3 +133,4 @@ foreach ($name in 'Microsoft.NETCore.App','Microsoft.WindowsDesktop.App') {
     $selected = @($runtime.runtimeOptions.includedFrameworks | Where-Object { $_.name -eq $name })
     if ($selected.Count -ne 1 -or [version]$selected[0].version -lt [version]'8.0') { throw "需要 $name 8.0 或更新版本。" }
 }
+Assert-PortablePathSet @(Get-PayloadFileName $output) $expectedPayload '内置组件'

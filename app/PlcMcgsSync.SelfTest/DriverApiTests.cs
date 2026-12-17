@@ -2,6 +2,7 @@ using System;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using PlcMcgsSync.App;
 
@@ -38,7 +39,7 @@ internal static class DriverApiTests
         }
 
         using var transport = new ContractTransport();
-        using var http = new HttpClient(transport);
+        using var http = transport.CreateClient();
         var api = new EngineApiClient(http);
         const string drivers = "GET /api/drivers";
         const string inspect = "POST /api/hmi/inspect-devices";
@@ -119,6 +120,8 @@ internal static class DriverApiTests
         Check(found is { IsFallback: false, HmiProjectPath: path, ProjectFamily: "Stu", HmiPlatform: "mcgs_stu",
             DeviceCount: 2, Devices: [_, _],
             ProjectSha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }, "工程归属及摘要");
+        Check(found is { CatalogSource: null, SnapshotAt: null, FingerprintVerified: null, CatalogOnly: null },
+            "旧版即使返回工程摘要，也不推断目录来源、时间或核验状态");
         var first = found.Devices[0];
         Check(first is { DeviceRow: "1", DeviceName: "设备0", DriverId: "siemens_s7plus",
             DriverDisplayName: "西门子 S7Plus", UiModule: "Siemens_S7plus_1200_1500_Tag.ui",
@@ -128,6 +131,29 @@ internal static class DriverApiTests
         Check(found.Devices[1] is { DeviceRow: "17", DeviceName: "设备1", DriverId: "modbus_tcp",
             DriverDisplayName: "Modbus TCP", AddressingMode: "absolute", ChannelCount: 34, RealWriteSupported: false,
             Compatible: false, CompatibilitySeverity: "error", CompatibilityReason: "不支持符号寻址" }, "同一工程多驱动独立判定");
+
+        const string savedAt = "2026-12-17T03:04:05.123456+00:00";
+        var snapshot = JsonNode.Parse(inspection)!.AsObject();
+        snapshot["catalog_source"] = "saved_snapshot";
+        snapshot["snapshot_at"] = savedAt;
+        snapshot["fingerprint_verified"] = true;
+        snapshot["catalog_only"] = true;
+        transport.Expect(inspect, snapshot.ToJsonString(), arguments);
+        var disk = await api.InspectHmiDevicesAsync(path, "mcgs_stu", "tia_portal");
+        Check(disk is { IsFallback: false, DeviceCount: 2, CatalogSource: "saved_snapshot", SnapshotAt: savedAt,
+            FingerprintVerified: true, CatalogOnly: true } && disk.ProjectSha256 == found.ProjectSha256,
+            "已保存磁盘快照保留来源、原始 UTC 时间、指纹核验状态和目录用途");
+
+        transport.Expect(inspect, """
+            {"ok":true,"hmi_project_path":"D:\\离线样本\\车间 B.MCP","project_family":"Pro","hmi_platform":"mcgs_pro",
+             "project_sha256":"","device_count":0,"devices":[],"catalog_source":"online_read_only",
+             "snapshot_at":"2026-12-17T03:05:06+00:00","fingerprint_verified":false,"catalog_only":true}
+            """, """{"hmi_project_path":"D:\\离线样本\\车间 B.MCP","hmi_platform":"mcgs_pro","plc_platform":"tia_portal"}""");
+        var online = await api.InspectHmiDevicesAsync(@"D:\离线样本\车间 B.MCP", "mcgs_pro", "tia_portal");
+        Check(online is { IsFallback: false, DeviceCount: 0, Devices: [], CatalogSource: "online_read_only",
+            SnapshotAt: "2026-12-17T03:05:06+00:00", FingerprintVerified: false, CatalogOnly: true },
+            "在线只读目录没有设备时仍保留来源、时间和明确未核验状态");
+
         foreach (var invalid in new[]
         {
             inspection.Replace("车间 A.MCS", "车间 B.MCS"),
@@ -172,6 +198,31 @@ internal static class DriverApiTests
             """);
         var stored = (await api.GetBindingsAsync())[0];
         Check(stored.HmiDriver == "auto" && stored.HmiOptions["device_row"].GetString() == "17", "旧台账设备行回读");
+        var legacyRow = JsonNode.Parse(selected)!.AsObject();
+        legacyRow.Remove("plc_filter");
+        legacyRow.Remove("hmi_options");
+        legacyRow["plc_filter_json"] = """{"ifa_tool":"old.exe"}""";
+        legacyRow["hmi_options_json"] = """{"device_row":"1","ifa_tool_path":"old.exe"}""";
+        transport.Expect("GET /api/bindings", """{"ok":true,"bindings":[""" + legacyRow.ToJsonString() + "]}");
+        var cleaned = (await api.GetBindingsAsync())[0];
+        Check(cleaned.PlcFilter.Count == 0 && cleaned.HmiOptions.Count == 1 && DriverSelection.Row(cleaned) == "1",
+            "旧台账中字符串形式的两类配置均去除工具路径，设备行保留");
+        transport.Expect("POST /api/bindings", """{"ok":true,"binding":""" + selected + "}", selected);
+        Check((await api.SaveBindingAsync(cleaned)).HmiOptions.Count == 1, "旧台账按原设备行重新保存，不回传工具路径");
+        var nested = legacy with
+        {
+            PlcFilter = new()
+            {
+                ["extension"] = JsonSerializer.SerializeToElement(new[] { new { ifa_tool = "old.exe", name = "ifa_tool" } })
+            },
+            HmiOptions = new() { [" --IFA-TOOL-PATH "] = JsonSerializer.SerializeToElement("old.exe") }
+        };
+        var publicBody = auto.Replace("\"plc_filter\":{}", "\"plc_filter\":{\"extension\":[{\"name\":\"ifa_tool\"}]}");
+        transport.Expect("POST /api/bindings", """{"ok":true,"binding":""" + publicBody + "}", publicBody);
+        var accepted = await api.SaveBindingAsync(nested);
+        Check(accepted.HmiOptions.Count == 0 && accepted.PlcFilter["extension"][0].GetProperty("name").GetString() == "ifa_tool"
+            && nested.HmiOptions.Count == 1 && nested.PlcFilter["extension"][0].GetProperty("ifa_tool").GetString() == "old.exe",
+            "非汇川平台直接保存也过滤嵌套配置，省略空设备选项，保留同名业务值和原字典");
         foreach (var stale in new[] { auto, selected.Replace("\"device_row\":\"1\"", "\"device_row\":\"17\""),
             selected.Replace("设备0", "设备1"), selected.Replace("车间 A.MCS", "车间 B.MCS") })
         {
@@ -194,8 +245,9 @@ internal static class DriverApiTests
             transport.Expect(drivers, missing, code: HttpStatusCode.NotFound);
             Check(await api.GetDriversAsync() is { IsFallback: true, Drivers: [_, ..] }, "旧版驱动目录降级");
             transport.Expect(inspect, missing, justPath, HttpStatusCode.NotFound);
-            Check(await api.InspectHmiDevicesAsync(path) is { IsFallback: true, Devices: [], DeviceCount: 0 },
-                "旧版设备探测不伪造数据");
+            Check(await api.InspectHmiDevicesAsync(path) is { IsFallback: true, Devices: [], DeviceCount: 0,
+                CatalogSource: null, SnapshotAt: null, FingerprintVerified: null, CatalogOnly: null },
+                "旧版缺少设备探测接口时不伪造设备或目录信息");
         }
         transport.Expect(drivers + "?plc_platform=tia_portal&hmi_platform=mcgs_stu&hmi_driver=siemens_smart200",
             "404", code: HttpStatusCode.NotFound);

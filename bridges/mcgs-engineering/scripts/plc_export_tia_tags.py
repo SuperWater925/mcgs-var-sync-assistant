@@ -110,24 +110,36 @@ def normalize_saved_path(value: str) -> str:
 
 
 def cpu_name(cpu: dict) -> str:
-    return require_text(cpu.get("selector") or cpu.get("name") or cpu.get("cpu_name") or cpu.get("plc_name"),
-                        "TIA PLC selector")
+    return require_text(cpu.get("selector") or cpu.get("name") or cpu.get("cpu_name") or cpu.get("plc_name")
+                        or cpu.get("qualified_name") or cpu.get("software_name"), "TIA PLC selector")
 
 
 def _station_cpu(cpu):
     device = cpu.get("device_name")
-    name = cpu_name(cpu)
     if not device:
         return None
+    name = cpu.get("plc_name") or cpu.get("software_name") or cpu_name(cpu)
     device = require_text(device, "device_name")
-    if not cpu.get("plc_name") and name.casefold().startswith(device.casefold() + "/"):
+    if name.casefold() == device.casefold() and not cpu.get("qualified_name"):
+        return None
+    if name.casefold().startswith(device.casefold() + "/"):
         return name
-    return device + "/" + (cpu.get("plc_name") or name)
+    return device + "/" + name
 
 
 def _matches_cpu(cpu, selector):
-    aliases = (cpu_name(cpu), cpu.get("name"), cpu.get("device_name"), cpu.get("plc_name"), _station_cpu(cpu))
-    return not selector or any(name and name.casefold() == selector.casefold() for name in aliases)
+    if not selector:
+        return True
+    names = (cpu_name(cpu), cpu.get("name"), cpu.get("plc_name"), cpu.get("software_name"),
+             cpu.get("qualified_name"), _station_cpu(cpu))
+    keys = {name.casefold() for name in names if name}
+    key = selector.casefold()
+    if key in keys or key == (cpu.get("device_name") or "").casefold():
+        return True
+    qualified = {name for name in keys if "/" in name}
+    if "/" in key:
+        return not qualified and key.rsplit("/", 1)[1] in keys
+    return any(key in name.rsplit("/", 1) for name in qualified)
 
 
 def choose_cpu(data: dict, project: dict, selector: str | None) -> tuple[dict, list]:
@@ -158,6 +170,88 @@ def choose_cpu(data: dict, project: dict, selector: str | None) -> tuple[dict, l
     if not _matches_cpu(cpu, selector):
         raise ValueError(f"清单实际 PLC 为 {cpu_name(cpu)!r}，与请求 {selector!r} 不符")
     return cpu, require_list(data.get("tags"), "tags")
+
+
+_CATALOG_FAILURE = re.compile(
+    r"\bunnamed\s+[\w. -]+\s+in\s+|"
+    r"^\s*software units?\s*:|(?:failed|unable) to (?:list|read|enumerate) (?:software units?|catalog|inventory)|"
+    r"access (?:is )?denied|unauthori[sz]ed|insufficient (?:access|permissions?|rights)|"
+    r"permission denied|TIA_ACCESS_DENIED|拒绝访问|访问被拒|权限不足|无权访问|"
+    r"(?:software units?|block groups?|tag tables?|plc data types?|catalog|inventory)"
+    r".{0,100}(?:failed|cannot|unavailable|error|denied)", re.I)
+
+
+def catalog_incomplete(data: dict, *, collector=False) -> bool:
+    """Legacy exporters sometimes recorded failed enumeration only in warnings."""
+    capture = data.get("capture") or {}
+    if collector and capture.get("complete") is not True:
+        return True
+    for evidence in (data, capture):
+        if ("complete" in evidence and evidence["complete"] is not True
+                or any(evidence.get(key) for key in ("catalog_errors", "incomplete_reasons",
+                                                     "skipped_blocks"))):
+            return True
+    # Normalization merges coverage issues into warnings. Evaluate the same
+    # evidence on the first read and on subsequent reads of the canonical JSON.
+    for warnings in (data.get("warnings"), capture.get("warnings"), (data.get("coverage") or {}).get("unresolved")):
+        if warnings is None:
+            continue
+        if not isinstance(warnings, list):
+            return True
+        for warning in warnings:
+            code = warning.get("code") if isinstance(warning, dict) else None
+            if (code in ("skipped_block", "capture_inventory_disagrees", "capture_file_count_disagrees", "catalog_error")
+                    or _CATALOG_FAILURE.search(str(warning))):
+                return True
+    return False
+
+
+def collector_preview(data: dict) -> bool:
+    capture, project = data.get("capture") or {}, data.get("project") or {}
+    mode = data.get("access_mode")
+    return (mode not in ("attach", "headless") or capture.get("saved_revision_stable") is not True
+            or capture.get("save_state_known") is not True or capture.get("preview_only") is not False
+            or data.get("preview_only", False) is not False
+            or project.get("is_modified") is not False
+            or catalog_incomplete(data, collector=True))
+
+
+def _preview_evidence(data: dict) -> bool:
+    capture = require_object(data.get("capture", {}), "capture")
+    project = require_object(data.get("project", {}), "project")
+    # Only the old binding format without an explicit mode uses stable_capture
+    # alone. A live mode needs both save-state fields even with a binding.
+    explicit_mode = "access_mode" in data or "access_mode" in capture
+    if explicit_mode or (not capture.get("binding")
+                         and ("save_state_known" in capture or "saved_revision_stable" in capture)):
+        mode = capture.get("access_mode", data.get("access_mode"))
+        if data.get("access_mode", mode) != mode or collector_preview(dict(data, access_mode=mode)):
+            return True
+    for evidence in (data, capture, project):
+        if (evidence.get("preview_only", False) is not False
+                or evidence.get("partial_export", False) is not False
+                or evidence.get("save_state_known", True) is not True
+                or evidence.get("saved_revision_stable", True) is not True):
+            return True
+    if project.get("is_modified", False) is not False:
+        return True
+    for key in ("project_before", "project_after"):
+        observed = capture.get(key) or {}
+        if observed.get("IsModified", False) is not False or observed.get("is_modified", False) is not False:
+            return True
+    return catalog_incomplete(data)
+
+
+def manifest_preview(data: dict) -> bool:
+    """Preserve negative evidence even when selection later uses only native paths."""
+    if _preview_evidence(data) or _preview_evidence(require_object(data.get("plc", {}), "plc")):
+        return True
+    return any(_preview_evidence(row) for row in data.get("tags", ()) if isinstance(row, dict))
+
+
+def require_writable_manifest(manifest: dict | None) -> None:
+    if manifest is not None and manifest_preview(manifest):
+        raise ValueError("TIA 清单仅供预览或采集不完整，禁止生成写入补丁或提交工程")
 
 
 def stable_capture(project: dict, capture: dict) -> dict:
@@ -270,6 +364,14 @@ def check_snapshot(path: Path, fingerprints: dict) -> None:
                     raise ValueError("TIA 归档缺少唯一的工程元数据")
                 marker = declarations[0]
                 base = PurePosixPath(marker).parent
+                # Check membership as well as the bytes of listed files. Only
+                # storage next to this marker belongs to the selected project.
+                storage = re.compile(r"system/pedata[^/:]*\.(?:plf|idx)")
+                expected = {(base / key.casefold()).as_posix() for key in components if storage.fullmatch(key.casefold())}
+                prefix = "" if base == PurePosixPath(".") else base.as_posix() + "/"
+                present = {key for key in entries if key.startswith(prefix) and storage.fullmatch(key[len(prefix):])}
+                if expected != present:
+                    raise ValueError("TIA 归档 PEData 文件集合与清单快照不匹配")
                 actual = {}
                 for key in fingerprints:
                     member = marker if key == metadata else (base / key).as_posix().casefold()
@@ -316,6 +418,23 @@ def native_kind(datatype: str) -> int | None:
     return None
 
 
+def _external_flags(row, symbol):
+    flags = {**dict.fromkeys(FLAGS), **require_object(row.get("external_flags", {}), f"{symbol}.external_flags")}
+    evidence = require_object(row.get("external_flag_evidence", {}), f"{symbol}.external_flag_evidence")
+    for key in FLAGS:
+        values = [flags[key]]
+        # Detached manifests can carry a leaf flag alongside the original
+        # ancestor chain. Only unanimous, explicit grants permit promotion.
+        for entry in require_list(evidence.get(key, []), f"{symbol}.{key}"):
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(f"{symbol}: 外部权限证据格式错误")
+            values.append(entry[1])
+        if any(value is not None and type(value) is not bool for value in values):
+            raise ValueError(f"{symbol}: 外部权限字段必须是布尔值或 null")
+        flags[key] = False if False in values else None if None in values else True
+    return flags
+
+
 def normalize_tag(tag: dict) -> tuple[tuple, dict]:
     row = dict(require_object(tag, "tags[]"))
     symbol = require_text(row.get("plc_tag"), "tags[].plc_tag")
@@ -333,14 +452,14 @@ def normalize_tag(tag: dict) -> tuple[tuple, dict]:
         value = row.get(key)
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError(f"{symbol}: {key} 必须为非负整数或 null")
-    flags = require_object(row.get("external_flags", {}), f"{symbol}.external_flags")
-    if any(flags.get(k) is not None and type(flags[k]) is not bool for k in FLAGS):
-        raise ValueError(f"{symbol}: 外部权限字段必须是布尔值或 null")
+    flags = row["external_flags"] = _external_flags(row, symbol)
     accessible, visible, writable = (flags.get(key) for key in FLAGS)
-    row["external_flags"] = {**dict.fromkeys(FLAGS), **flags}
     address = row.get("logical_address")
     if address is not None:
         require_text(address, f"{symbol}.logical_address")
+    root_address = row.get("root_logical_address")
+    if root_address is not None:
+        require_text(root_address, f"{symbol}.root_logical_address")
     if row.get("array_dimensions") is not None:
         normalized = []
         observed_indexes = set()
@@ -392,11 +511,12 @@ def normalize_tag(tag: dict) -> tuple[tuple, dict]:
     row["support_status"] = status
     row["support_reasons"] = reasons
     row["write_intent_verified"] = False
-    logical = (address or row.get("root_logical_address") or "").strip()
-    is_input = bool(re.fullmatch(r"%?[IE][XBWDL]?\d*(?:\.\d+)?(?::P)?", logical, re.I))
+    is_input = (row.get("is_input") is True or str(row.get("address_area") or "").upper() in ("I", "E")
+                or any(re.fullmatch(r"%?[IE][XBWDL]?\d*(?:\.\d+)?(?::P)?", (value or "").strip(), re.I)
+                       for value in (address, root_address)))
     row["recommended_access"] = (
         "none" if status == "excluded" else "unknown" if status != "eligible" else
-        "readwrite" if writable is not False and not is_input else "read"
+        "readwrite" if accessible is True and writable is True and not is_input else "read"
     )
     row["source_external_writable"] = writable
     row["is_input"] = is_input
@@ -423,8 +543,16 @@ def normalize_manifest(data: dict, *, tia_plc: str | None = None,
     project = require_object(data.get("project"), "project")
     require_text(project.get("path"), "project.path")
     cpu, source_rows = choose_cpu(data, project, tia_plc)
-    capture = require_object(data.get("capture", {}), "capture")
+    capture = dict(require_object(data.get("capture", {}), "capture"))
     coverage = require_object(data.get("coverage", {}), "coverage")
+    if "is_modified" in project and project["is_modified"] is None:
+        capture["save_state_known"] = False
+    if "access_mode" in data:
+        capture.setdefault("access_mode", data["access_mode"])
+    if manifest_preview(dict(data, plc=cpu, tags=source_rows)):
+        capture["preview_only"] = True
+    if catalog_incomplete(data):
+        capture["complete"] = False
     observed = stable_capture(project, capture)
     provenance = dict(require_object(data.get("provenance", {}), "provenance"))
     if observed:
@@ -494,6 +622,59 @@ def normalize_manifest(data: dict, *, tia_plc: str | None = None,
     return result
 
 
+def explicit_selection(data, *, tia_plc=None):
+    """Keep symbolic rows and their authority together. Only bare paths are selectors."""
+    document = data if isinstance(data, dict) else {"tags": data}
+    require_writable_manifest(document)
+    if "project" in document or "manifest_sha256" in document or "plcs" in document:
+        document = normalize_manifest(document, tia_plc=tia_plc)
+        require_writable_manifest(document)
+    tags = require_list(document.get("tags"), "Siemens explicit tags")
+    plain = not (set(document) - {"tags", "metadata"} or document.get("metadata"))
+    if not tags and plain:
+        return []
+    if all(isinstance(row, dict) and row.get("symbol_parts") for row in tags):
+        if document.get("schema", SCHEMA) != SCHEMA or document.get("driver_family", DRIVER) != DRIVER:
+            raise ValueError("Wrong schema or driver in Siemens selection")
+        plc = require_object(document.get("plc", {}), "plc")
+        if plc and not _matches_cpu(plc, tia_plc):
+            raise ValueError("Selected Siemens manifest and requested CPU differ")
+        proof = require_object(document.get("provenance", {}), "provenance")
+        if "aglink_cache_sha256" in proof and not SHA256.fullmatch(str(proof["aglink_cache_sha256"])):
+            raise ValueError("Invalid AGLink cache fingerprint")
+        for key in ("snapshot_files_sha256", "tia_snapshot_files_sha256"):
+            if key in proof:
+                validate_fingerprints(proof[key])
+        if ("snapshot_files_sha256" in proof and "tia_snapshot_files_sha256" in proof
+                and proof["snapshot_files_sha256"] != proof["tia_snapshot_files_sha256"]):
+            raise ValueError("Conflicting Siemens snapshot evidence")
+        for row in tags:
+            _external_flags(row, "Siemens selection")
+            if "rw_dir" in row and (type(row["rw_dir"]) is not int or row["rw_dir"] not in (0, 1, 2)):
+                raise ValueError("Invalid Siemens selection direction")
+        # Older symbolic exports lack the envelope but still carry permissions.
+        return dict(document, schema=SCHEMA, driver_family=DRIVER)
+    if not plain:
+        raise ValueError("A Siemens manifest requires structured symbol_parts for every selected tag")
+    fields = {"tag", "path", "plc_tag", "var_name", "hmi_name", "rw_dir"}
+    seen = set()
+    for item in tags:
+        row = {"tag": item} if isinstance(item, str) else require_object(item, "Siemens selection row")
+        if set(row) - fields:
+            raise ValueError("Cannot discard Siemens tag evidence or mix native paths and symbol_parts")
+        paths = [require_text(row[key], key) for key in ("tag", "plc_tag", "path") if key in row]
+        if len(set(paths)) != 1 or paths[0] in seen:
+            raise ValueError("Missing, ambiguous or duplicate Siemens selection path")
+        seen.add(paths[0])
+    return tags
+
+
+def read_explicit_selection(path, *, tia_plc=None):
+    raw = Path(path).read_bytes()
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    return explicit_selection(data, tia_plc=tia_plc), sha_bytes(raw)
+
+
 def load_manifest(path: Path | str, *, tia_plc: str | None = None,
                   tia_project: Path | str | None = None,
                   snapshot_evidence: Path | str | None = None) -> dict:
@@ -531,8 +712,14 @@ def build_native_manifest(raw_root: Path, *, tia_plc: str | None = None,
                     or any(project.get(k) != observed.get(k)
                            for k in ("is_modified", "saved_last_modified_utc", "process_id"))):
                 raise ValueError(f"采集回执的 {key} 与项目不一致")
-        if project.get("is_modified"):
+        if receipt.get("access_mode") in ("attach", "headless"):
+            capture["access_mode"] = receipt["access_mode"]
+        if project.get("is_modified") is None:
+            capture["save_state_known"] = False
+        if collector_preview(receipt):
             capture["preview_only"] = True
+        if catalog_incomplete(receipt, collector=True):
+            capture["complete"] = False
         if receipt.get("skipped_blocks"):
             capture.update(complete=False, skipped_blocks=receipt["skipped_blocks"])
         name = require_text(receipt.get("cpu_name"), "cpu_name")

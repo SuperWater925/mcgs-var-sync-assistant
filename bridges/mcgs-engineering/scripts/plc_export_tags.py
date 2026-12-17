@@ -24,11 +24,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager, ExitStack
 import gzip
+import hashlib
 import json
+import ntpath
 import os
 import re
-import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -46,7 +49,6 @@ def escape(value: str) -> str:
 
 
 # 默认 iFA OpenApi gRPC 客户端路径（仅调用只读命令：devices / summary / GetPlcNodeItemsToXml）
-DEFAULT_IFA_TOOL = os.environ.get("MCGS_IFA_TOOL", "")
 DEFAULT_ADDR = "http://localhost:9000"
 DEFAULT_DEVICE_PREFIX = ""
 PLCOPEN_NS = "http://www.plcopen.org/xml/tc6_0201"
@@ -212,6 +214,7 @@ class VarDef:
     type_ref: TypeRef
     access: str  # "readwrite" | "readonly" | "writeonly" | "public"
     offset: int = 0
+    logical_address: Optional[str] = None
 
 
 @dataclass
@@ -237,6 +240,10 @@ class SymbolModel:
     source: str = ""
     live_endpoint: str = ""
     live_device_id: str = ""
+    multi_controller: bool = False
+    program_instances: List[Dict[str, str]] = field(default_factory=list)
+    unresolved_program_instances: List[Dict[str, str]] = field(default_factory=list)
+    program_scope_verified: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +488,96 @@ def _metadata(attributes, *keys):
     return ""
 
 
+def _solution_fields(data):
+    """Decode only the four primitive protobuf wire types used in iFA solutions."""
+    pos = 0
+
+    def integer():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError("无效的 .fasln 变长整数")
+
+    while pos < len(data):
+        number, wire = divmod(integer(), 8)
+        if not number or wire not in (0, 1, 2, 5):
+            raise ValueError("无效的 .fasln 字段")
+        if wire == 0:
+            integer()
+            continue
+        size = integer() if wire == 2 else (8 if wire == 1 else 4)
+        if pos + size > len(data):
+            raise ValueError("不完整的 .fasln 字段")
+        if wire == 2:
+            yield number, data[pos:pos + size]
+        pos += size
+
+
+def solution_devices(data):
+    # Field 3 carries an identifier inside a recorded path. Never join any
+    # part of that value to a local path or use it to open another file.
+    devices = {}
+    try:
+        for key, entry in _solution_fields(data):
+            if key != 2:
+                continue
+            for field, record in _solution_fields(entry):
+                if field != 2:
+                    continue
+                props = dict(_solution_fields(record))
+                path = props.get(3, b"").decode("utf-8").strip().rstrip("/\\")
+                ident = ntpath.basename(path).casefold()
+                if not ident or ident in (".", "..") or "\0" in ident:
+                    continue
+                name = props.get(4, b"").decode("utf-8").strip() or ntpath.basename(path)
+                if ident in devices and name != devices[ident]:
+                    raise ValueError(".fasln 中存在相同标识的不同控制器")
+                devices[ident] = name
+    except (IndexError, UnicodeError) as exc:
+        raise ValueError("汇川 .fasln 设备清单损坏") from exc
+    return devices
+
+
+def match_compiled_device(path, root, devices, reported, raw):
+    """Return solution key and actual name before adding any UI qualifiers."""
+    parents = path.parent.relative_to(root).parts
+    if not devices:
+        return "", reported
+    key = next((p.casefold() for p in reversed(parents) if p.casefold() in devices), "")
+    if not key and len(devices) == 1:
+        key = next(iter(devices))
+    if not key:
+        # Some builds store only the application GUID in the directory.
+        lower = raw.lower()
+        matches = [k for k, name in devices.items()
+                   if (reported and reported.casefold() == name.casefold())
+                   or (re.fullmatch(r"[a-f0-9-]{36}", k) and k.encode() in lower)]
+        if len(matches) != 1:
+            raise ValueError(f"无法唯一匹配控制器 {'、'.join(devices.values())} 与 {path.name}，请直接选择 .inoapp")
+        key = matches[0]
+    expected = devices[key]
+    if reported and reported.casefold() != expected.casefold():
+        raise ValueError(f".inoapp 控制器 {reported} 与 .fasln 控制器 {expected} 不一致")
+    return key, expected
+
+
+def compiled_device_name(attributes):
+    """Read all compiler aliases before accepting any solution/device hint."""
+    names = {}
+    for key, value in attributes.items():
+        name = _metadata({key: value}, "DeviceName", "PLCName", "Device")
+        if name:
+            names.setdefault(name.casefold(), name)
+    if len(names) > 1:
+        raise ValueError(".inoapp 控制器元数据不一致")
+    return next(iter(names.values()), "")
+
+
 def _access(value):
     token = re.sub(r"[\s_/-]", "", str(value).casefold())
     return {
@@ -491,17 +588,25 @@ def _access(value):
     }.get(token, token)
 
 
-def load_model_from_inoapp(inoapp_path: str, device_name: str = "", project_name: str = "",
-                           app_name: str = "") -> SymbolModel:
-    """从 .inoapp 编译产物直接构建完整 SymbolModel（含库功能块、常量展开与精确偏移）。"""
-    with gzip.open(inoapp_path, "rb") as f:
+def _read_project_data(path, *, compiled):
+    with (gzip.open if compiled else open)(path, "rb") as f:
         limit = int(os.environ.get("MCGS_IFA_MAX_BYTES", 512 * 1024 * 1024))
         if limit <= 0:
             raise ValueError("MCGS_IFA_MAX_BYTES 必须为正整数")
         raw = f.read(limit + 1)
         if len(raw) > limit:
-            raise ValueError(".inoapp 解压数据过大，请调高 MCGS_IFA_MAX_BYTES")
-    root = InoAppReader(raw).parse()
+            label = ".inoapp 解压数据" if compiled else ".fasln"
+            raise ValueError(f"{label}过大，请调高 MCGS_IFA_MAX_BYTES")
+    return raw
+
+
+def load_model_from_inoapp(inoapp_path: str, device_name: str = "", project_name: str = "",
+                           app_name: str = "") -> SymbolModel:
+    """从 .inoapp 编译产物直接构建完整 SymbolModel（含库功能块、常量展开与精确偏移）。"""
+    root = InoAppReader(_read_project_data(inoapp_path, compiled=True)).parse()
+    reported = compiled_device_name(root)
+    if device_name and reported and device_name.casefold() != reported.casefold():
+        raise ValueError(f".inoapp 控制器 {reported} 与所选控制器 {device_name} 不一致")
 
     all_sigs: List[Dict[str, Any]] = [
         s for s in ((root.get("SignaturesArray") or []) + (root.get("GlobalSignaturesArray") or []))
@@ -599,8 +704,7 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "", project_name
     model = SymbolModel(
         project_name=project_name or _metadata(root, "ProjectName", "SolutionName", "Project")
                      or (build[1] if build else stem),
-        device_name=device_name or _metadata(root, "DeviceName", "PLCName", "Device")
-                    or (build[2] if build else stem),
+        device_name=device_name or reported or (build[2] if build else stem),
         app_name=app_name or _metadata(root, "ApplicationName", "AppName", "Application", "Name")
                  or (build[2] if build else SymbolModel.app_name),
         code_id=str(root.get("GuidCodeId") or "00000000-0000-0000-0000-000000000000"),
@@ -740,12 +844,27 @@ def _q(tag: str) -> str:
     return f"{{{PLCOPEN_NS}}}{tag}"
 
 
-def _get_plcopen_symbol_attr(var_el: ET.Element) -> Optional[str]:
-    for attr in var_el.findall(f".//{_q('attribute')}"):
-        if attr.attrib.get("name", "").lower() in ("symbol", "netaccess"):
-            val = _access(attr.attrib.get("value", "") or attr.text or "")
-            if val in ("readwrite", "readonly", "writeonly", "public"):
-                return val
+def _plcopen_permissions(var_el: ET.Element):
+    # Both spellings can occur on one declaration. XML order is not a priority rule.
+    return {_access(attr.get("value") or attr.text or "")
+            for attr in var_el.findall(".//{*}attribute")
+            if attr.get("name", "").strip().casefold() in ("symbol", "netaccess")}
+
+
+def _get_plcopen_symbol_attr(var_el: ET.Element, *, warnings, path, kind="PRG") -> Optional[str]:
+    access = _plcopen_permissions(var_el)
+    if not access:
+        return None
+    known = {"readwrite", "readonly", "writeonly", "public"}
+    if len(access) == 1 and access <= known:
+        return next(iter(access))
+    warnings.append(f"{kind} 导出权限未知或不一致，需核对变量 {path}")
+    if kind != "PRG" and access <= known:
+        # Retain a proven restriction for preview. Conflicting RO/WO grants
+        # have no common operation and cannot be represented by one channel.
+        limited = access & {"readonly", "writeonly"}
+        if len(limited) == 1:
+            return next(iter(limited))
     return None
 
 
@@ -754,6 +873,120 @@ def _get_plcopen_simple_init(var_el: ET.Element) -> Optional[str]:
     if sv is not None and "value" in sv.attrib:
         return sv.attrib["value"].strip()
     return None
+
+
+def plcopen_targets(root: ET.Element):
+    """Index a namespace-stripped document before reading any declarations."""
+    configurations = list(root.iter("configuration"))
+    resources = set(root.iter("resource"))
+    targets, seen = {}, set()
+    for config in configurations or [root]:
+        if config is not root and len(list(config.iter("configuration"))) != 1:
+            raise ValueError("PLCopen 控制器配置嵌套，无法确定变量归属")
+        name = _metadata(config.attrib, "name") if config is not root else ""
+        nested = list(config.iter("resource"))
+        resources.difference_update(nested)
+        for resource in nested or [None]:
+            sub = _metadata(resource.attrib, "name") if resource is not None else ""
+            if resource is not None and len(list(resource.iter("resource"))) != 1:
+                raise ValueError("PLCopen 资源嵌套，无法确定变量归属")
+            if len(nested) > 1:
+                if not sub:
+                    raise ValueError("PLCopen 多资源缺少资源名称")
+                cpu = f"{name}/{sub}" if name else sub
+            else:
+                cpu = name or sub
+            if (not cpu and len(configurations) > 1) or cpu.casefold() in seen:
+                raise ValueError(f"PLCopen 控制器名称缺失或重复：{cpu!r}")
+            seen.add(cpu.casefold())
+            targets[cpu] = (config, resource)
+    if resources:
+        raise ValueError("PLCopen 资源不属于任何控制器配置")
+    return targets
+
+
+def select_plcopen_scope(root: ET.Element, device_name: str = "", *, instances=None,
+                         issues=None, unresolved=None) -> Tuple[str, bool]:
+    """Prune a private tree and report the selected CPU and whether it shares the source."""
+    targets = plcopen_targets(root)
+    requested = (device_name or "").strip()
+    if not requested and len(targets) > 1:
+        raise ValueError(f"PLCopen 有多个控制器，请明确选择：{'、'.join(targets)}")
+    multi = len(targets) > 1
+    cpu = next((key for key in targets if not key or not requested or key.casefold() == requested.casefold()), None)
+    if cpu is None:
+        raise ValueError(f"PLCopen 未找到控制器 {requested}，可选：{'、'.join(targets)}")
+    config, resource = targets[cpu]
+    shared_config = sum(parent is config for parent, _ in targets.values()) > 1
+    all_refs = {_metadata(node.attrib, "typeName").casefold() for node in root.iter("pouInstance")}
+    for parent in root.iter():
+        parent[:] = [child for child in parent if child.tag not in ("configuration", "resource")
+                     or child is config or child is resource]
+    # Configuration globals belong to all its resources. Project-level GVLs
+    # have no such owner in a multi-controller export.
+    owner = resource if config is root and resource is not None else config
+    owned = set(owner.iter())
+    if multi and any(group not in owned for group in root.iter("globalVars")):
+        raise ValueError("PLCopen 多控制器工程中存在归属不明的全局变量表")
+
+    # A configuration's program declarations may also be shared by several
+    # resources. Resolve shared declarations through the selected task only.
+    local = set(resource.iter()) if shared_config else owned
+    issues = [] if issues is None else issues
+    references, types = {}, {}
+    owners = {}
+    ambiguous = set()
+    for instance in root.iter("pouInstance"):
+        if multi and instance not in local:
+            raise ValueError("PLCopen 程序实例无法唯一归属到所选资源")
+        typename = _metadata(instance.attrib, "typeName")
+        key = typename.casefold()
+        if not key:
+            raise ValueError("PLCopen 程序实例缺少类型，无法确定声明归属")
+        types.setdefault(key, typename)
+        instance_name = _metadata(instance.attrib, "name")
+        identity = (instance_name or typename).casefold()
+        if owners.setdefault(identity, key) != key:
+            issues.append(f"PLCopen 程序实例 {instance_name} 对应多个程序类型")
+            ambiguous.add(identity)
+        # A task and its resource may both list the same logical instance.
+        references.setdefault(key, {}).setdefault(identity, instance_name)
+    declarations = {}
+    for pou in root.findall(".//pous/pou"):
+        if pou.get("pouType") == "program":
+            declarations.setdefault(pou.get("name", "").casefold(), []).append(pou)
+    for key, uses in references.items():
+        matches = declarations.get(key, ())
+        if len(matches) != 1 or len(matches[0].findall("interface")) != 1:
+            issues.append(f"PLCopen 程序声明或接口缺失、重复: {types[key]} ({', '.join(uses.values())})")
+            ambiguous.update(uses)
+        elif not all(uses.values()):
+            issues.append(f"PLCopen 程序实例缺少名称: {key}")
+    if unresolved is not None:
+        for key, uses in references.items():
+            unresolved.extend({"program_type": types[key], "instance": instance}
+                              for identity, instance in uses.items() if identity in ambiguous or not instance)
+    for group in root.iter("pous"):
+        for pou in list(group.findall("pou")):
+            if pou.get("pouType") != "program":
+                continue
+            name = pou.get("name", "")
+            key = name.casefold()
+            # An instance is the same symbol with or without sibling CPUs.
+            # Keep the declaration name for a legacy, uninstantiated local POU.
+            if key not in references and (pou in local or not multi and not references):
+                continue
+            if multi and key not in all_refs and any(_plcopen_permissions(v) for v in pou.iter("variable")):
+                raise ValueError(f"PLCopen 程序 {name} 缺少可归属的控制器实例")
+            group.remove(pou)
+            for identity, instance in references.get(key, {}).items():
+                if identity in ambiguous:
+                    continue
+                declaration = ET.SubElement(group, "pou", {**pou.attrib, "name": instance or name})
+                declaration.extend(pou)
+                if instances is not None and instance:
+                    instances.append({"program_type": name, "instance": instance})
+    return cpu or requested, multi
 
 
 def load_model_from_plcopen_xml(
@@ -770,6 +1003,13 @@ def load_model_from_plcopen_xml(
     if root.tag.rsplit("}", 1)[-1].casefold() != "project":
         raise ValueError("需要 PLCopen XML 工程")
     # TC6 revisions and namespace-free exports describe the same elements.
+    for node in root.iter():
+        node.tag = node.tag.rsplit("}", 1)[-1]
+    instances, issues, unresolved = [], [], []
+    device_name, multi_controller = select_plcopen_scope(
+        root, device_name, instances=instances, issues=issues, unresolved=unresolved)
+    if device_name and inoapp_model and inoapp_model.device_name.casefold() != device_name.casefold():
+        raise ValueError("PLCopen 与 .inoapp 控制器不一致，不能补充类型或偏移")
     for node in root.iter():
         node.tag = _q(node.tag.rsplit("}", 1)[-1])
     header = root.find(_q("contentHeader"))
@@ -792,7 +1032,8 @@ def load_model_from_plcopen_xml(
                     or (inoapp_model.project_name if inoapp_model else ""))
     app_name = (app_name or _metadata(metadata, "ApplicationName", "AppName", "Application")
                 or (inoapp_model.app_name if inoapp_model else "") or SymbolModel.app_name)
-    device_name = (device_name or _metadata(metadata, "DeviceName", "PlcName", "Device")
+    identified_device = device_name or _metadata(metadata, "DeviceName", "PlcName", "Device")
+    device_name = (identified_device
                    or (inoapp_model.device_name if inoapp_model else "") or project_name or app_name)
     # Iterate each global declaration once, including resource-scoped GVLs.
     global_groups = []
@@ -811,9 +1052,11 @@ def load_model_from_plcopen_xml(
     struct_defs_raw: Dict[str, Tuple[str, str, ET.Element]] = {}  # lower_name -> (orig_name, pouclass, elem)
 
     # 1a. 解析 dataTypes (struct / enum / union / alias / subrange)
-    for dt in root.findall(f"./{_q('types')}/{_q('dataTypes')}/{_q('dataType')}"):
+    for dt in root.findall(f".//{_q('dataTypes')}/{_q('dataType')}"):
         dt_name = dt.attrib["name"]
         dt_key = dt_name.lower()
+        if dt_key in struct_defs_raw or dt_key in alias_type_els or dt_key in enum_base_types:
+            raise ValueError(f"PLCopen 数据类型声明不唯一：{dt_name}")
         bt = dt.find(_q("baseType"))
         if bt is None or len(list(bt)) == 0:
             continue
@@ -850,31 +1093,35 @@ def load_model_from_plcopen_xml(
 
     # 1b. 解析用户 FunctionBlock POU（如果用户把自定义 FB 实例设为 public 也可展开）
     user_fb_raw: Dict[str, Tuple[str, ET.Element]] = {}
-    for pou in root.findall(f"./{_q('types')}/{_q('pous')}/{_q('pou')}"):
+    pous = root.findall(f".//{_q('pous')}/{_q('pou')}")
+    for pou in pous:
         if pou.attrib.get("pouType") == "functionBlock":
             pname = pou.attrib["name"]
             iface = pou.find(_q("interface"))
             if iface is not None:
+                if pname.lower() in user_fb_raw:
+                    raise ValueError(f"PLCopen 功能块声明不唯一：{pname}")
                 user_fb_raw[pname.lower()] = (pname, iface)
 
     # 1c. 收集全部 GVL 常量（含多段嵌套 <globalVars constant="true">）
     pending_const_exprs: List[Tuple[str, str, str]] = []
+    const_names = set()
     for gv in global_groups:
         gname = gv.attrib.get("name", "")
         # 收集直接和嵌套的 globalVars 块
         blocks = [gv] + gv.findall(f".//{_q('globalVars')}")
-        seen_vars = set()
         for blk in blocks:
             is_const = blk.attrib.get("constant", "").lower() == "true"
             for v in blk.findall(_q("variable")):
                 vname = v.attrib["name"]
-                if vname in seen_vars:
-                    continue
                 if is_const:
+                    key = (gname.casefold(), vname.casefold())
+                    if key in const_names:
+                        raise ValueError(f"PLCopen 常量声明不唯一：{gname}.{vname}")
+                    const_names.add(key)
                     init_s = _get_plcopen_simple_init(v)
                     if init_s is not None:
                         pending_const_exprs.append((gname, vname, init_s))
-                        seen_vars.add(vname)
 
     # 多轮求值常量（支持常量间相互引用）
     while True:
@@ -901,6 +1148,11 @@ def load_model_from_plcopen_xml(
         data_id=inoapp_model.data_id if inoapp_model else "00000000-0000-0000-0000-000000000000",
         identity=inoapp_model.identity if inoapp_model else "00000000-0000-0000-0000-000000000000",
         source=source_label,
+        multi_controller=multi_controller,
+        program_instances=instances,
+        unresolved_program_instances=unresolved,
+        program_scope_verified=bool(identified_device) and not issues,
+        warnings=issues,
     )
 
     # 预先建表：从 .inoapp 获取顶层变量精确 offset（仅在存在同名变量时作为参考）
@@ -1022,16 +1274,14 @@ def load_model_from_plcopen_xml(
         model.user_types[dkey] = ud
 
         raw_vars = struct_el.findall(_q("variable"))
-        has_any_symbol = any(_get_plcopen_symbol_attr(v) is not None for v in raw_vars)
+        has_any_symbol = any(_plcopen_permissions(v) for v in raw_vars)
         members: List[MemberDef] = []
         for v in raw_vars:
-            sym = _get_plcopen_symbol_attr(v)
+            sym = _get_plcopen_symbol_attr(v, warnings=model.warnings, path=f"{orig_name}.{v.get('name')}", kind="UDT")
             if has_any_symbol and sym is None:
                 continue
             t_el = v.find(_q("type"))
-            if t_el is None or len(list(t_el)) == 0:
-                continue
-            tref = declared_type(t_el[0])
+            tref = declared_type(t_el[0]) if t_el is not None and len(t_el) else None
             if tref is None:
                 model.warnings.append(f"跳过结构体不可解析成员: {orig_name}.{v.attrib['name']}")
                 continue
@@ -1051,13 +1301,11 @@ def load_model_from_plcopen_xml(
             if gtag not in ("inputVars", "outputVars", "inOutVars", "localVars"):
                 continue
             for v in grp.findall(_q("variable")):
-                sym = _get_plcopen_symbol_attr(v)
+                sym = _get_plcopen_symbol_attr(v, warnings=model.warnings, path=f"{orig_name}.{v.get('name')}", kind="FB")
                 if sym is None:
                     continue
                 t_el = v.find(_q("type"))
-                if t_el is None or len(list(t_el)) == 0:
-                    continue
-                tref = declared_type(t_el[0])
+                tref = declared_type(t_el[0]) if t_el is not None and len(t_el) else None
                 if tref is None:
                     model.warnings.append(f"跳过 FB 不可解析成员: {orig_name}.{v.attrib['name']}")
                     continue
@@ -1066,33 +1314,37 @@ def load_model_from_plcopen_xml(
 
     # 2. 收集全部带 symbol 属性的顶层容器（Program POUs + GVLs）
     # 2a. Program POUs（如 从站状态）
-    for pou in root.findall(f"./{_q('types')}/{_q('pous')}/{_q('pou')}"):
+    for pou in pous:
         if pou.attrib.get("pouType") != "program":
             continue
         pname = pou.attrib["name"]
-        iface = pou.find(_q("interface"))
-        if iface is None:
+        interfaces = pou.findall(_q("interface"))
+        if len(interfaces) != 1:
+            model.warnings.append(f"PLCopen 程序接口缺失或重复: {pname}")
             continue
+        iface = interfaces[0]
         sym_vars: List[VarDef] = []
-        seen_names = set()
+        names = {}
+        for var in iface.findall(f"*/{_q('variable')}"):
+            key = var.attrib["name"].casefold()
+            names[key] = names.get(key, 0) + 1
         for grp in iface:
             for v in grp.findall(_q("variable")):
                 vname = v.attrib["name"]
-                if vname in seen_names:
+                if names[vname.casefold()] != 1:
+                    model.warnings.append(f"跳过 PRG 重复变量: {pname}.{vname}")
                     continue
-                sym = _get_plcopen_symbol_attr(v)
+                sym = _get_plcopen_symbol_attr(v, warnings=model.warnings, path=f"{pname}.{vname}")
                 if sym is None:
                     continue
                 t_el = v.find(_q("type"))
-                if t_el is None or len(list(t_el)) == 0:
-                    continue
-                tref = declared_type(t_el[0])
+                tref = declared_type(t_el[0]) if t_el is not None and len(t_el) else None
                 if tref is None:
                     model.warnings.append(f"跳过 PRG 不可解析变量: {pname}.{vname}")
                     continue
-                seen_names.add(vname)
                 off = inoapp_var_offsets.get((pname.lower(), vname.lower()), 0)
-                sym_vars.append(VarDef(name=vname, type_ref=tref, access=sym, offset=off))
+                sym_vars.append(VarDef(name=vname, type_ref=tref, access=sym, offset=off,
+                                       logical_address=v.get("address")))
         if sym_vars:
             model.containers.append(ContainerDef(name=pname, kind="PRG", variables=sym_vars))
 
@@ -1106,30 +1358,161 @@ def load_model_from_plcopen_xml(
         # 顺序遍历直接子节点以及嵌套在 addData 里的其余 globalVars 块
         for v in gv.findall(f".//{_q('variable')}"):
             vname = v.attrib["name"]
-            if vname in seen_names:
+            key = vname.casefold()
+            if key in seen_names:
+                model.warnings.append(f"跳过 GVL 重复变量: {gname}.{vname}")
                 continue
-            sym = _get_plcopen_symbol_attr(v)
+            seen_names.add(key)
+            sym = _get_plcopen_symbol_attr(v, warnings=model.warnings, path=f"{gname}.{vname}", kind="GVL")
             if sym is None:
                 continue
             t_el = v.find(_q("type"))
-            if t_el is None or len(list(t_el)) == 0:
-                continue
-            tref = declared_type(t_el[0])
+            tref = declared_type(t_el[0]) if t_el is not None and len(t_el) else None
             if tref is None:
                 model.warnings.append(f"跳过 GVL 不可解析变量: {gname}.{vname}")
                 continue
-            seen_names.add(vname)
             off = inoapp_var_offsets.get((gname.lower(), vname.lower()), 0)
-            sym_vars.append(VarDef(name=vname, type_ref=tref, access=sym, offset=off))
+            sym_vars.append(VarDef(name=vname, type_ref=tref, access=sym, offset=off,
+                                   logical_address=v.get("address")))
         if sym_vars:
             model.containers.append(ContainerDef(name=gname, kind="GVL", variables=sym_vars))
 
+    names = [c.name.casefold() for c in model.containers]
+    if len(set(names)) != len(names):
+        raise ValueError("PLCopen 所选控制器包含重名的 GVL 或程序实例，无法唯一解析符号")
     return model
 
 
 # ---------------------------------------------------------------------------
 # 路径三：实时 iFA OpenApi 客户端封装（严格只读 RPC）
 # ---------------------------------------------------------------------------
+def _check_ifa_acl(owner, grants, trusted, *, direct):
+    # DELETE, WRITE_DAC, WRITE_OWNER, generic write/all, write EA/attributes,
+    # and DELETE_CHILD. Creating siblings matters in the DLL search directory.
+    unsafe = 0x500D0150 | (0x06 if direct else 0)
+    if owner not in trusted or any(sid not in trusted and mask & unsafe for sid, mask in grants):
+        raise ValueError("iFA 工具路径的所有者不可信或其他用户具有写入权限")
+
+
+def _lock_windows_ifa(path, stack):
+    """Pin each component without following links. Keep the image read-only through launch."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    security = ct.WinDLL("advapi32", use_last_error=True)
+    ptr, ref = ct.c_void_p, ct.byref
+    kernel.CreateFileW.restype = wt.HANDLE
+    kernel.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ptr, wt.DWORD, wt.DWORD, wt.HANDLE]
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    kernel.LocalFree.argtypes = [ptr]
+    security.GetSecurityInfo.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, ptr, ptr, ptr, ptr, ptr]
+
+    def check(ok):
+        if not ok:
+            raise ct.WinError(ct.get_last_error())
+
+    def sid_text(sid):
+        result = wt.LPWSTR()
+        check(security.ConvertSidToStringSidW(sid, ref(result)))
+        try:
+            return result.value
+        finally:
+            kernel.LocalFree(result)
+
+    # Process token, not the thread identity or a username from the environment.
+    token, size, elevated = wt.HANDLE(-4), wt.DWORD(), wt.DWORD()
+    check(security.GetTokenInformation(token, 20, ref(elevated), 4, ref(size)))  # TokenElevation
+    trusted = {"S-1-5-18", "S-1-5-32-544",  # SYSTEM, Administrators, TrustedInstaller
+               "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
+    if not elevated.value:
+        user = ct.create_string_buffer(256)
+        check(security.GetTokenInformation(token, 1, user, len(user), ref(size)))  # TokenUser
+        trusted.add(sid_text(ptr.from_buffer(user)))
+
+    def grants(acl):
+        count = ct.c_ushort.from_address(acl.value + 4).value  # ACL.AceCount
+        for i in range(count):
+            ace = ptr()
+            check(security.GetAce(acl, i, ref(ace)))
+            kind, flags, length, mask = struct.unpack("<BBHI", ct.string_at(ace, 8))
+            if flags & 0x08 or kind == 1:  # INHERIT_ONLY_ACE or ACCESS_DENIED_ACE
+                continue
+            if kind != 0 or length < 16:
+                raise ValueError("无法确认 iFA 工具路径的访问控制项")
+            yield sid_text(ptr(ace.value + 8)), mask  # ACCESS_ALLOWED_ACE.SidStart
+
+    device = ct.create_unicode_buffer(1024)
+    if (not kernel.QueryDosDeviceW(path.drive, device, len(device))
+            or not re.fullmatch(r"\\Device\\HarddiskVolume\d+", device.value, re.I)
+            or kernel.GetDriveTypeW(path.anchor) != 3):
+        raise ValueError("iFA 工具必须位于本机固定卷，禁止映射盘及替代盘符")
+    for part in (*reversed(path.parents), path):
+        # OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+        image = part == path
+        handle = kernel.CreateFileW(str(part), 0x80000000 if image else 0x20080,
+                                    1 if image else 3, None, 3, 0x02200000, None)
+        check(handle not in (None, wt.HANDLE(-1).value))
+        stack.callback(kernel.CloseHandle, handle)
+        attrs = (wt.DWORD * 2)()
+        check(kernel.GetFileInformationByHandleEx(wt.HANDLE(handle), 9, ref(attrs), ct.sizeof(attrs)))
+        if attrs[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT or bool(attrs[0] & stat.FILE_ATTRIBUTE_DIRECTORY) == image:
+            raise ValueError("禁止 iFA 工具路径重解析或类型不符")
+        owner, acl, desc = ptr(), ptr(), ptr()
+        error = security.GetSecurityInfo(handle, 1, 5, ref(owner), None, ref(acl), None, ref(desc))
+        if error:
+            raise ct.WinError(error)
+        try:
+            if not owner or not acl:
+                raise ValueError("iFA 工具路径没有可验证的所有者或 DACL")
+            _check_ifa_acl(sid_text(owner), grants(acl), trusted, direct=part in (path, path.parent))
+        finally:
+            kernel.LocalFree(desc)
+
+
+@contextmanager
+def _verified_ifa_tool(explicit=None):
+    value = os.fspath(explicit or os.environ.get("MCGS_IFA_TOOL") or "")
+    path = Path(value)
+    if (not path.is_absolute() or value.replace("/", "\\").startswith("\\\\")
+            or ":" in str(path)[len(path.drive):] or "\0" in value
+            or any(part in (".", "..") for part in re.split(r"[/\\]", value))
+            or any(part.endswith((" ", ".")) for part in path.parts)
+            or path.name.casefold() != "ifa接口工具.exe"):
+        raise ValueError("请通过 MCGS_IFA_TOOL 或 --ifa-tool 指定本机 iFA接口工具.exe 绝对路径")
+    # A path (even from the local environment) is only a candidate. The
+    # expected release digest is never read from a binding, CLI or sidecar.
+    expected = os.environ.get("MCGS_IFA_TOOL_SHA256", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise ValueError("请由进程所有者配置可信发布摘要 MCGS_IFA_TOOL_SHA256")
+    with ExitStack() as stack:
+        if os.name == "nt":
+            _lock_windows_ifa(path, stack)
+        else:
+            for part in (*reversed(path.parents), path):
+                info = part.lstat()
+                if (stat.S_ISLNK(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                        or info.st_mode & 0o022 and not (part not in (path, path.parent)
+                                                        and info.st_mode & stat.S_ISVTX)):
+                    raise ValueError("iFA 工具路径重定向或可被其他用户修改")
+        if path.resolve(strict=True) != path:
+            raise ValueError("禁止 iFA 工具路径重定向")
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("iFA 工具必须是普通文件，禁止硬链接")
+        with path.open("rb") as stream:
+            if (not os.path.samestat(info, os.fstat(stream.fileno()))
+                    or hashlib.file_digest(stream, "sha256").hexdigest() != expected.lower()):
+                raise ValueError("iFA 工具身份或 SHA-256 与所有者配置的发布摘要不符")
+            yield str(path)
+
+
+def configured_ifa_tool(explicit=None) -> str:
+    """Validate during command construction and again inside the actual launcher."""
+    with _verified_ifa_tool(explicit) as tool:
+        return tool
+
+
 def _run_ifa_cli(ifa_tool: str, args: List[str], addr: str, timeout: int = 120) -> str:
     if args not in (["devices"], ["summary"]) and not (
             len(args) == 3 and args[:2] == ["call", "GetPlcNodeItemsToXml"]):
@@ -1139,18 +1522,20 @@ def _run_ifa_cli(ifa_tool: str, args: List[str], addr: str, timeout: int = 120) 
             or target.username is not None or target.fragment or target.netloc.endswith(":")
             or re.search(r"[\s\\\x00-\x1f\x7f]", addr)):
         raise ValueError("无效的 iFA OpenApi HTTP 或 HTTPS 地址")
-    resolved = ifa_tool or os.environ.get("MCGS_IFA_TOOL", "") or shutil.which("iFA接口工具.exe") or ""
-    if resolved and Path(resolved).name == resolved:
-        resolved = shutil.which(resolved) or ""
-    if resolved and os.name == "nt" and Path(resolved).suffix.casefold() != ".exe":
-        raise ValueError("请指定 iFA 接口工具可执行文件")
-    if not resolved or not Path(resolved).is_file():
-        raise FileNotFoundError(
-            f"找不到 iFA接口工具.exe ({resolved!r})；实时 --addr 模式请通过 --ifa-tool 或环境变量 MCGS_IFA_TOOL 指定，或改用免工具的纯离线 --project / --inoapp 模式"
-        )
-    cmd = [resolved, *args, "--addr", addr, "--timeout", str(timeout)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8-sig", errors="replace",
-                          timeout=timeout + 5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    with _verified_ifa_tool(ifa_tool) as resolved:
+        cmd = [resolved, *args, "--addr", addr, "--timeout", str(timeout)]
+        env = {key: os.environ[key] for key in ("TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
+               if key in os.environ}
+        if os.name == "nt":
+            import ctypes as ct
+            windows = ct.create_unicode_buffer(32768)
+            if not 0 < ct.windll.kernel32.GetSystemWindowsDirectoryW(windows, len(windows)) < len(windows):
+                raise ValueError("无法确定系统目录，拒绝启动 iFA 工具")
+            env["SystemRoot"] = env["WINDIR"] = windows.value
+        env["PATH"] = ""
+        proc = subprocess.run(cmd, executable=resolved, cwd=Path(resolved).parent, env=env, capture_output=True, text=True,
+                              encoding="utf-8-sig", errors="replace", timeout=timeout + 5,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0:
         raise RuntimeError(f"iFA 接口调用失败 ({' '.join(args)}): rc={proc.returncode} {proc.stderr.strip()} {proc.stdout.strip()}")
     return proc.stdout
@@ -1158,11 +1543,16 @@ def _run_ifa_cli(ifa_tool: str, args: List[str], addr: str, timeout: int = 120) 
 
 def find_latest_inoapp_in_project(project_dir: str, device_name: Optional[str] = None) -> Optional[str]:
     """Select a build within the supplied project, never a sibling application's newest file."""
+    return _project_build(project_dir, device_name)[0]
+
+
+def _project_build(project_dir, device_name):
     root = Path(project_dir).resolve(strict=True)
-    if root.is_file():
+    selected = root if root.is_file() else None
+    if selected:
         root = root.parent
     limit = int(os.environ.get("MCGS_IFA_SCAN_ENTRIES", 250_000))
-    pending, visited, builds = [root], set(), {}
+    pending, visited, builds, solutions = [root], set(), {}, {}
     while pending:
         folder = pending.pop()
         if folder in visited:
@@ -1173,24 +1563,41 @@ def find_latest_inoapp_in_project(project_dir: str, device_name: Optional[str] =
                 limit -= 1
                 if limit < 0:
                     raise ValueError("汇川目录过大，请指定子目录或调高 MCGS_IFA_SCAN_ENTRIES")
-                if not entry.is_dir() and not entry.name.casefold().endswith(".inoapp"):
+                if not entry.is_dir() and not entry.name.casefold().endswith((".inoapp", ".fasln")):
                     continue
                 path = Path(entry.path).resolve()
                 if not path.is_relative_to(root):
                     continue
                 if entry.is_dir():
                     pending.append(path)
+                elif entry.is_file() and path.suffix.casefold() == ".fasln":
+                    if not selected or path == selected or path.parent != root:
+                        solutions.setdefault(path.parent, set()).add(path)
                 elif entry.is_file() and path.suffix.casefold() == ".inoapp":
                     match = re.fullmatch(r"[^.]+\.(.+)\.[0-9a-f]{8}\.[0-9a-f]{8}", path.stem, re.I)
                     app = match[1] if match else path.stem
-                    if device_name and device_name.casefold() not in {
-                            part.casefold() for part in (*path.parent.relative_to(root).parts, app)}:
-                        continue
                     key = path.parent, app.casefold()
                     builds[key] = max(builds.get(key, ()), (entry.stat().st_mtime_ns, path))
-    if len(builds) > 1:
+    devices, candidates = {}, []
+    for (folder, app), (_, path) in builds.items():
+        owner = next((p for p in path.parents if p in solutions), root)
+        if selected and owner != root:
+            continue
+        if owner not in devices:
+            choices = solutions.get(owner, set())
+            if len(choices) > 1:
+                raise ValueError("同一目录有多个汇川解决方案，请直接选择 .fasln")
+            devices[owner] = solution_devices(_read_project_data(next(iter(choices)), compiled=False)) if choices else {}
+        raw = _read_project_data(path, compiled=True)
+        reported = compiled_device_name(InoAppReader(raw).parse())
+        _, expected = match_compiled_device(path, owner, devices[owner], reported, raw)
+        if device_name and device_name.casefold() not in (
+                {expected.casefold()} if expected else {part.casefold() for part in (*folder.relative_to(root).parts, app)}):
+            continue
+        candidates.append((str(path), expected or device_name))
+    if len(candidates) > 1:
         raise ValueError("检测到多个控制器或应用，请指定 --device-name 或 --inoapp 文件")
-    return str(next(iter(builds.values()))[1]) if builds else None
+    return candidates[0] if candidates else (None, None)
 
 
 def load_model_from_live_ifa(
@@ -1223,7 +1630,10 @@ def load_model_from_live_ifa(
     warning = None
     if use_inoapp_enrichment and inoapp_path:
         try:
-            inoapp_model = load_model_from_inoapp(inoapp_path, device_name=dev_name)
+            compiled = load_model_from_inoapp(inoapp_path)
+            if compiled.device_name.casefold() != dev_name.casefold():
+                raise ValueError("本地 .inoapp 不能确认属于所选控制器")
+            inoapp_model = compiled
         except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, struct.error) as exc:
             warning = f"未能补充本地编译信息: {exc}"
 
@@ -1444,6 +1854,7 @@ class SymbolEmitter:
 
     def emit_manifest(self, device_prefix: str = DEFAULT_DEVICE_PREFIX) -> Dict[str, Any]:
         tags: List[Dict[str, Any]] = []
+        warnings = list(self.model.warnings)
 
         def plc_tag_to_hmi_name(plc_tag: str) -> str:
             value = f"{device_prefix}_{plc_tag}" if device_prefix else plc_tag
@@ -1505,15 +1916,26 @@ class SymbolEmitter:
 
         for c in self.model.containers:
             for v in c.variables:
+                start = len(tags)
                 expand(f"{self.model.app_name}.{c.name}.{v.name}", v.type_ref, v.access, c.name, c.kind)
+                if len(tags) == start:
+                    warnings.append(f"变量没有可导出的叶节点: {c.name}.{v.name}")
+                if v.logical_address:
+                    key = "logical_address" if v.type_ref[0] in ("simple", "string") else "root_logical_address"
+                    for tag in tags[start:]:
+                        tag[key] = v.logical_address
 
         return {
             "source": self.model.source,
+            "program_instances": self.model.program_instances,
+            "unresolved_program_instances": self.model.unresolved_program_instances,
+            "program_instances_complete": self.model.program_scope_verified and bool(tags) and not warnings,
             **({"openapi": {"addr": self.model.live_endpoint, "device_id": self.model.live_device_id}}
                if self.model.live_endpoint else {}),
             "project": {
                 "name": self.model.project_name,
                 "device_name": self.model.device_name,
+                **({"multi_controller": True} if self.model.multi_controller else {}),
                 "app_name": self.model.app_name,
                 "code_id": self.model.code_id,
                 "data_id": self.model.data_id,
@@ -1525,12 +1947,13 @@ class SymbolEmitter:
                 "top_level_var_count": sum(len(c.variables) for c in self.model.containers),
                 "user_type_count": len(self.model.user_types),
                 "flat_tag_count": len(tags),
+                "complete": bool(tags) and not warnings,
                 "by_mcgs_kind": {
                     "1_bool": sum(1 for t in tags if t["mcgs_kind"] == 1),
                     "2_numeric": sum(1 for t in tags if t["mcgs_kind"] == 2),
                     "3_string": sum(1 for t in tags if t["mcgs_kind"] == 3),
                 },
-                "warnings": self.model.warnings,
+                "warnings": warnings,
             },
             "tags": tags,
         }
@@ -1551,10 +1974,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src = p.add_argument_group("数据源（实时模式需指定 --addr）")
     src.add_argument("--addr", default=DEFAULT_ADDR, help=f"运行中的 iFA OpenApi gRPC 地址（默认 {DEFAULT_ADDR}）")
     src.add_argument("--device-id", default=None, help="指定 OpenApi PLC 设备 GUID")
-    src.add_argument("--device-name", help="按实际控制器名称选择 PLC")
+    src.add_argument("--device-name", help="按实际控制器名称选择 PLC。单独导出 .inoapp 时用作设备别名")
+    src.add_argument("--expected-device-name", help="校验适配器所选 .inoapp 对应的工程控制器")
     src.add_argument("--app-name", help="覆盖导出应用名称与符号路径根")
     src.add_argument("--project-name", help="覆盖导出工程名称")
-    src.add_argument("--ifa-tool", default=DEFAULT_IFA_TOOL, help="iFA接口工具.exe 路径")
+    src.add_argument("--ifa-tool", help="本机 iFA接口工具.exe 绝对路径，默认使用 MCGS_IFA_TOOL，另需 MCGS_IFA_TOOL_SHA256")
     src.add_argument("--inoapp", default=None, help="离线模式：直接指定 .inoapp 文件；或在实时模式下显式指定用于库类型/偏移补全")
     src.add_argument("--project", default=None, help="离线模式：指定 iFA 工程目录或 .fasln（自动只读查找最新 .inoapp）")
     src.add_argument("--plcopen", default=None, help="离线模式：指定已导出的 PLCopenXML 文件")
@@ -1576,7 +2000,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.driver == "siemens-s7plus":
         from plc_export_tia_tags import run_export
 
-        iFA_flags = {"--addr", "--device-id", "--ifa-tool", "--inoapp", "--project", "--plcopen",
+        iFA_flags = {"--addr", "--device-id", "--ifa-tool", "--inoapp", "--project", "--plcopen", "--expected-device-name",
                      "--no-inoapp", "--xml-out", "--device-prefix", "--app-name", "--project-name", "--device-name"}
         if iFA_flags.intersection(arg.split("=", 1)[0] for arg in argv_args):
             parser.error("Siemens S7Plus 使用 TIA 清单选项，不能混合 iFA 源或 XML 输出")
@@ -1590,17 +2014,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("TIA 选项需要 --driver siemens-s7plus")
 
     live = any(flag.split("=", 1)[0] == "--addr" for flag in argv_args)
+    if args.expected_device_name is not None and (not args.expected_device_name.strip() or not args.inoapp
+            or args.device_name is not None or args.plcopen or args.project or live):
+        parser.error("--expected-device-name 只能用来校验离线 .inoapp，不能与别名或其他来源混用")
     if args.plcopen:
         ino_m = load_model_from_inoapp(args.inoapp) if (args.inoapp and not args.no_inoapp) else None
         xml_text = Path(args.plcopen).read_text(encoding="utf-8-sig")
-        model = load_model_from_plcopen_xml(xml_text, inoapp_model=ino_m, source_label=f"plcopen:{args.plcopen}")
+        model = load_model_from_plcopen_xml(xml_text, device_name=args.device_name, inoapp_model=ino_m,
+                                            source_label=f"plcopen:{args.plcopen}")
     elif args.project:
-        ino_path = find_latest_inoapp_in_project(args.project, args.device_name)
+        ino_path, expected = _project_build(args.project, args.device_name)
         if not ino_path:
             raise FileNotFoundError(f"在工程目录下未找到 .inoapp 文件: {args.project}")
-        model = load_model_from_inoapp(ino_path)
+        model = load_model_from_inoapp(ino_path, device_name=expected)
     elif args.inoapp and not live:
-        model = load_model_from_inoapp(args.inoapp)
+        if args.expected_device_name:
+            model = load_model_from_inoapp(args.inoapp, device_name=args.expected_device_name)
+        else:
+            model = load_model_from_inoapp(args.inoapp)
+            if args.device_name:
+                model.device_name = args.device_name
     elif live:
         model = load_model_from_live_ifa(
             addr=args.addr,
@@ -1613,8 +2046,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     else:
         parser.error("请选择 --project、--inoapp、--plcopen 或实时 --addr")
-    if args.device_name and not model.live_endpoint:
-        model.device_name = args.device_name
     if args.app_name:
         model.app_name = args.app_name
     if args.project_name:
@@ -1622,6 +2053,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     emitter = SymbolEmitter(model)
     xml_content = emitter.emit_xml()
     manifest = emitter.emit_manifest(device_prefix=args.device_prefix)
+    if not manifest["summary"]["complete"]:
+        # A detached XML replay must retain the omission verdict even if the
+        # JSON sidecar is lost. Leave the vendor element schema unchanged.
+        xml_content = xml_content.replace("\n", '\n<!-- plc-export complete="false" -->\n', 1)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1645,6 +2080,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if xml_path.resolve() == manifest_path.resolve():
         raise ValueError("XML 与 JSON 导出目标不能相同")
     xml_path.write_text(xml_content, encoding="utf-8")
+    with xml_path.open("rb") as stream:
+        manifest["xml_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     s = manifest["summary"]

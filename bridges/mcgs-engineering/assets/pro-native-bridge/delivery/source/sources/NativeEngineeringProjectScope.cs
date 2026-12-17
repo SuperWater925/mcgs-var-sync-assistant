@@ -17,11 +17,20 @@ namespace McgsInternalBridge {
   internal static void BindNativeIdentity(string actual){if(expected==null)return;string native=Path.GetFullPath(actual);NativeMemory.Require(SameFile(native,expected),"Native engineering scope differs from the validated requested project.");expected=native;}
   [StructLayout(LayoutKind.Sequential)]struct FileInformation {internal uint Attributes,CreationLow,CreationHigh,AccessLow,AccessHigh,WriteLow,WriteHigh,VolumeSerial,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;}
   [DllImport("kernel32.dll",SetLastError=true)][return:MarshalAs(UnmanagedType.Bool)]static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInformation info);
+  [DllImport("kernel32.dll",EntryPoint="CreateFileW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+  static extern SafeFileHandle OpenIdentity(string path,uint access,FileShare share,IntPtr security,FileMode mode,uint flags,IntPtr template);
+  static SafeFileHandle Metadata(string path){
+   // Zero desired access permits an identity query even under an exclusive editor lock.
+   var handle=OpenIdentity(path,0,FileShare.ReadWrite|FileShare.Delete,IntPtr.Zero,FileMode.Open,0,IntPtr.Zero);
+   if(handle.IsInvalid)throw new IOException("Cannot open native project metadata.",Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error()));
+   return handle;
+  }
   internal static bool SameFile(string first,string second){
    string a=Path.GetFullPath(first),b=Path.GetFullPath(second);if(String.Equals(a,b,StringComparison.OrdinalIgnoreCase))return true;
-   if(!File.Exists(a)||!File.Exists(b))return false;
-   using(var left=new FileStream(a,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))using(var right=new FileStream(b,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
-    FileInformation x,y;if(!GetFileInformationByHandle(left.SafeFileHandle,out x)||!GetFileInformationByHandle(right.SafeFileHandle,out y))throw new IOException("Cannot prove actual engineering file identity.",Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error()));
+   using(var left=Metadata(a))using(var right=Metadata(b)){
+    FileInformation x,y;if(!GetFileInformationByHandle(left,out x)||!GetFileInformationByHandle(right,out y))throw new IOException("Cannot prove actual engineering file identity.",Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error()));
+    if((x.IndexHigh|x.IndexLow)==0 || (y.IndexHigh|y.IndexLow)==0 || ((x.Attributes|y.Attributes)&16)!=0)
+     throw new IOException("Missing regular file identity for native project.");
     return x.VolumeSerial==y.VolumeSerial&&x.IndexHigh==y.IndexHigh&&x.IndexLow==y.IndexLow;
    }
   }

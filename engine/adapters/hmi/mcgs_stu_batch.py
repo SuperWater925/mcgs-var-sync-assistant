@@ -97,6 +97,8 @@ def prepare(binding, items, inventory, expected, raw_root, xml_path, *, rename_m
                  and type(old.hmi_var_id) is int and old.hmi_var_id in variables,
                  "混合操作缺少旧变量身份或存在业务引用")
         var = variables[old.hmi_var_id]
+        _require(not any(paths[p].occupancy_only for p in var.bound_channels if p in paths),
+                 "其他 CPU 或未核实的分组仍有通道，禁止更改共享变量")
         _require(not var.is_system and var.var_id != info.get("status_variable_id")
                  and var.var_name == old.hmi_var_name == item.hmi_var_name
                  and item.hmi_var_id in (None, var.var_id), "变量 ID 与名称不匹配")
@@ -356,7 +358,7 @@ def _selection(pre, batch, single, work):
     if pre.empty_symbols:
         single = _seed_archive(s7, single, manifest, options, vendor, work, cpu)
     selection = prepare_selection(wd_raw=single, work_dir=work / "symbols", driver_dir=vendor,
-                                  tia_plc=cpu, **options)
+                                  tia_plc=cpu, manifest=manifest, **options)
     if receipt:
         _require(native.s7plus_snapshot_matches(manifest, selection.provenance["staged_project_pre_post_sha256"]),
                  "G2 缓存回执与采集快照不符")
@@ -378,17 +380,24 @@ def rename_symbols(pre, batch, operations, work):
     renaming = {op["channel"].hmi_channel_path: op["target"] for op in operations if op["target"]}
     updating = {i.old_tag.hmi_channel_path: i.new_tag for i in map(DiffItem.from_dict, batch.get("updates", ()))}
     dropping = {path for op in operations if not op["target"] for path in op["variable"].bound_channels}
+    s7 = pre.s7
+    cpu = s7.selection_cpu(selection, batch["manifest"])
+    root = s7.select_root(selection.tree, cpu)
+    _require(root.name == pre.selected_root and pre.root_owners.get(root.name) == root.type_name
+             and pre.foreign_paths.isdisjoint(renaming.keys() | updating.keys() | dropping),
+             "混合编辑的 CPU 归属与已选根不符")
+    pre.verify_other_roots(selection.tree)
+    selection, catalog = s7.selected_catalog(selection, selection.tree, cpu, {})
     wanted = {}
     for old, channel in pre.by_path.items():
-        if old in dropping:
+        if old in dropping or old in pre.foreign_paths:
             continue
         target = renaming.get(old)
         new = paths.get(target.symbolic_path) if target else old
         _require(new and new not in wanted, "新 G2 缓存中缺少改名目标或路径重复")
         wanted[new] = (old, channel)
     # Native selection checks placeholders, ACLs, DTO completeness and type.
-    s7 = pre.s7
-    selected, *_ = s7._select_channels(selection, s7._tree_paths(selection.tree), batch["manifest"],
+    selected, *_ = s7._select_channels(selection, catalog, batch["manifest"],
                                       False, list(wanted), [], [], [], batch["policy"])
     leaves = {".".join(parts): (parts, typ) for parts, typ, _ in selection.tree.iter_members()}
     _require(len(selected) == len(wanted) and {row.path for row, _, _ in selected} == wanted.keys()

@@ -154,7 +154,7 @@ class ProCase(unittest.TestCase):
         self.adapter = McgsProAdapter(self.work)
         self.tag = CanonicalTagIR(canonical_key="tia::Q13_7", symbolic_path="Q13_7", mcgs_kind=1,
                                   container_kind="plc_tag_table", container_name="默认变量表",
-                                  external_visible=True, external_accessible=True, access="RW")
+                                  external_visible=True, external_accessible=True, external_writable=True, access="RW")
         self.native = "PLC.Tags.默认变量表.Q13_7"
         self.alias = native_name(self.binding.hmi_platform, "siemens_s7plus", self.binding.hmi_device, self.native)
         self.item, = build_plan([], [self.tag], [], binding=self.binding).items
@@ -564,10 +564,18 @@ for argv in json.load(sys.stdin):
 
     def test_tia_policy_only_sets_explicit_requested_direction(self):
         ro = replace(self.item, new_tag=replace(self.tag, access="RO"))
-        self.assertNotIn("rw_dir", pro._select_online(self.online, [ro])[0])
+        self.assertEqual(pro._select_online(self.online, [ro])[0]["rw_dir"], 0)
         tia = replace(self.online, s7plus_direction_policy="tia")
         self.assertEqual(pro._select_online(tia, [ro])[0]["rw_dir"], 0)
         self.assertEqual(pro._select_online(tia, [self.item])[0]["rw_dir"], 2)
+        for allowed, expected in ((False, 0), (None, 0), (True, 2)):
+            item = replace(self.item, new_tag=replace(self.tag, external_writable=allowed))
+            self.assertEqual(pro._select_online(tia, [item])[0]["rw_dir"], expected)
+            selected, = pro._select_online(self.online, [item])
+            if allowed is True:
+                self.assertNotIn("rw_dir", selected)
+            else:
+                self.assertEqual(selected["rw_dir"], 0)
 
     @requires_codecs
     def test_timeout_blocks_replay_even_from_fresh_adapter(self):
@@ -615,6 +623,7 @@ for argv in json.load(sys.stdin):
 
     @requires_codecs
     def test_catalog_uses_native_folder_for_existing_plc_symbol(self):
+        self.manifest["tags"][0]["folder_path"] = ["产线.1"]
         folder_path = 'PLC.Tags."产线.1".默认变量表.Q13_7'
 
         def runner(command, **kwargs):
@@ -627,6 +636,7 @@ for argv in json.load(sys.stdin):
 
     @requires_codecs
     def test_empty_g2_cpu_prefix_normalized_before_exact_manifest_match(self):
+        self.manifest["tags"][0]["folder_path"] = ["G2_PLC_1.产线"]
         folder = 'G2_PLC_1.Tags."G2_PLC_1.产线".默认变量表.Q13_7'
         self.native = 'PLC.Tags."G2_PLC_1.产线".默认变量表.Q13_7'
         self.alias = native_name("mcgs_pro", "siemens_s7plus", self.online.hmi_device, self.native)
@@ -651,6 +661,7 @@ for argv in json.load(sys.stdin):
 
     @requires_codecs
     def test_online_pro_exact_62_bytes_reaches_native_preview_after_root_normalization(self):
+        self.manifest["tags"][0]["folder_path"] = ["产线第01组"]
         folder = "G2_PLC_1.Tags.产线第01组.默认变量表.Q13_7"
         self.native = "PLC.Tags.产线第01组.默认变量表.Q13_7"
         self.alias = native_name("mcgs_pro", "siemens_s7plus", self.online.hmi_device, self.native)
@@ -684,7 +695,9 @@ for argv in json.load(sys.stdin):
 
     def long_item(self, size):
         suffix = ".默认变量表.Q13_7"
-        self.native = "PLC.Tags." + "组" * (size // 2 - len("设备0_PLC.Tags." + suffix)) + suffix
+        folder = "组" * (size // 2 - len("设备0_PLC.Tags." + suffix))
+        self.manifest["tags"][0]["folder_path"] = [folder]
+        self.native = "PLC.Tags." + folder + suffix
         self.alias = native_name("mcgs_pro", "siemens_s7plus", self.online.hmi_device, self.native)
         self.assertEqual(len(self.alias.encode("utf-16-le")), size)
         path = self.native.replace("PLC.", "G2_PLC_1.", 1)
@@ -818,6 +831,7 @@ print(json.dumps([str(path),pin,expected]))
 
     @requires_codecs
     def test_changed_native_folder_refuses_stale_name_before_sync(self):
+        self.manifest["tags"][0]["folder_path"] = ["新组"]
         def runner(command, **kwargs):
             report = self.run_mock(command, **kwargs)
             if command == pro.ProBridge.CATALOG:

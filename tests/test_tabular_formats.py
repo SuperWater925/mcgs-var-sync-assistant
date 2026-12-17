@@ -191,6 +191,161 @@ class TabularFormats(unittest.TestCase):
         self.assertEqual((problem["sheet"], problem["row"], problem["code"]), ("points", 2, "invalid_address"))
         self.assertIn("cached", problem["message"])
 
+    def test_array_formula_modbus_base_requires_each_followers_own_cache(self):
+        path = self.root / "formula.xlsx"
+        for cell in ("", inline("1", "C3"), '<c r="C3"/>', '<c r="C3"><v/></c>', '<c t="str"><v> </v></c>',
+                     '<c r="C3" t="e"><v>#REF!</v></c>'):
+            with self.subTest(cell=cell):
+                with ZipFile(path, "w") as book:
+                    book.writestr("xl/worksheets/base.xml", worksheet(
+                        row(inline("Name"), inline("Address"), inline("Modbus Base")) +
+                        row(inline("Start"), inline("40001"),
+                            '<c r="C2"><f t="array" ref="C2:C3">ROW(C2:C3)*0</f><v>0</v></c>') +
+                        row(inline("NoCache"), inline("40001"), cell) +
+                        row(inline("Outside"), inline("40001"))))
+                with self.assertRaisesRegex(ValueError, "row 3.*cached.*modbus_base"):
+                    self.reader.collect(binding(path))
+                self.assertIs(self.reader.last_receipt["complete"], False)
+                with self.assertRaisesRegex(ValueError, "cached.*modbus_base"):
+                    inspect_tabular_cpus(path, plc_filter={"modbus_base": 0})
+                review = TabularPlcAdapter(strict=False)
+                valid = review.collect(binding(path))
+                self.assertEqual([(t.symbolic_path, t.logical_address, t.byte_offset) for t in valid],
+                                 [("Start", "40002", 2), ("Outside", "40001", 0)])
+                self.assertIs(review.last_receipt["complete"], False)
+                self.assertEqual(review.last_receipt["invalid_count"], 1)
+                self.assertEqual(review.last_receipt["diagnostics"][0]["row"], 3)
+
+    def test_sparse_formula_coverage_is_sheet_local_and_honors_cached_zero(self):
+        path = self.root / "sparse.xlsx"
+        header = row(inline("Name"), inline("Address"), inline("Unused"), inline("Modbus Base"))
+        for kind in ("array", "shared"):
+            with self.subTest(kind=kind), ZipFile(path, "w") as book:
+                book.writestr("xl/worksheets/a.xml", worksheet(header +
+                    row(inline("Start"), inline("40001"),
+                        f'<c><f t="{kind}" ref="$C$2:$XFD$1048576">1</f><v>1</v></c>', "<c><v>1</v></c>") +
+                    row(inline("Last", "A1048576"), inline("40001", "B1048576"), '<c r="D1048576"><v>0</v></c>')))
+                book.writestr("xl/worksheets/b.xml", worksheet(header + row(inline("Other"), inline("40001"))))
+            tags = self.reader.collect(binding(path))
+            self.assertEqual({t.symbolic_path: t.byte_offset for t in tags}, {"Start": 0, "Last": 2, "Other": 0})
+            self.assertIs(self.reader.last_receipt["complete"], True)
+            self.reader.collect(binding(path, include_sheets=["b"]))
+            self.assertIs(self.reader.last_receipt["complete"], False)
+
+    def test_table_receipt_distinguishes_cpu_scope_actual_filters_errors_and_empty_rows(self):
+        path = self.root / "points.csv"
+        path.write_text("CPU,Name,Address\nA,Flow,40001\nA,Speed,40002\nB,Heat,40003\n", encoding="utf-8")
+        for retain in (False, True):
+            reader = TabularPlcAdapter(retain_filtered=retain)
+            self.assertEqual(len(reader.collect(binding(path, "A", prefix=["Flow", "Speed"]))), 2)
+            self.assertIs(reader.last_receipt["complete"], True)
+            for prefix in ("Flow", "None"):
+                reader.collect(binding(path, "A", prefix=prefix))
+                self.assertIs(reader.last_receipt["complete"], False)
+                self.assertIn("binding_filter", reader.last_receipt["incomplete_reasons"])
+        path.write_text("Name,Address\nX,40001\nX,40002\nY,40003\n", encoding="utf-8")
+        review = TabularPlcAdapter(strict=False)
+        self.assertEqual(len(review.collect(binding(path))), 1)
+        self.assertIs(review.last_receipt["complete"], False)
+        path.write_text("Name,Address\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            review.collect(binding(path))
+        self.assertIs(review.last_receipt["complete"], False)
+
+    def test_rectangular_modbus_merge_resolves_foreign_cpu_anchor_before_filtering(self):
+        path = self.root / "rectangle.xlsx"
+        for result, expected in (("", None), ("<v/>", None), ("<v>0</v>", ("40002", 2)),
+                                 ("<v>1</v>", ("40001", 0))):
+            with self.subTest(result=result):
+                with ZipFile(path, "w") as book:
+                    book.writestr("xl/worksheets/base.xml", worksheet(
+                        row(inline("Station"), inline("Address"), inline("Modbus Base"), inline("Notes")) +
+                        row(inline("CPU-B"), inline("40001"), f'<c r="C2"><f>0</f>{result}</c>') +
+                        row(inline("CPU-A"), inline("40001")) +
+                        row(inline("CPU-A"), inline("40009")),
+                        '<mergeCells><mergeCell ref="C2:D3"/></mergeCells>'))
+                selected = binding(path, cpu="CPU-A", modbus_base=1)
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "row 3.*cached.*modbus_base"):
+                        self.reader.collect(selected)
+                    with self.assertRaisesRegex(ValueError, "cached.*modbus_base"):
+                        inspect_tabular_cpus(path, plc_filter={})
+                    review = TabularPlcAdapter(strict=False)
+                    good, = review.collect(selected)
+                    self.assertIs(review.last_receipt["complete"], False)
+                    self.assertEqual(review.last_receipt["invalid_count"], 1)
+                    self.assertEqual(review.last_receipt["diagnostics"][0]["row"], 3)
+                else:
+                    merged, good = self.reader.collect(selected)
+                    self.assertEqual((merged.logical_address, merged.byte_offset), expected)
+                    self.assertIs(self.reader.last_receipt["complete"], True)
+                self.assertEqual((good.logical_address, good.byte_offset), ("40009", 16))
+
+    def test_cross_column_merge_cannot_mask_a_second_semantic_column(self):
+        path = self.root / "cross.xlsx"
+        with ZipFile(path, "w") as book:
+            book.writestr("xl/worksheets/base.xml", worksheet(
+                row(inline("Station"), inline("Address"), inline("Notes"), inline("Modbus Base")) +
+                row(inline("CPU-B"), inline("40001"), '<c r="C2"><f>0</f></c>') +
+                row(inline("CPU-A"), inline("40001")),
+                '<mergeCells><mergeCell ref="C2:D3"/></mergeCells>'))
+        with self.assertRaisesRegex(ValueError, "Ambiguous merged columns"):
+            self.reader.collect(binding(path, cpu="CPU-A"))
+        self.assertIs(self.reader.last_receipt["complete"], False)
+
+    def test_modbus_base_formula_requires_a_cached_result(self):
+        path = self.root / "base.xlsx"
+        with ZipFile(path, "w") as book:
+            book.writestr("xl/worksheets/base.xml", worksheet(
+                row(inline("Name"), inline("Address"), inline("Modbus Base")) +
+                row(inline("Zero"), inline("40001"), inline("0")) +
+                row(inline("One"), inline("40001"), inline("1")) +
+                row(inline("Default"), inline("40001")) +
+                row(inline("F0"), inline("40001"), "<c><f>1-1</f><v>0.0</v></c>") +
+                row(inline("F1"), inline("40001"), "<c><f>2-1</f><v>1</v></c>") +
+                row(inline("NoCache"), inline("40001"), "<c><f>1-1</f></c>") +
+                row(inline("Merged"), inline("40001")) +
+                row(inline("EmptyCache"), inline("40001"), '<c t="str"><f>0</f><v/></c>') +
+                row(inline("Error"), inline("40001"), '<c t="e"><f>1/0</f><v>#DIV/0!</v></c>') +
+                row(inline("After"), inline("40001"), "<c><f>0</f><v>0</v></c>") +
+                row(inline("MergedCached"), inline("40001")) +
+                row(inline("End"), inline("40001"), inline("1")),
+                '<mergeCells><mergeCell ref="C7:C8"/><mergeCell ref="C11:C12"/></mergeCells>'))
+        for filters in ({}, {"modbus_base": 0}, {"modbus_zero_based": False}):
+            with self.subTest(filters=filters):
+                with self.assertRaisesRegex(ValueError, "row 7.*cached.*modbus_base"):
+                    self.reader.collect(binding(path, **filters))
+                with self.assertRaisesRegex(ValueError, "cached.*modbus_base"):
+                    inspect_tabular_cpus(path, plc_filter=filters)
+                review = TabularPlcAdapter(strict=False)
+                tags = review.collect(binding(path, **filters))
+                zero, one = ("40002", 2), ("40001", 0)
+                self.assertEqual({tag.symbolic_path: (tag.logical_address, tag.byte_offset) for tag in tags},
+                                 {"Zero": zero, "One": one, "Default": zero if "modbus_base" in filters else one,
+                                   "F0": zero, "F1": one, "After": zero, "MergedCached": zero, "End": one})
+                self.assertTrue(all(tag.eligibility == "eligible" for tag in tags))
+                self.assertFalse(review.last_receipt["ok"])
+                self.assertEqual(review.last_receipt["invalid_count"], 4)
+                self.assertEqual([(d["row"], d["severity"]) for d in review.last_receipt["diagnostics"]],
+                                 [(n, "error") for n in range(7, 11)])
+
+    def test_missing_formula_in_semantic_column_cannot_hide_behind_alias(self):
+        path = self.root / "aliases.xlsx"
+        for header, key in (("Modbus Base", "modbus_base"), ("Byte Order", "byte_order"),
+                            ("Offset", "address"), ("Vendor", "vendor"), ("Model", "model"),
+                            ("Length", "length"), ("Type", "type"), ("Access", "access")):
+            with self.subTest(header=header):
+                with ZipFile(path, "w") as book:
+                    book.writestr("xl/worksheets/points.xml", worksheet(
+                        row(inline("Name"), inline("Address"), inline(header), inline(header)) +
+                        row(inline("Bad"), inline("40001"), inline("1"), "<c><f>0</f><v/></c>") +
+                        row(inline("Good"), inline("40002"))))
+                review = TabularPlcAdapter(strict=False)
+                good, = review.collect(binding(path))
+                self.assertEqual(good.symbolic_path, "Good")
+                self.assertEqual(review.last_receipt["invalid_count"], 1)
+                self.assertIn(f"cached value for {key}", review.last_receipt["diagnostics"][0]["message"])
+
     def test_archive_references_never_escape_or_execute(self):
         path = self.root / "invalid.xlsx"
         for target in ("../../outside.xml", "http://invalid.test/data.xml", "%2e%2e/%2e%2e/not-a-sheet"):

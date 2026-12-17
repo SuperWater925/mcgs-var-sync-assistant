@@ -157,7 +157,15 @@ namespace McgsInternalBridge {
                     }
 
                     var devices = EnumerateDevices(devDoc, true);
-                    var targetDev = FindFreeTagDevice(devices, selector);
+                    int? requestedId = options.ContainsKey("native_id") ? (int?)options["native_id"] : null;
+                    var targetDev = FindFreeTagDevice(devices, selector, requestedId, TagDeviceId);
+                    Require(targetDev.DocPointer == IntPtr.Zero || targetDev.DocPointer == devDoc,
+                        "The FreeTag device document changed.");
+                    if (requestedId.HasValue) {
+                        int actualId = TagDeviceId(targetDev);
+                        Require(actualId == requestedId.Value, "The FreeTag native ID changed.");
+                        result["native_id"] = actualId;
+                    }
                     string varPrefix = FreeTagVariablePrefix(options, targetDev);
                     Require(targetDev.HelperPointer != IntPtr.Zero && targetDev.DataTagPointer != IntPtr.Zero,
                         "Target Stu FreeTag device has null helper or dataTag pointer.");
@@ -282,6 +290,9 @@ namespace McgsInternalBridge {
 
                     // Phase 5: Snapshot existing channels & apply tag tree swap safely
                     result["operation_phase"] = "import_tag_tree";
+                    Require(DeviceDocument(devMgr) == devDoc, "The FreeTag device document changed during import.");
+                    var live = FindFreeTagDevice(EnumerateDevices(devDoc, false), selector, requestedId, TagDeviceId);
+                    RequireFreeTagIdentity(targetDev, live);
                     var beforeChannels = ReadDeviceChannels(dataTagPtr);
                     var oldBindings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     var existingTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -494,10 +505,33 @@ namespace McgsInternalBridge {
                 return prefix;
             }
 
-            private static DeviceRecord FindFreeTagDevice(IEnumerable<DeviceRecord> devices, DeviceSelector selector) {
+            private static void RequireFreeTagIdentity(DeviceRecord before, DeviceRecord live) {
+                Require(before.Pointer == live.Pointer && before.HelperPointer == live.HelperPointer &&
+                    before.DataTagPointer == live.DataTagPointer && before.UiPath == live.UiPath &&
+                    before.FullPath.Length == live.FullPath.Length, "FreeTag target changed before tree swap.");
+                for (int i = 0; i < before.FullPath.Length; i++)
+                    Require(before.FullPath[i] == live.FullPath[i], "FreeTag parent path changed before tree swap.");
+            }
+
+            private int TagDeviceId(DeviceRecord row) {
+                // SelectSerialBranch uses this CDevObj base field for the same tree.
+                try {
+                    int id = context.Word(row.Pointer, "serial_device_id");
+                    Require(id >= 0, "Invalid Stu tag device ID.");
+                    return id;
+                } catch (KeyNotFoundException) {
+                    throw new InvalidOperationException("No verified Stu device ID field is available.");
+                }
+            }
+
+            private static DeviceRecord FindFreeTagDevice(IEnumerable<DeviceRecord> devices, DeviceSelector selector,
+                int? requestedId = null, Func<DeviceRecord, int> readId = null) {
+                Require(!requestedId.HasValue || (requestedId.Value >= 0 && readId != null),
+                    "Missing or invalid FreeTag device identity.");
                 DeviceRecord target = null;
                 foreach (var row in devices) {
                     if (!row.IsTagDevice || !selector.Matches(row) || MatchesS7PlusDriver(row.UiPath)) continue;
+                    if (requestedId.HasValue && readId(row) != requestedId.Value) continue;
                     // Explicit paths also support renamed modules. The loaded controller
                     // and its import interface are verified before the native call.
                     if (!selector.Specified && !Regex.IsMatch(Path.GetFileName(row.UiPath ?? ""),
@@ -511,6 +545,24 @@ namespace McgsInternalBridge {
 
             private static void ValidateFreeTagImportOptions(Dictionary<string, object> options) {
                 Require(options.ContainsKey("xml_path"), "Stu device-freetag-import requires xml_path.");
+                var allowed = new HashSet<string>(StringComparer.Ordinal) {
+                    "device", "full_path", "device_path", "parent_path", "native_id",
+                    "xml_path", "tags", "import_all", "var_prefix", "auto_create_variables",
+                    "bind_variables", "preserve_existing_bindings", "skip_existing_channels",
+                    "save", "compile", "allow_dirty"
+                };
+                foreach (var key in options.Keys)
+                    Require(allowed.Contains(key), "Unknown FreeTag import option: " + key);
+                object raw;
+                if (options.TryGetValue("native_id", out raw))
+                    Require(raw is int && (int)raw >= 0, "Invalid FreeTag native_id.");
+                if (options.TryGetValue("device", out raw))
+                    Require(raw is string || raw is IList, "Invalid FreeTag device.");
+                Require(!(options.ContainsKey("device_path") && options.ContainsKey("full_path")),
+                    "Specify only one FreeTag full path.");
+                foreach (var key in new[] { "full_path", "device_path", "parent_path" })
+                    if (options.TryGetValue(key, out raw))
+                        Require(raw is IList, "The FreeTag " + key + " must be an array.");
             }
 
             private static List<TagImportSpec> BuildRequestedTagSpecs(

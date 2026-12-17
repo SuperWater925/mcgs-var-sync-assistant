@@ -15,7 +15,7 @@ def _manifest():
     return dict(schema="mcgs-plc-tags/v1", driver_family="siemens-s7plus", tags=[
         dict(container_kind="global_db", plc_tag="line.A", symbol_parts=["line", "A"]),
         dict(container_kind="plc_tag_table", plc_tag="X", symbol_parts=["X"], gvl="表"),
-        dict(container_kind="instance_db", plc_tag="line.工.轴[1,2].X",
+        dict(container_kind="instance_db", plc_tag="line.工.轴[1,2].X", folder_path=["目录"],
              symbol_parts=["line.工", "轴", [1, 2], "X"]),
     ])
 
@@ -62,15 +62,24 @@ raise SystemExit(17)
 
     def test_shape_and_ambiguity_same_as_worker_without_process_or_shared_modules(self):
         paths = ["PLC.Blocks.line.A", "控制站-1.Tags.表.X", '首机.Blocks.目录."line.工".轴[1][2].X',
-                 "PLC.Blocks.line.Removed", "通讯状态"]
+                 "PLC.Blocks.line.Removed", "通讯状态",
+                 '首机.Blocks.OtherDB."line.工".轴[1][2].X',
+                 '首机.Blocks.目录."line.工".轴[2][1].X',
+                 '首机.Blocks.目录.嵌套."line.工".轴[1][2].X']
         expected = dict(zip(paths, ["line.A", "X", "line.工.轴[1,2].X"]))
         data = _manifest()
+        unproven = _manifest()
+        del unproven["tags"][2]["folder_path"]
+        flat_only = {p: expected[p] for p in paths[:2]}
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
+            (work / "source.json").write_bytes(sc._encoded(unproven))
+            self.assertEqual(stu._worker(work, dict(catalog_paths=paths)), flat_only)
             (work / "source.json").write_bytes(sc._encoded(data))
             self.assertEqual(stu._worker(work, dict(catalog_paths=paths)), expected)
         before = sys.path[:], sys.modules.get("mcs_device_s7plus")
         with patch.object(subprocess, "run", side_effect=AssertionError("no subprocess")):
+            self.assertEqual(sc.match_catalog(self.binding, paths, unproven), flat_only)
             self.assertEqual(sc.match_catalog(self.binding, paths, data), expected)
             codec = sc._codec_interpreter
             data["tags"].append(dict(data["tags"][0], plc_tag="other"))
@@ -100,11 +109,11 @@ def branch(name, members=()):
 members = (s7.TypeMember("控制器-A", "CPU-A", "", 0), s7.TypeMember("Cell2", "CPU-乙", "", 0))
 source = s7.SymbolTree(s7.ROOT_NAME, (branch(s7.ROOT_NAME, members), branch("CPU-A"), branch("CPU-乙")))
 payload = TlvContainer(40000, 0, [TlvEntry(88, b"future"), TlvEntry(3, source.encode())]).encode()
-for cpu in ("cpu-乙", "Station 2/CPU-乙", "cell2"):
+for cpu in ("cpu-乙", "Station 2/CPU-乙"):
     tree = sc._decode_tree(s7, payload, cpu)
     assert tree.encode() == source.encode()
     assert s7.select_root(tree, cpu).type_name == "CPU-乙"
-for cpu in ("CPU-X", None):
+for cpu in ("CPU-X", "cell2", None):
     try:
         sc._decode_tree(s7, payload, cpu)
     except ValueError:
@@ -138,9 +147,9 @@ for cpu in ("CPU-X", None):
             self.assertNotEqual(project.parent, staged.parent)
             calls.append(staged.suffix)
             if staged.suffix == ".ap21":
-                return dict(load="0xFFFA0075")
+                return dict(load="0xFFFA0075", root_nonnull=False)
             cache.write_bytes(sc._AGLINK + (staged.parent / sc._COMPONENTS[0]).read_bytes())
-            return dict(load="0x00000000", children=1, save=0, free=0)
+            return dict(load="0x00000000", root_nonnull=True, children=1, save=0, free=0)
 
         def build(i, hashes):
             out = self.work / f"{i}.aglink"
@@ -151,15 +160,18 @@ for cpu in ("CPU-X", None):
                 sc, "_probe", return_value=("x86.exe", "pin")) as probe, patch.object(sc, "_invoke", convert):
             before = sc._fingerprints(project)
             v1 = build(1, before)
+            self.assertEqual(v1, build(0, before))
+            self.assertEqual(calls, [".ap21", ".ap20", ".ap20"])
             (project.parent / sc._COMPONENTS[0]).write_bytes(b"new")
             with self.assertRaisesRegex(ValueError, "博图工程已变化"):
                 build(2, before)
             self.assertNotEqual(v1, build(3, sc._fingerprints(project)))
+            self.assertEqual(calls[-2:], [".ap21", ".ap20"])
             project.write_bytes(b"v2")
             build(4, sc._fingerprints(project))
             probe.return_value = ("x86.exe", "other-pin")
             build(5, sc._fingerprints(project))
-        self.assertEqual(calls, [".ap21", ".ap20", ".ap20", ".ap21", ".ap20", ".ap21", ".ap20"])
+        self.assertEqual(calls, [".ap21", ".ap20", ".ap20"] + [".ap21", ".ap20"] * 3)
 
     def test_cache_mutation_during_tree_probe_rejected(self):
         cache = self.work / "symbols.aglink"

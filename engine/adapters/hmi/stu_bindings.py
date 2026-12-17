@@ -5,19 +5,44 @@ import sys
 
 
 def same_cpu(actual, requested):
-    """A qualified station/CPU selector can resolve to the native CPU name."""
+    """Compare one pair. A short key cannot establish agreement between two stations."""
     if not isinstance(actual, str) or not isinstance(requested, str) or not actual or not requested:
         return False
     left, right = actual.casefold(), requested.casefold()
     return left == right or ("/" not in left or "/" not in right) and left.rsplit("/", 1)[-1] == right.rsplit("/", 1)[-1]
 
 
+def scoped_cpu(cpu, plc):
+    """Keep the verified station through a short binding or a detached manifest."""
+    from engine.adapters.plc.tia_portal import _check_cpu
+    if not plc:
+        return cpu
+    names = [plc[k] for k in ("name", "cpu_name", "plc_name", "software_name", "qualified_name") if plc.get(k)]
+    if not names or any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError("清单缺少 CPU 身份")
+    if plc.get("plc_name") or plc.get("device_name"):
+        key = _check_cpu(dict(plc, cpu_name=names[0]), cpu)
+    else:
+        # A legacy manifest may expose just the software name. Prefer any
+        # qualified evidence before comparing the other spellings.
+        key = next((name for name in names if "/" in name), names[0])
+        if cpu and not same_cpu(key, cpu) and not ("/" in key and key.rsplit("/", 1)[0].casefold() == cpu.casefold()):
+            raise ValueError("清单 CPU 与绑定不符")
+        if "/" not in key and cpu:
+            key = cpu
+    if any(not same_cpu(key, name) for name in names):
+        raise ValueError("清单 CPU 身份冲突")
+    return key
+
+
 def cpu_key(keys, cpu):
     if not isinstance(cpu, str) or not cpu:
         return None
-    matches = [key for key in keys if same_cpu(key, cpu)]
-    exact = [key for key in matches if key.casefold() == cpu.casefold()]
-    return exact[0] if len(exact) == 1 else matches[0] if len(matches) == 1 else None
+    short = cpu.casefold().rsplit("/", 1)[-1]
+    matches = [k for k in keys if isinstance(k, str) and k.casefold().rsplit("/", 1)[-1] == short]
+    if "/" in cpu and any("/" in k for k in matches):
+        matches = [k for k in matches if k.casefold() == cpu.casefold()]
+    return matches[0] if len(matches) == 1 else None
 
 
 def root_alias(aliases, cpu):
@@ -32,7 +57,8 @@ def root_alias(aliases, cpu):
 
 def aliases_match(actual, expected, cpu):
     alias = root_alias(actual, cpu)
-    return bool(alias and alias == root_alias(expected, cpu))
+    return bool(alias and alias == root_alias(expected, cpu)
+                and same_cpu(cpu_key(actual, cpu), cpu_key(expected, cpu)))
 
 
 def device_selector(name, options):

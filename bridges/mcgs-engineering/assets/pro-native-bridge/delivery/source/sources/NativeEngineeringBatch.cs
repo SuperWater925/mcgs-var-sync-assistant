@@ -103,6 +103,7 @@ namespace McgsInternalBridge {
    if(IsPageControl(kind))return NativePageControlPreparation.Read(engine,context,project,action);
    Dictionary<string,object> result=null;AdditionalRead(engine,context,project,action,ref result);if(result==null)throw NativeAbiTargetProfiles.Problem("unsupported_feature","No compiled reader for engineering kind: "+kind,"compiled engineering readers",kind);return result;
   }
+  static IntPtr InspectionRoot(NativeEngine engine){return NativeMemory.Ptr(engine.Address(0xFBB578),NativeLayout.Offset("app.root_document"));}
   internal static Dictionary<string,object> Inspect(Dictionary<string,object> request,NativeEngine engine,NativeContext context) {
    string project=NativeEngineeringProjectScope.ExpectedProjectPath;
    if(DirectBoolean(request,"capability_only",false)){
@@ -113,7 +114,11 @@ namespace McgsInternalBridge {
    }
    var preimages=new List<object>();var unavailable=new List<object>();var observations=new List<object>();var kinds=new HashSet<string>(Kinds(),StringComparer.Ordinal);foreach(string read in new string[]{NativeRecipePersistenceContract.ReadKind,"reference-graph","data-catalog","recipe-catalog","data-array-name-plan","device-catalog","picture-catalog","language-catalog","page-event-definitions","strategy-provider-catalog","strategy-product-capability-catalog",NativeProjectCompileDiagnostics.Kind,NativeStrategyWorkingModelEditing.AdoptionDiagnosticKind,NativeLinguistManagementEditing.ReadKind})kinds.Add(read);
    kinds.Add(NativeCurrentTemplateControlOperations.MulButtonStateCatalogKind);
-   foreach(var action in InspectionActions(request)){
+   var actions=InspectionActions(request);
+   bool catalogOnly=actions.Count==1 && DirectBoolean(actions[0],"catalog_only",false);
+   if(catalogOnly)NativeMemory.Require(Kind(actions[0])=="device-catalog" &&
+    Convert.ToInt32(Map(actions[0]["target"])["module_id"])==1,"Invalid read-only device selector.");
+   foreach(var action in actions){
     string kind=Kind(action);
     var observation=NativeAbiTargetProfiles.InspectFeature(action,delegate{
      if(!kinds.Contains(kind))throw NativeAbiTargetProfiles.Problem("unsupported_feature","Requested reader has no compiled implementation: "+kind,"compiled engineering kinds",kind);
@@ -126,10 +131,24 @@ namespace McgsInternalBridge {
      observations.Add(new Dictionary<string,object>{{"action_id",action["action_id"]},{"kind",kind},{"status","preimage_read"},{"read_completed",true},{"write_support_claimed",false}});
     }else{var issue=observation["issue"];unavailable.Add(issue);observations.Add(issue);}
    }
+   // A device picker may be used while the open MCP denies all disk reads.
+   // This receipt cannot serve as a design preflight or save permit.
+   if(catalogOnly){
+    IntPtr rootDocument=InspectionRoot(engine);
+    NativeMemory.Require(rootDocument!=IntPtr.Zero && preimages.Count==1 && unavailable.Count==0,
+     "The read-only Pro device catalog is unavailable.");
+    return new Dictionary<string,object>{{"ok",true},{"op","engineering-edit-inspect"},{"catalog_only",true},
+     {"process_id",Process.GetCurrentProcess().Id},{"creation_filetime",Process.GetCurrentProcess().StartTime.ToFileTimeUtc()},
+     {"native_thread_id",NativeMemory.GetCurrentThreadId()},{"editor_image_sha256",engine.ImageSha256},
+     {"features",new string[]{"device-catalog"}},{"project_sha256",null},{"root",NativeMemory.Hex(rootDocument)},
+     {"native_summary",new Dictionary<string,object>{{"root_modified",NativeMemory.I32(rootDocument,NativeLayout.Offset("document.modified"))}}},
+     {"action_preimages",preimages},{"inspection_completed",true},{"all_requested_features_available",true},
+     {"partial_inspection",false},{"unsupported_actions",unavailable},{"write_attempted",false}};
+   }
    // Lazy page loading and native cache construction belong before this current digest.
    NativeAbiTargetProfiles.SelectFeature(null,"inspection-current-summary");NativeOperationTrace.SetPhase("engineering-inspect-current-summary");var summary=NativeUsableEditPermit.Capture(engine,context);NativeOperationTrace.SetPhase("engineering-inspect-summary-returned");
    return new Dictionary<string,object>{{"ok",true},{"op","engineering-edit-inspect"},{"process_id",Process.GetCurrentProcess().Id},{"creation_filetime",Process.GetCurrentProcess().StartTime.ToFileTimeUtc()},{"native_thread_id",NativeMemory.GetCurrentThreadId()},
-    {"editor_image_sha256",engine.ImageSha256},{"native_summary",summary},{"native_summary_utf8_sha256",NativeUsableEditPermit.Digest(summary)},{"compiled_kinds",Kinds()},{"features",Features},{"project_sha256",NativeMemory.Hash(project)},{"root",NativeMemory.Hex(NativeMemory.Ptr(engine.Address(0xFBB578),NativeLayout.Offset("app.root_document")))},{"action_preimages",preimages},{"inspection_completed",true},{"all_requested_features_available",unavailable.Count==0},{"partial_inspection",unavailable.Count!=0},{"unsupported_actions",unavailable},{"feature_observations",observations},
+    {"editor_image_sha256",engine.ImageSha256},{"native_summary",summary},{"native_summary_utf8_sha256",NativeUsableEditPermit.Digest(summary)},{"compiled_kinds",Kinds()},{"features",Features},{"project_sha256",NativeMemory.Hash(project)},{"root",NativeMemory.Hex(InspectionRoot(engine))},{"action_preimages",preimages},{"inspection_completed",true},{"all_requested_features_available",unavailable.Count==0},{"partial_inspection",unavailable.Count!=0},{"unsupported_actions",unavailable},{"feature_observations",observations},
     {"current_scope","Current native Pro project; dynamic counts; actual structural ABI checks"},{"write_attempted",false},{"candidate_functional_acceptance_pending",true},{"complete_serialization_preimage_claimed",false},{"binary_validation_reuse",NativeEngineeringFileHashes.Status()}};
   }
   static Unit PrepareAction(NativeEngine e,NativeContext c,string p,Dictionary<string,object> action,object capturedPropertyBaseline=null) {

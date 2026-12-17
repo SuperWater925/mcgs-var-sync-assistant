@@ -72,6 +72,48 @@ def fixture(*rows):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_preview_survives_normalization_and_blocks_detached_and_attested_writes(self):
+        from native_tool import check_s7plus_manifest_source
+        for field, value in (("preview_only", True), ("complete", False), ("save_state_known", False),
+                             ("warnings", ["Software units: Access denied"]), ("skipped_blocks", ["DB1"])):
+            for nested in (False, True):
+                with self.subTest(field=field, nested=nested):
+                    data = fixture(row())
+                    (data["capture"] if nested else data)[field] = value
+                    result = tia.normalize_manifest(data)
+                    self.assertTrue(result["capture"]["preview_only"])
+                    self.assertEqual(tia.normalize_manifest(result), result)
+                    self.assertEqual(len(result["tags"]), 1)
+                    for supplied in (None, "must-not-read.json"):
+                        with self.assertRaisesRegex(ValueError, "预览"):
+                            check_s7plus_manifest_source(result, supplied, None, None)
+        self.assertEqual(check_s7plus_manifest_source(tia.normalize_manifest(fixture(row())), None, None, None),
+                         "detached_manifest_no_fingerprint")
+
+    def test_collector_manifest_cannot_lose_mode_save_state_or_inventory_failure_on_reload(self):
+        for defect in ("access_mode", "is_modified", "unknown_modified", "inventory", "control"):
+            with self.subTest(defect=defect):
+                data = dict(schema=tia.SCHEMA, source="synthetic", driver_family=tia.DRIVER, tags=[],
+                            plc=dict(name="CPU"), project=dict(path="Unit.ap21", is_modified=False),
+                            capture=dict(access_mode="headless", save_state_known=True, saved_revision_stable=True,
+                                         preview_only=False, complete=True))
+                if defect == "access_mode":
+                    del data["capture"]["access_mode"]
+                elif defect == "is_modified":
+                    del data["project"]["is_modified"]
+                elif defect == "unknown_modified":
+                    data["project"]["is_modified"] = None
+                elif defect == "inventory":
+                    data["coverage"] = dict(unresolved=[dict(code="capture_inventory_disagrees")])
+                result = tia.normalize_manifest(data)
+                self.assertEqual(tia.normalize_manifest(result), result)
+                self.assertEqual(result["capture"]["preview_only"], defect != "control")
+                if defect == "control":
+                    tia.require_writable_manifest(result)
+                else:
+                    with self.assertRaisesRegex(ValueError, "预览"):
+                        tia.require_writable_manifest(result)
+
     def test_single_cpu_and_preserved_exact_symbol(self):
         tag = row('PLC."钟面".回读[-2]', kind="global_db", group="炉温.DB",
                   symbol_parts=["炉温.DB", '字面"."', [-2]],
@@ -83,6 +125,51 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(result["tags"][0]["symbol_parts"], tag["symbol_parts"])
         self.assertEqual(result["tags"][0]["array_dimensions"], tag["array_dimensions"])
         self.assertEqual(result["provenance"]["tia_openness"]["saved_revision"], REVISION)
+
+    def test_explicit_selection_validates_manifest_digest_and_keeps_capture_and_denials(self):
+        from native_tool import load_explicit_s7plus_tags
+        value = fixture(row(external_flags=dict(_TRUE_FLAGS, ExternalWritable=False)))
+        value["provenance"] = {"aglink_cache_sha256": "a" * 64}
+        manifest = tia.normalize_manifest(value)
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "points.json"
+            raw = b"\xef\xbb\xbf" + tia.canonical_payload(manifest)
+            path.write_bytes(raw)
+            self.assertEqual(tia.read_explicit_selection(path, tia_plc=CPU), (manifest, tia.sha_bytes(raw)))
+            self.assertEqual(load_explicit_s7plus_tags(path, expected_sha256=tia.sha_bytes(raw)), manifest)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                load_explicit_s7plus_tags(path, expected_sha256="0" * 64)
+            manifest["tags"][0]["external_flags"]["ExternalWritable"] = True
+            path.write_bytes(tia.canonical_payload(manifest))
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                tia.read_explicit_selection(path)
+            path.write_bytes(b'{"capture":{"preview_only":true},"capture":{},"tags":["PLC.Tags.X"]}')
+            with self.assertRaisesRegex(ValueError, "重复 JSON"):
+                tia.read_explicit_selection(path)
+
+    def test_explicit_plain_path_lists_remain_selectors_without_stripping_tag_evidence(self):
+        paths = ["PLC.Tags.X", {"path": "PLC.Tags.Y", "rw_dir": 0}, {"plc_tag": "PLC.Tags.Z"}]
+        for data in (paths, {"tags": paths}):
+            self.assertEqual(tia.explicit_selection(data), paths)
+        for data in ([{"path": "PLC.Tags.X", "external_flags": {"ExternalWritable": False}}],
+                     [row(), "PLC.Tags.X"], {"tags": paths, "capture": {"complete": False}}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                tia.explicit_selection(data)
+
+    def test_station_and_software_selectors_require_unique_manifest_cpu(self):
+        value = fixture()
+        value["plcs"] = [dict(qualified_name="Line-A/CPU_1", tags=[row("A")])]
+        for selector in ("CPU_1", "line-a", "LINE-A/cpu_1"):
+            with self.subTest(selector=selector):
+                self.assertEqual(tia.normalize_manifest(value, tia_plc=selector)["tags"][0]["plc_tag"], "A")
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            tia.normalize_manifest(value, tia_plc="Line-B/CPU_1")
+        value["plcs"].append(dict(qualified_name="Line-B/CPU_1", tags=[row("B")]))
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            tia.normalize_manifest(value, tia_plc="CPU_1")
+        self.assertEqual(tia.normalize_manifest(value, tia_plc="Line-B")["tags"][0]["plc_tag"], "B")
+        value["plcs"] = [dict(software_name="CPU_1", tags=[row("C")])]
+        self.assertEqual(tia.normalize_manifest(value, tia_plc="Line-A/CPU_1")["tags"][0]["plc_tag"], "C")
 
     def test_multiple_cpu_requires_unique_selector(self):
         value = fixture()
@@ -164,7 +251,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual({r["plc_tag"] for r in result["unsupported"]}, {"隐藏", "拒绝"})
         for name in ("未证", "旧版无属性"):
             self.assertEqual(tags[name]["support_status"], "eligible")
-            self.assertEqual(tags[name]["recommended_access"], "readwrite")
+            self.assertEqual(tags[name]["recommended_access"], "read")
         self.assertIsNone(tags["未证"]["external_flags"][tia.FLAGS[0]])
         self.assertEqual(tags["旧版无属性"]["external_flags"], dict.fromkeys(tia.FLAGS))
         self.assertIsNone(tags["旧版无属性"]["source_external_writable"])
@@ -278,6 +365,20 @@ class ManifestTests(unittest.TestCase):
             (project.parent / tia.CORE_COMPONENTS[0]).write_bytes(b"changed DB")
             with self.assertRaisesRegex(ValueError, "PEData.plf"):
                 tia.check_snapshot(project, hashes)
+
+    def test_ap_snapshot_rejects_extra_storage_only_under_selected_archive_marker(self):
+        with TemporaryDirectory() as temp:
+            archive = Path(temp) / "backup.zap21"
+            hashes = {"Unit.ap21": tia.sha_bytes(b"meta"), "System/PEData.plf": tia.sha_bytes(b"data")}
+            with zipfile.ZipFile(archive, "w") as package:
+                package.writestr("Project/Unit.ap21", b"meta")
+                package.writestr("Project/System/PEData.plf", b"data")
+                package.writestr("Other/System/PEData.idx", b"unrelated")
+            tia.check_snapshot(archive, hashes)
+            with zipfile.ZipFile(archive, "a") as package:
+                package.writestr("Project/System/PEData-2.idx", b"unexpected")
+            with self.assertRaisesRegex(ValueError, "PEData"):
+                tia.check_snapshot(archive, hashes)
 
     def test_session_snapshot_without_pedata_and_nested_archive_keep_identity_checks(self):
         with TemporaryDirectory() as temp:
@@ -398,7 +499,7 @@ class NativeXmlAndCliTests(unittest.TestCase):
                 name = unit + "/Signals"
                 index[key] = dict(collection="tag_tables", name=name, source_name="Signals",
                                   unit_name=unit, sha256=tia.sha_bytes(table))
-                attrs[name] = {"Ready": {"ExternalWritable": i == 1}}
+                attrs[name] = {"Ready": {"ExternalAccessible": True, "ExternalWritable": i == 1}}
             (raw / "tag_attributes.json").write_bytes(tia.canonical_payload(attrs))
             project = dict(path=str(raw / "Station.ams26"), saved_last_modified_utc=REVISION,
                            is_modified=True, process_id=17)

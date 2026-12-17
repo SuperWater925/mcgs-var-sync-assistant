@@ -1500,6 +1500,7 @@ class StuNativeClientTests(unittest.TestCase):
         })
         self.queue.submit.return_value = self.receipt(
             stu.DEVICE_FREETAG_IMPORT_COMMAND, read_only=False, status='imported_and_saved',
+            device='设备0', full_path=['设备0'],
             native_result_may_be_partial=False, xml_loaded_and_parsed=True, tag_tree_updated=True,
         )
         result = self.execute(stu.DEVICE_FREETAG_IMPORT_COMMAND, spec=spec)
@@ -1593,6 +1594,7 @@ class StuNativeClientTests(unittest.TestCase):
         catalog = self.s7plus_catalog('Peer')
         catalog['devices'][1].update(name='-Line B', ui_module='AM600.Free_Tag.3.ui')
         result = self.receipt(op, read_only=False, status='imported_and_saved',
+                              device='-Line B', full_path=['-Line B'],
                               native_result_may_be_partial=False, xml_loaded_and_parsed=True, tag_tree_updated=True)
         self.queue.submit.side_effect = [catalog, result]
         self.assertEqual(self.execute(op, spec=self.page_spec(options)), result)
@@ -1804,6 +1806,10 @@ class StuNativeClientTests(unittest.TestCase):
         for op in stu.DEVICE_S7PLUS_COMMANDS:
             for overrides in ({}, {'import_all': True}, {'import_all': False}):
                 with self.subTest(op=op, overrides=overrides):
+                    if op == stu.DEVICE_S7PLUS_IMPORT_COMMAND:
+                        with self.assertRaisesRegex(ValueError, 'empty tags'):
+                            self.connection.request(op, self.project, spec=self.page_spec(source | overrides))
+                        continue
                     request = self.connection.request(op, self.project, spec=self.page_spec(source | overrides))
                     self.assertEqual(request['options']['tags'], [])
                     self.assertIs(request['options']['import_all'], False)
@@ -1898,11 +1904,81 @@ class StuNativeClientTests(unittest.TestCase):
         op = stu.DEVICE_S7PLUS_IMPORT_COMMAND
         data = dict(cache_file=self.s7plus_source(), device="LAN/-dev", cpu="CPU-02", allow_dirty=True,
                     root_aliases={"CPU-02": "校验.2"}, reuse_existing_obj=True, compile=False)
-        response = self.s7plus_receipt(op, status="imported_unsaved", device="-Dev", full_path=["lan", "-Dev"])
+        response = self.s7plus_receipt(op, status="imported_unsaved", device="-Dev", full_path=["lan", "-Dev"],
+                                       channels=[dict(tag="校验.2.Tags.Sample", project_key="CPU-02", rw_dir=2,
+                                                      existing_channel=False, create_variable=True)],
+                                       root_aliases=data["root_aliases"], live_project_key="CPU-02",
+                                       selected_project_keys=["CPU-02"])
         self.queue.submit.return_value = response
         self.assertEqual(self.execute(op, spec=self.page_spec(data)), response)
         self.queue.submit.return_value = dict(response, full_path=["Bus", "-Dev"])
         self.assertIn("device", self.execute(op, spec=self.page_spec(data))["mismatches"])
+
+    def test_s7plus_n10_overlapping_roots_use_native_project_key_for_each_leaf(self):
+        roots = {"A/CPU": "Line-A", "B/CPU": "Line-A.Blocks"}
+        tags = ["Line-A.Blocks.DB.Run", "Line-A.Blocks.Blocks.DB.Run"]
+        cache = self.s7plus_source()
+        for op in (stu.DEVICE_S7PLUS_PLAN_COMMAND, stu.DEVICE_S7PLUS_IMPORT_COMMAND):
+            for index, cpu in enumerate(roots):
+                with self.subTest(op=op, cpu=cpu):
+                    options = dict(device="PLC", cache_file=cache, import_all=True, cpu=cpu, root_aliases=roots)
+                    row = dict(tag=tags[index], project_key=cpu, rw_dir=2, existing_channel=False, create_variable=True)
+                    status = "planned" if op == stu.DEVICE_S7PLUS_PLAN_COMMAND else "imported_unsaved"
+                    receipt = self.s7plus_receipt(op, device="PLC", status=status, channels=[row],
+                                                  selected_project_keys=[cpu], live_project_key=cpu, root_aliases=roots)
+                    self.queue.submit.return_value = receipt
+                    self.assertEqual(self.execute(op, spec=self.page_spec(options)), receipt)
+                    wire = self.queue.submit.call_args.args[0]["options"]
+                    self.assertEqual((wire["cpu"], wire["root_aliases"], wire["import_all"]), (cpu, roots, True))
+                    other = list(roots)[1 - index]
+                    for changes in (dict(channels=[dict(row, project_key=other, tag=tags[1-index])]),
+                                    dict(channels=[{k: v for k, v in row.items() if k != "project_key"}]),
+                                    dict(selected_project_keys=[other]), dict(live_project_key=other)):
+                        self.queue.submit.reset_mock()
+                        self.queue.submit.return_value = dict(receipt, **changes)
+                        failure = self.execute(op, spec=self.page_spec(options))
+                        self.assertIs(failure["ok"], False)
+                        self.assertIn("channels.project_key", failure["mismatches"])
+                        self.assertIs(failure["automatic_retry"], False)
+                        self.queue.submit.assert_called_once()
+
+    def test_s7plus_n20_full_device_path_is_segmented_and_verified(self):
+        op = stu.DEVICE_S7PLUS_PLAN_COMMAND
+        path = ["Bus", "COM2", "PLC"]
+        spec = dict(device="Bus/COM2/PLC", full_path=path, cache_file=self.s7plus_source())
+        response = self.s7plus_receipt(op, status="planned", device="PLC", full_path=path)
+        self.queue.submit.return_value = response
+        self.assertEqual(self.execute(op, spec=self.page_spec(spec)), response)
+        self.assertEqual(self.queue.submit.call_args.args[0]["options"]["full_path"], path)
+        for wrong in (["Bus/COM2", "PLC"], ["COM2", "PLC"], ["Bus", "COM1", "PLC"], None):
+            self.queue.submit.return_value = dict(response, full_path=wrong)
+            self.assertIn("full_path", self.execute(op, spec=self.page_spec(spec))["mismatches"])
+        self.queue.submit.reset_mock()
+        for wrong in ([], None, ["COM1", "PLC"], "COM2/PLC"):
+            with self.assertRaises(ValueError):
+                self.execute(op, spec=self.page_spec(dict(spec, full_path=wrong)))
+        self.queue.submit.assert_not_called()
+
+    def test_n20_detach_validates_parent_on_each_removed_channel(self):
+        op = stu.DEVICE_CHANNEL_DELETE_COMMAND
+        path = ["COM2", "PLC"]
+        spec = dict(device="COM2/PLC", full_path=path, channels=["X", "Y"], save=False)
+        removed = [dict(device="PLC", full_path=path, tag_name=t) for t in spec["channels"]]
+        response = self.receipt(op, device="PLC", full_path=path, removed_channels=removed,
+                                read_only=False, write_attempted=True, status="deleted_unsaved")
+        self.queue.submit.return_value = response
+        self.assertEqual(self.execute(op, spec=self.page_spec(spec)), response)
+        self.assertEqual(self.queue.submit.call_args.args[0]["options"], spec)
+        self.queue.submit.return_value = dict(response, removed_channels=[
+            removed[0], dict(removed[1], full_path=["COM1", "PLC"])])
+        failure = self.execute(op, spec=self.page_spec(spec))
+        self.assertIn("removed_channels.full_path", failure["mismatches"])
+        self.assertIs(failure["automatic_retry"], False)
+        self.queue.submit.reset_mock()
+        for changes in (dict(full_path=[]), dict(full_path=["COM1", "PLC"]), dict(save=True)):
+            with self.assertRaises(stu.DeleteSpecError):
+                self.execute(op, spec=self.page_spec(dict(spec, **changes)))
+        self.queue.submit.assert_not_called()
 
     def test_empty_selection_requires_unchanged_read_only_receipt(self):
         receipt = self.s7plus_receipt(stu.DEVICE_S7PLUS_IMPORT_COMMAND, status="no_changes", read_only=True,

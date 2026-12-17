@@ -12,11 +12,30 @@
     <PathMap>$(MSBuildProjectDirectory)=/_/$(MSBuildProjectName)</PathMap>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Exercise the actual non-WPF models with the in-memory transport. No desktop entry point. -->
+    <Compile Include="../PlcMcgsSync.App/Contracts.cs" Link="Contracts.cs" />
+    <Compile Include="../PlcMcgsSync.App/Display.cs" Link="Display.cs" />
+    <Compile Include="../PlcMcgsSync.App/DriverSelection.cs" Link="DriverSelection.cs" />
+    <Compile Include="../PlcMcgsSync.App/EngineApiClient.cs" Link="EngineApiClient.cs" />
+    <Compile Include="../PlcMcgsSync.App/EngineIdentity.cs" Link="EngineIdentity.cs" />
+    <Compile Include="../PlcMcgsSync.App/ExecutionBadge.cs" Link="ExecutionBadge.cs" />
+    <Compile Include="../PlcMcgsSync.App/PlatformOptions.cs" Link="PlatformOptions.cs" />
+    <Compile Include="../PlcMcgsSync.App/ReviewRow.cs" Link="ReviewRow.cs" />
+    <Compile Include="../PlcMcgsSync.App/ReviewSelection.cs" Link="ReviewSelection.cs" />
+    <Compile Include="../PlcMcgsSync.App/StartupOptions.cs" Link="StartupOptions.cs" />
+    <Compile Include="../PlcMcgsSync.App/ViewIdentity.cs" Link="ViewIdentity.cs" />
+    <Compile Include="../PlcMcgsSync.App/RestoreHistory.cs" Link="RestoreHistory.cs" />
+    <Compile Include="../PlcMcgsSync.SelfTest/ContractTransport.cs" Link="ContractTransport.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <EmbeddedResource Include="../PlcMcgsSync.App/*.xaml" LogicalName="%(Filename)%(Extension)" />
-    <!-- Inspect call sites as text only. Do not compile or execute desktop code here. -->
+    <!-- WPF code-behind is inspected only as text. -->
+    <EmbeddedResource Include="../PlcMcgsSync.App/EngineLauncher.cs;../PlcMcgsSync.App/BindingWindow.Drivers.cs"
+                      LogicalName="%(Filename)%(Extension)" WithCulture="false" />
+    <EmbeddedResource Include="../PlcMcgsSync.App/PlcMcgsSync.App.csproj" LogicalName="Desktop.csproj" />
     <EmbeddedResource Include="../PlcMcgsSync.App/MainWindow.xaml.cs;../PlcMcgsSync.App/MainWindow.Events.cs;../PlcMcgsSync.App/MainWindow.Operations.cs"
                       LogicalName="%(Filename)%(Extension)" WithCulture="false" />
-    <EmbeddedResource Include="../PlcMcgsSync.App/BindingWindow.xaml.cs;../PlcMcgsSync.App/DiffPanel.xaml.cs"
+    <EmbeddedResource Include="../PlcMcgsSync.App/BindingWindow.xaml.cs;../PlcMcgsSync.App/BindingWindow.Cpus.cs;../PlcMcgsSync.App/DiffPanel.xaml.cs"
                       LogicalName="%(Filename)%(Extension)" WithCulture="false" />
     <EmbeddedResource Include="../PlcMcgsSync.App/TrayService.cs" LogicalName="TrayService.cs" WithCulture="false" />
     <EmbeddedResource Include="../PlcMcgsSync.App/DesktopPrompts.cs" LogicalName="DesktopPrompts.cs" WithCulture="false" />

@@ -23,7 +23,8 @@ class ParallelTests(unittest.TestCase):
             (root / name).write_bytes(name.encode())
         self.trace = self.enterContext(scan_trace(Mock()))
         self.cfg = SimpleNamespace(plc_project_path=str(self.project), hmi_project_path=str(root / "test.MCS"))
-        self.plc = Mock(last_receipt={"capture": {"saved_revision_stable": True},
+        self.plc = Mock(last_receipt={"access_mode": "attach", "capture": {"saved_revision_stable": True,
+                                     "complete": True, "save_state_known": True, "preview_only": False},
                                      "project": {"path": str(self.project), "is_modified": False}})
         self.eng = Mock(root=root)
         self.inv = self.enterContext(patch.object(parallel_scan, "_inventory",
@@ -66,6 +67,17 @@ class ParallelTests(unittest.TestCase):
             self.acquire()
         self.assertEqual(self.plc.collect.call_count, 2)
         self.assertFalse(self.trace.pins)
+
+    def test_attach_preview_discards_parallel_native_source(self):
+        self.prefetch.side_effect = ValueError("must not consume cached native tree")
+        for modified, known in ((None, True), (False, False), (True, True)):
+            receipt = self.plc.last_receipt
+            receipt.update(access_mode="attach", preview_only=False)
+            receipt["project"].update(is_modified=modified)
+            receipt["capture"].update(save_state_known=known)
+            self.plc.collect.return_value = ["preview"]
+            self.assertEqual(self.acquire()[3:], (["preview"], None))
+            self.assertTrue(receipt["preview_only"])
 
     def test_unsaved_or_wrong_tree_cannot_submit(self):
         self.plc.last_receipt["capture"]["saved_revision_stable"] = False

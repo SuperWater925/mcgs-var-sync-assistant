@@ -11,6 +11,8 @@ namespace PlcMcgsSync.App;
 /// <summary>Export the plan as reviewed, independently of selection, filtering and execution.</summary>
 public static class PlanReportExporter
 {
+    private const string ApprovedHeader = "获批通道路径";
+
     private static readonly string[] SummaryHeaders =
         ["记录号", "工程编号", "生成时间", "同步方式", "写入方式", "变更总数", "可自动同步", "需手动选择", "已拦截", "变更统计", "画面或脚本正在使用"];
 
@@ -79,6 +81,7 @@ public static class PlanReportExporter
         "RENAME_CANDIDATE" => row.RenameDescription,
         "UPDATE_TYPE" => "修改触摸屏变量的类型",
         "CONFLICT_HMI_DRIFT" => "检查触摸屏变量和通道设置",
+        _ when row.Cleanup => row.CleanupSummary,
         _ => row.ShortSummary
     };
 
@@ -86,20 +89,13 @@ public static class PlanReportExporter
         row.NamingConflict ? "变量名冲突，请检查触摸屏变量名" :
         row.Blocked ? "已拦截，不能同步" :
         !row.Available ? "仅查看对比（暂不支持写入）" :
-        row.Cleanup ? Display.CleanupDescription :
+        row.Cleanup ? row.CleanupSummary :
         row.Rename ? row.RenameDescription : "";
-
-    private static string Channels(ReviewRow row) => !row.Cleanup ? "" : row.Item.BoundChannels switch
-    {
-        null => "未提供通道清单",
-        [] => "无关联通道",
-        var channels => string.Join("、", channels)
-    };
 
     // A naming or device conflict is not evidence of a business reference.
     private static string References(ReviewRow row) => row.Item switch
     {
-        { HmiReferences.Length: > 0 } => row.Impact,
+        { HmiReferences.Length: > 0 } => row.ReferenceImpact,
         { HmiReferences: [] } => "画面未用到",
         _ => row.NeedsCheck ? "未提供画面使用情况" : ""
     };
@@ -113,9 +109,10 @@ public static class PlanReportExporter
         {
             // One rectangular table allows Excel filters and keeps context on copied rows.
             void Line(params string?[] cells) => writer.WriteLine(string.Join(",", cells.Select(Csv)));
-            Line([.. DetailHeaders, .. SummaryHeaders]);
+            // Append the new field without shifting existing column positions.
+            Line([.. DetailHeaders, .. SummaryHeaders, ApprovedHeader]);
             if (report.Rows.Length == 0)
-                Line(["无变更", .. new string?[DetailHeaders.Length - 1], .. report.Summary]);
+                Line(["无变更", .. new string?[DetailHeaders.Length - 1], .. report.Summary, ""]);
             foreach (var row in report.Rows)
             {
                 var i = row.Item;
@@ -123,7 +120,8 @@ public static class PlanReportExporter
                     report.Group(row), row.ActionName, Operation(row), OldPath(i), NewPath(i), i.HmiVarName, row.Alias,
                     i.OldType, i.NewType, i.OldComment, i.NewComment, ReviewRow.Access(i.OldAccess), ReviewRow.Access(i.NewAccess), Confidence(row),
                     References(row), row.Blocked ? "是" : "否", row.Blocked ? row.BlockReason : "", row.ChangeReason,
-                    OriginalAdvice(i), i.ItemId, ExecutionNote(row), Channels(row), row.OwnDevicePath, .. report.Summary
+                    OriginalAdvice(i), i.ItemId, ExecutionNote(row), row.BoundChannelText, row.OwnDevicePath,
+                    .. report.Summary, row.ApprovedChannelText
                 ]);
             }
         });
@@ -172,15 +170,15 @@ public static class PlanReportExporter
                 writer.WriteLine($"## {Markdown(group.Key)}（{group.Count()} 项）");
                 writer.WriteLine();
                 Header("修改内容", "旧 PLC 路径", "新 PLC 路径", "触摸屏变量名", "同步说明", "名称状态", "类型变化", "权限变化",
-                    "注释变化", "关联设备通道", "画面使用情况", "本设备连接", "拦截原因", "变更原因", "原同步建议", "变更编号");
+                    "注释变化", "关联设备通道", ApprovedHeader, "画面使用情况", "本设备连接", "拦截原因", "变更原因", "原同步建议", "变更编号");
                 foreach (var row in group)
                 {
                     var i = row.Item;
                     var action = row.Rename ? $"{row.ActionName}（{Confidence(row)}）" : row.ActionName;
                     Line(action, OldPath(i), NewPath(i), i.HmiVarName, ExecutionNote(row), row.Alias, Change(i.OldType, i.NewType),
-                        Change(ReviewRow.Access(i.OldAccess), ReviewRow.Access(i.NewAccess)), Change(i.OldComment, i.NewComment), Channels(row),
-                        References(row), row.OwnDevicePath, row.Blocked ? row.BlockReason : null, row.ChangeReason,
-                        OriginalAdvice(i), i.ItemId);
+                        Change(ReviewRow.Access(i.OldAccess), ReviewRow.Access(i.NewAccess)), Change(i.OldComment, i.NewComment),
+                        row.BoundChannelText, row.ApprovedChannelText, References(row), row.OwnDevicePath,
+                        row.Blocked ? row.BlockReason : null, row.ChangeReason, OriginalAdvice(i), i.ItemId);
                 }
             }
         });
@@ -212,7 +210,7 @@ public static class PlanReportExporter
             using (stream)
             using (var writer = new StreamWriter(stream, new UTF8Encoding(bom, true)) { NewLine = "\r\n" })
                 write(writer);
-            File.Move(temp, destination, true);
+            AtomicFile.Replace(temp, destination);
         }
         catch
         {

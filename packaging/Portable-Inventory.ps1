@@ -7,21 +7,92 @@ function Test-RedirectedEntry($Item) {
     return $link.LinkType -in 'SymbolicLink','Junction'
 }
 
-function Get-EngineSource([string]$Root, $Spec) {
-    function Read-SourceDirectory([string]$Directory) {
-        foreach ($entry in Get-ChildItem -LiteralPath $Directory -Force) {
-            if ($entry.Name -in '__pycache__','state','logs','obj','bin' -or $entry.Name.StartsWith('.')) { continue }
-            if (-not $entry.PSIsContainer -and $entry.Extension -notin $Spec.EngineExtensions) { continue }
-            if (Test-RedirectedEntry $entry) { throw "引擎源码链接可能越过项目边界 $($entry.FullName)" }
-            if ($entry.PSIsContainer) { Read-SourceDirectory $entry.FullName }
-            else { $entry.FullName.Substring($Root.Length + 1).Replace('\','/') }
+# 构建扫描、engineModules 和 files 三个集合分别与固定清单比对。
+function Assert-EngineModuleSet($Spec, $Modules) {
+    $remaining = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Spec.EngineModules) {
+        if (-not $remaining.Add($name)) { throw "引擎必要项定义重复 $name" }
+    }
+    foreach ($name in $Spec.EngineEntryPoints) {
+        if (-not $remaining.Contains($name)) { throw "引擎必要项未声明入口 $name" }
+    }
+    foreach ($name in $Modules) {
+        if ($name -isnot [string] -or -not $remaining.Remove($name)) {
+            throw "未声明或重复的引擎源码 $name"
         }
     }
-    $files = @(Read-SourceDirectory (Join-Path $Root 'engine') | Sort-Object)
-    foreach ($entry in $Spec.EngineEntryPoints) {
-        if ($entry -notin $files) { throw "缺少引擎入口 $entry" }
+    if ($remaining.Count) { throw "缺少引擎源码 $($remaining -join '，')" }
+}
+
+function Get-EngineSource([string]$Root, $Spec) {
+    $Root = (Get-Item -LiteralPath $Root -Force).FullName.TrimEnd('\')
+    $engine = Get-Item -LiteralPath (Join-Path $Root 'engine') -Force
+    if (Test-RedirectedEntry $engine) { throw "引擎源码链接可能越过项目边界 $($engine.FullName)" }
+    function Read-SourceDirectory([string]$Directory) {
+        foreach ($entry in Get-ChildItem -LiteralPath $Directory -Force) {
+            if ($entry.PSIsContainer -and ($entry.Name -eq '__pycache__' -or
+                ($Directory -eq $engine.FullName -and $entry.Name -in 'state','logs'))) { continue }
+            if (Test-RedirectedEntry $entry) { throw "引擎源码链接可能越过项目边界 $($entry.FullName)" }
+            if ($entry.PSIsContainer) { Read-SourceDirectory $entry.FullName }
+            else {
+                $relative = $entry.FullName.Substring($Root.Length + 1).Replace('\','/')
+                if ($relative -in 'engine/.gitignore','engine/README.md') { continue }
+                if ($entry.Extension -notin $Spec.EngineExtensions) { throw "引擎目录含未声明的文件 $relative" }
+                if (-not $entry.Length) { throw "引擎源码为空 $relative" }
+                $relative
+            }
+        }
     }
+    $files = @(Read-SourceDirectory $engine.FullName | Sort-Object)
+    Assert-EngineModuleSet $Spec $files
     $files
+}
+
+# 在 Verify-Bundle 消耗路径索引之前调用。只读已解析的记录，实际字节仍由外层逐文件核验。
+function Assert-PortableRequiredFiles {
+    param(
+        [Parameter(Mandatory)][hashtable]$Spec,
+        [Parameter(Mandatory)][hashtable]$Expected,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$EngineModules,
+        [Parameter(Mandatory)][string]$AppDir,
+        [switch]$Standalone
+    )
+    function Assert-RequiredRecord([string]$Path, [string]$Digest) {
+        if (-not $Expected.ContainsKey($Path)) { throw "清单缺少必要项 $Path" }
+        $record = $Expected[$Path]
+        if ([long]$record.bytes -le 0) {
+            throw "必要文件为空 $Path"
+        }
+        if ($Digest -and ($record.sha256 -isnot [string] -or $record.sha256 -ne $Digest)) {
+            throw "必要文件与固定 SHA-256 不符 $Path"
+        }
+    }
+    function Assert-FixedDigests([hashtable]$Hashes, [string]$Prefix = '') {
+        if (-not $Hashes.Count) { throw '发行必要项缺少固定摘要清单。' }
+        foreach ($item in $Hashes.GetEnumerator()) {
+            if ($item.Value -notmatch '^[a-f0-9]{64}$') { throw "必要项摘要格式错误 $($item.Key)" }
+            Assert-RequiredRecord ($Prefix + $item.Key) $item.Value
+        }
+    }
+
+    Assert-EngineModuleSet $Spec $EngineModules
+    Assert-EngineModuleSet $Spec @($Expected.Keys -like 'engine/*')
+    foreach ($name in $Spec.EngineModules) { Assert-RequiredRecord $name }
+    Assert-FixedDigests $Spec.CommonLicenses
+    if (-not $Standalone) { return }
+
+    $desktop = $AppDir.TrimEnd('/') + '/'
+    Assert-FixedDigests $Spec.DesktopRuntime $desktop
+    Assert-FixedDigests $Spec.RuntimeDependencies
+    foreach ($name in $Spec.BridgeFiles) { Assert-RequiredRecord $name }
+    Assert-FixedDigests $Spec.DesktopLicenses $desktop
+    Assert-FixedDigests $Spec.StandaloneLicenses
+    Assert-FixedDigests $Spec.ProSourceFiles
+
+    # 固定项独立约束关键入口。其余桥接代码同样不能用空文件和同步更新的外层记录过关。
+    foreach ($name in $Expected.Keys -match '^bridges/mcgs-engineering/.+\.(py|cs|ps1)$') {
+        Assert-RequiredRecord $name
+    }
 }
 
 function Get-DesktopOutput([string]$Root, [string]$Project = 'PlcMcgsSync.App', [switch]$AllowDebug) {

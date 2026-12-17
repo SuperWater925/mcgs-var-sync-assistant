@@ -78,7 +78,16 @@ namespace McgsInternalBridge {
             NativeOperationTrace.SetPhase("native-project-identity");
             // datObj remains in the stable loader signature only; identity and business calls use native state.
             string actual=NativePageDuplicateProfile.CurrentProjectPath(engine);
-            NativeMemory.Require(!String.IsNullOrEmpty(actual) && NativeEngineeringProjectScope.SameFile(actual,expected),"Current native project identity does not match isolated trial.");
+            NativeMemory.Require(!String.IsNullOrEmpty(actual),"Current native project identity is unavailable.");
+            if(!NativeEngineeringProjectScope.SameFile(actual,expected)){
+                NativeMemory.Require(op=="engineering-edit-inspect" && Path.IsPathRooted(actual) && File.Exists(actual),
+                    "Current native project identity does not match isolated trial.");
+                // No target selectors or editor actions against a different project.
+                return new Dictionary<string,object>{{"ok",true},{"op",op},{"other_project",true},
+                    {"write_attempted",false},{"actual_project",Path.GetFullPath(actual)},
+                    {"process_id",Process.GetCurrentProcess().Id},{"creation_filetime",Process.GetCurrentProcess().StartTime.ToFileTimeUtc()},
+                    {"native_thread_id",NativeMemory.GetCurrentThreadId()},{"editor_image_sha256",engine.ImageSha256}};
+            }
             NativeEngineeringProjectScope.BindNativeIdentity(actual);var context=engine.Attach();
             NativeOperationTrace.SetPhase("attached");
             Dictionary<string,object> result=null;
@@ -91,6 +100,11 @@ namespace McgsInternalBridge {
             NativeMemory.Require(result!=null,"Unsupported internal engineering operation: "+op);
             if(!result.ContainsKey("ok"))result["ok"]=true;
             result["legacy_project_writes_quarantined"]=true;result["project_writes_quarantined"]=op!="engineering-edit-batch"&&op!="engineering-project-close-reopen-original";result["writer_ready"]=(op=="engineering-edit-batch"||op=="engineering-project-close-reopen-original") && Convert.ToBoolean(result["ok"]);result["project_write_gate_policy"]=NativeProjectWriteGate.Policy;
+            if(op=="engineering-edit-inspect" && result.ContainsKey("catalog_only") && Object.Equals(result["catalog_only"],true)){
+                NativeMemory.Require(NativeEngineeringProjectScope.SameFile(actual,expected),"Pro catalog project identity changed.");
+                result["catalog_requested_project"]=expected;
+                result["catalog_same_file"]=true;
+            }
             result["actual_project"]=actual;result["identity_source"]="native C0DocManage/CDocument path";result["internal_engineering_api"]=true;
             return result;
         }

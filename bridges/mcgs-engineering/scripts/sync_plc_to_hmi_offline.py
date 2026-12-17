@@ -130,12 +130,13 @@ def siemens_baseline(base: dict[str, Any], source: Path, output: Path | None) ->
 def siemens_source(args: argparse.Namespace, work_dir: Path) -> tuple[list[str], dict[str, Any]]:
     command = []
     if args.tia_tags_manifest:
-        from plc_export_tia_tags import load_manifest, write_manifest
+        from plc_export_tia_tags import load_manifest, require_writable_manifest, write_manifest
 
         source = Path(args.tia_tags_manifest).resolve(strict=True)
         target = work_dir / "02_tia_tags_manifest.json"
         source_hash = sha256_file(source)
         manifest = load_manifest(source, tia_plc=args.tia_plc)
+        require_writable_manifest(manifest)
         write_manifest(target, manifest)
         if sha256_file(source) != source_hash:
             raise RuntimeError("TIA manifest changed during staging")
@@ -151,6 +152,18 @@ def siemens_source(args: argparse.Namespace, work_dir: Path) -> tuple[list[str],
         source = Path(args.tia_project).resolve(strict=True)
         command += ["--tia-project", str(source)]
         receipt = {"mode": "isolated_tia_project", "source_path": str(source)}
+    if args.tags_file:
+        from plc_export_tia_tags import read_explicit_selection
+        path = Path(args.tags_file).resolve(strict=True)
+        selection, digest = read_explicit_selection(path, tia_plc=args.tia_plc)
+        if isinstance(selection, dict):
+            from native_tool import check_s7plus_manifest_source
+            if args.tia_tags_manifest and selection != manifest:
+                raise ValueError("Conflicting Siemens manifests: use a plain path list with --tia-tags-manifest")
+            receipt["selection_attestation"] = check_s7plus_manifest_source(
+                selection, args.cache_receipt, args.tia_project, args.aglink_cache)
+        receipt.update(selection_path=str(path), selection_sha256=digest)
+        command += ["--tags-file", str(path)]
     if args.tia_plc:
         command += (["--tia-plc=" + args.tia_plc] if args.tia_plc.startswith("-") else ["--tia-plc", args.tia_plc])
     for option, value in (
@@ -192,6 +205,61 @@ def siemens_expected_delta(
     return expected
 
 
+def verify_stu_plan(plan: dict[str, Any]) -> None:
+    """Bind an append-only plan to one physical leaf before applying its patch."""
+    required = ("before_roundtrip_exact", "after_roundtrip_exact", "inverse_exact",
+                "tail_preserved", "protected_device_fields_exact", "existing_channel_and_objdata_records_exact")
+    if plan.get("retired_channels") != []:
+        raise RuntimeError(f"Stu ADD requires zero retired_channels: {plan.get('retired_channels')!r}")
+    path, indices = plan.get("device_path"), plan.get("device_indices")
+    if (not isinstance(path, list) or not path or not all(isinstance(p, str) and p for p in path)
+            or path[-1] != plan.get("device_name") or not plan.get("ui_path") or not plan.get("driver_name")
+            or not isinstance(indices, list) or len(indices) != 1 or type(indices[0]) is not int or indices[0] < 0
+            or not isinstance(plan.get("proofs"), dict)
+            or any(plan["proofs"].get(key) is not True for key in required)):
+        raise RuntimeError("Stu Siemens target identity or preservation proof is incomplete")
+    before, after = plan.get("before_stats"), plan.get("after_stats")
+    added, allocated, reused = (plan.get(k) for k in (
+        "added_channel_count", "allocated_object_count", "reused_object_count"))
+    if (not isinstance(before, dict) or not isinstance(after, dict)
+            or any(type(n) is not int or n < 0 for n in (added, allocated, reused, before.get("channels"),
+                   after.get("channels"), plan.get("before_obj_count"), plan.get("after_obj_count")))
+            or allocated + reused != added
+            or before["channels"] + added != after["channels"]
+            or plan["before_obj_count"] + allocated != plan["after_obj_count"]):
+        raise RuntimeError("Stu Siemens additive channel or ObjData counts disagree")
+
+
+def verify_stu_patch(plan, delta, row, device_name):
+    verify_stu_plan(plan)
+    if device_name and device_name.casefold() not in (
+            plan["device_name"].casefold(), "/".join(plan["device_path"]).casefold()):
+        raise RuntimeError("Stu Siemens patch differs from the requested device")
+    wd = ("WndDevice", row, "lbObjects")
+    od = ("System", "ObjData", "lbContext")
+    # A refresh may change just the symbol cache. Shared bindings need no
+    # ObjData write unless at least one new variable was allocated.
+    if ((plan["added_channel_count"] and wd not in delta)
+            or (od in delta) != bool(plan["allocated_object_count"])
+            or any(delta[key][1].rsplit(":", 1)[-1] != plan.get(digest)
+                   for key, digest in ((wd, "wnddevice_sha256"), (od, "objdata_sha256")) if key in delta)):
+        raise RuntimeError("Stu Siemens patch BLOBs disagree with the additive plan")
+
+
+def verify_staged_tia_manifest(source: dict[str, Any]) -> None:
+    from plc_export_tia_tags import read_json, require_writable_manifest
+
+    if "selection_path" in source and sha256_file(Path(source["selection_path"])) != source["selection_sha256"]:
+        raise RuntimeError("Siemens selection changed after staging")
+    if "manifest_path" not in source:
+        return
+    staged = Path(source["manifest_path"])
+    if (sha256_file(Path(source["source_path"])) != source["source_sha256"]
+            or sha256_file(staged) != source["manifest_sha256"]):
+        raise RuntimeError("TIA manifest changed after staging")
+    require_writable_manifest(read_json(staged))
+
+
 def verify_pro_plan(plan: dict[str, Any]) -> None:
     """Require reversible typed evidence before issuing any ACE request."""
     required = ("before_roundtrip_exact", "after_roundtrip_exact", "inverse_exact",
@@ -209,26 +277,32 @@ def verify_pro_plan(plan: dict[str, Any]) -> None:
                    for item in (before, after))):
         raise RuntimeError("Pro Siemens target identity or typed candidate proof is inconsistent")
     added = plan["added_channel_count"]
-    removed = len(plan.get("retired_channels", ()))
+    if plan.get("retired_channels") or plan.get("retired_bound_count"):
+        raise RuntimeError(f"Pro ADD cannot remove unapproved channels: {plan.get('retired_channels')!r}")
     if (plan["allocated_object_count"] + plan.get("reused_object_count", 0) != added
-            or before["channel_count"] - removed + added != after["channel_count"]
-            or before["bound_objects_checked"] - plan.get("retired_bound_count", 0) + added != after["bound_objects_checked"]
+            or before["channel_count"] + added != after["channel_count"]
+            or before["bound_objects_checked"] + added != after["bound_objects_checked"]
             or before["status_binding_checked"] != after["status_binding_checked"]
             or plan["before_obj_count"] + plan["allocated_object_count"] != plan["after_obj_count"]):
         raise RuntimeError("Pro Siemens channel, binding or object totals differ from the plan")
+    from native_tool import check_pro_patch_directions
+    try:
+        check_pro_patch_directions(plan)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
-def publish_pro_candidate(candidate: Path, output: Path, expected_sha: str) -> None:
+def publish_siemens_candidate(candidate: Path, output: Path, expected_sha: str) -> None:
     """Publish a verified sibling copy without overwriting a racing destination."""
     if sha256_file(candidate) != expected_sha:
-        raise RuntimeError("Pro candidate changed before publication")
+        raise RuntimeError("Siemens candidate changed before publication")
     if os.name == "nt":
         candidate.rename(output)  # Windows rename refuses an existing destination.
     else:
         os.link(candidate, output)
         candidate.unlink()
     if sha256_file(output) != expected_sha:
-        raise RuntimeError("Published Pro copy differs from its verified candidate")
+        raise RuntimeError("Published Siemens copy differs from its verified candidate")
 
 
 def verify_siemens_commit(
@@ -244,8 +318,18 @@ def verify_siemens_commit(
 ) -> None:
     hits = [item for item in audit.get("s7plus_devices_checked") or []
             if str(item.get("row_key")) == device_row]
-    if hits and plan is not None and plan.get("project_family") == "Stu" and plan.get("device_indices") is not None:
+    if plan is not None and plan.get("project_family") == "Stu":
+        verify_stu_plan(plan)
         hits = [item for item in hits if item.get("device_indices") == plan["device_indices"]]
+        if len(hits) != 1:
+            raise RuntimeError(f"S7Plus WndDevice row {device_row} did not independently round-trip")
+        if (type(hits[0]["device_indices"][0]) is not int
+                or str(plan.get("device_row")) != device_row
+                or any(hits[0].get(k) != plan[k] for k in ("device_path", "device_name", "ui_path", "driver_name"))
+                or hits[0].get("channel_count") != plan["after_stats"]["channels"]
+                or any(hits[0].get(k) != v for k, v in plan["after_stats"].items())
+                or audit.get("object_count") != plan["after_obj_count"]):
+            raise RuntimeError("Stu S7Plus device identity or counts differ from the typed plan")
     if hits and plan is not None and plan.get("project_family") == "Pro":
         hits = [item for item in hits if all(item.get(k) == plan["after_stats"].get(k)
                 for k in ("device_path", "device_indices", "device_uid"))]
@@ -465,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             patch_cmd += ["--filter", f]
         for r in args.regex:
             patch_cmd += ["--regex", r]
-        if args.tags_file:
+        if args.tags_file and not siemens:
             patch_cmd += ["--tags-file", str(Path(args.tags_file).resolve(strict=True))]
         if args.reuse_existing_obj:
             patch_cmd.append("--reuse-existing-obj")
@@ -481,9 +565,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError("Siemens patch disagrees with the baseline family or version")
             if family == "Pro":
                 verify_pro_plan(patch_res)
-            if args.tia_tags_manifest and (sha256_file(Path(plc_source["source_path"])) != plc_source["source_sha256"]
-                    or sha256_file(Path(plc_source["manifest_path"])) != plc_source["manifest_sha256"]):
-                raise RuntimeError("TIA manifest changed after staging")
+            else:
+                verify_stu_patch(patch_res, expected_delta, args.device_row, args.device_name)
+            verify_staged_tia_manifest(plc_source)
+            if ("selection_sha256" in plc_source and
+                    patch_res.get("source_file_hashes", {}).get("tags_file") != plc_source["selection_sha256"]):
+                raise RuntimeError("Siemens patch does not attest the selection file")
             if (
                 patch_res.get("driver_family") != SIEMENS or str(patch_res.get("device_row")) != args.device_row
                 or patch_res.get("operation_count") != len(expected_delta)
@@ -505,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         # Stage 4: Bounded ACE transaction commit (or preflight)
         after_export_dir = work_dir / "04_after_export"
         target = hmi_out if hmi_out is not None else work_dir / f"preflight_not_written{extension}"
-        if (replacing or (siemens and family == "Pro")) and not args.dry_run:
+        if (replacing or siemens) and not args.dry_run:
             # Keep an unverified or failed ACE result away from the requested
             # output name. Retain its location for independent diagnosis.
             hmi_out.parent.mkdir(parents=True, exist_ok=True)
@@ -519,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
             "-Out", str(target),
         ]
         if not args.dry_run:
+            if siemens:
+                verify_staged_tia_manifest(plc_source)
             apply_cmd += ["-Commit", "-ExportAfter", str(after_export_dir)]
         apply_res, apply_dt = run_json(apply_cmd, "apply")
         report["stages"]["apply"] = {"elapsed_s": apply_dt, **apply_res}
@@ -563,7 +652,8 @@ def main(argv: list[str] | None = None) -> int:
                     compare=cmp_res, input_sha256=src_sha_before, output_sha256=report["output_sha256"],
                     plan=patch_res,
                 )
-            if replacing or (siemens and family == "Pro"):
+                verify_staged_tia_manifest(plc_source)
+            if replacing or siemens:
                 if replacing:
                     if sha256_file(target) != report["output_sha256"]:
                         raise RuntimeError("Candidate changed before publication")
@@ -571,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
                     if sha256_file(hmi_out) != report["output_sha256"]:
                         raise RuntimeError("Published file differs from candidate")
                 else:
-                    publish_pro_candidate(target, hmi_out, report["output_sha256"])
+                    publish_siemens_candidate(target, hmi_out, report["output_sha256"])
                 if not any(pending.iterdir()):
                     pending.rmdir()
         elif siemens and sha256_file(hmi_src) != src_sha_before:

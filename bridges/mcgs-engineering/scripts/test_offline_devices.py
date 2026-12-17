@@ -1,4 +1,5 @@
 """Tests for WndDevice inventory and channel CSV export without an editor process."""
+from test_factory_data import requires_templates
 import copy
 import csv
 import hashlib
@@ -59,6 +60,7 @@ class DeviceInventoryTests(unittest.TestCase):
                     self.fail("Linked output must be rejected before yielding")
             self.assertFalse((target / "new").exists())
 
+    @requires_templates('Stu', 'Pro')
     def test_factory_empty_windows(self):
         for family in ("Pro", "Stu"):
             with self.subTest(family=family):
@@ -68,6 +70,7 @@ class DeviceInventoryTests(unittest.TestCase):
                 self.assertEqual(window["devices"], [])
                 self.assertTrue(report["complete"])
 
+    @requires_templates('Pro')
     def test_whole_table_digest_orders_full_rows_and_keeps_multiplicity(self):
         data = blank_project("Pro")
         table = data["WndDevice"]
@@ -87,6 +90,7 @@ class DeviceInventoryTests(unittest.TestCase):
         table["fields"].reverse()
         self.assertNotEqual(devices.wnd_device_table_sha256(table), digest)
 
+    @requires_templates('Pro')
     def test_pro_simulator_reports_archived_path_only_for_identified_archive(self):
         data = blank_project("Pro")
         window = data["WndDevice"]["rows"][0]
@@ -105,6 +109,7 @@ class DeviceInventoryTests(unittest.TestCase):
         self.assertIsNone(device["channel_count"])
         self.assertFalse(report["complete"])
 
+    @requires_templates('Stu')
     def test_single_stu_serial_parent_and_digest(self):
         for code, rate in ((6, 9600), (8, 19200)):
             with self.subTest(baud=rate):
@@ -122,6 +127,7 @@ class DeviceInventoryTests(unittest.TestCase):
                 self.assertEqual(parent["properties"]["baud_rate"], rate)
                 self.assertEqual(data, before)
 
+    @requires_templates('Pro')
     def test_pro_oem_empty_serial_parent_requires_complete_record(self):
         data = blank_project("Pro")
         row, = data["WndDevice"]["rows"]
@@ -142,6 +148,7 @@ class DeviceInventoryTests(unittest.TestCase):
         row["lbObjects"] = native.wrap(archive + b"\0")
         self.assertEqual(devices.inspect_devices(data, "Pro")["windows"][0]["status"], "unsupported")
 
+    @requires_templates('Pro')
     def test_pro_serial_add_and_baud_use_one_exact_device_transition(self):
         data = blank_project("Pro")
         table = data["WndDevice"]
@@ -164,6 +171,7 @@ class DeviceInventoryTests(unittest.TestCase):
         devices.stage_pro_serial_parent(data, operation, "Pro", version)
         self.assertEqual(data, original)
 
+    @requires_templates('Stu')
     def test_serial_baud_change_roundtrips_plain_and_native_compressed_archives(self):
         cases = {"plain": lambda archive: archive, "wrapped": pack}
         for format_name, wrap in cases.items():
@@ -187,6 +195,7 @@ class DeviceInventoryTests(unittest.TestCase):
                 devices.stage_stu_serial_baud_rate(data, reverse, "Stu")
                 self.assertEqual(data, original)
 
+    @requires_templates('Stu')
     def test_serial_action_rejects_stale_table_identity_rates_and_pro(self):
         data = blank_project("Stu")
         stu_serial_archive(data, 6)
@@ -223,6 +232,7 @@ class DeviceInventoryTests(unittest.TestCase):
                     self.fail("Existing output directory was accepted")
             self.assertFalse((directory / "channels.csv").exists())
 
+    @requires_templates('Stu')
     def test_unproven_layout_and_missing_table_are_not_empty_windows(self):
         data = blank_project("Stu")
         archive = stu_serial_archive(data, 7)
@@ -234,6 +244,7 @@ class DeviceInventoryTests(unittest.TestCase):
         self.assertEqual(report["unsupported_windows"][0]["window_id"], window["window_id"])
         self.assertFalse(devices.inspect_devices({}, "Pro")["table_present"])
 
+    @requires_templates('Stu')
     def test_recognized_parent_keeps_opaque_child_channels_separate(self):
         data = blank_project("Stu")
         row = data["WndDevice"]["rows"][0]

@@ -31,6 +31,8 @@ class ReplacementProjection(TestCase):
         self.old = {}
         self.calls = []
         self.wrong = None
+        self.native_direction = 2
+        self.parents = ()
 
     def select(self, symbol, *, previous=None, keep=False, kind="Int16"):
         path = "PLC.Blocks." + symbol
@@ -43,7 +45,8 @@ class ReplacementProjection(TestCase):
                 name = old_name
         tag = CanonicalTagIR(canonical_key="tia::" + symbol, symbolic_path=symbol, alias_locked=keep,
                              hmi_var_name=name if keep else "", mcgs_kind=2, canonical_type=kind,
-                             container_kind="global_db", comment="原注释", access="RW")
+                             container_kind="global_db", comment="原注释", access="RW",
+                             external_accessible=True, external_writable=True)
         self.items.append(DiffItem(canonical_key=tag.canonical_key, symbolic_path=symbol, new_tag=tag,
                                    hmi_var_name=name, alias_locked=keep, native_channel_path=path))
 
@@ -59,7 +62,10 @@ class ReplacementProjection(TestCase):
                         for i, (p, n, _, k, d) in enumerate(self.old.values())]
             dev = dict(name=self.binding.hmi_device, is_tag_device=True, ui_path=ui, channels=channels,
                        channel_count=len(channels), bound_channel_count=len(channels))
-            return dict(session, devices=[dev], device_doc_dirty=0, device_count=1, total_device_count=1)
+            devices = [dict(dev, full_path=[p, dev["name"]], depth=1, parent_name=p)
+                       for p in self.parents] or [dev]
+            return dict(session, devices=devices, device_doc_dirty=0, device_count=len(devices),
+                        total_device_count=len(devices))
         if op == "data-catalog":
             rows = [dict(native_id=id_, name=name, index=i, native_type=k)
                     for i, (_, name, id_, k, _) in enumerate(self.old.values())]
@@ -67,17 +73,27 @@ class ReplacementProjection(TestCase):
         self.assertEqual(op, "device-s7plus-plan")
         self.spec = kw["spec"]
         self.assertFalse(self.spec["bind_variables"] or self.spec["auto_create_variables"])
-        self.assertEqual(self.spec["tags"], [dict(tag=i.native_channel_path) for i in self.items])
+        self.assertEqual(self.spec["tags"], [dict(tag=i.native_channel_path,
+                                                  rw_dir=bridge._tia_direction(i.new_tag)) for i in self.items])
+        self.assertEqual(self.spec["cpu"], self.binding.plc_cpu)
+        self.assertIs(self.spec["import_all"], False)
         folder = self.root / "request"
         folder.mkdir()
         self.stu.last_evidence = folder
-        rows = [dict(tag=t["tag"], native_type=2, data_type=1, rw_dir=2, existing_channel=t["tag"] in self.old,
+        rows = [dict(tag=t["tag"], native_type=2, data_type=1, rw_dir=t["rw_dir"],
+                     native_rw_dir=self.native_direction, project_key=self.binding.plc_cpu,
+                     existing_channel=t["tag"] in self.old,
                      create_variable=False, var_name=self.old[t["tag"]][1] if t["tag"] in self.old else "")
                 for t in self.spec["tags"]]
         requested = {r["tag"] for r in rows}
         conflicts = [dict(tag=p, var_name=n, reason="existing_channel_type_mismatch" if p in requested
                           else "new_tree_would_orphan_channel") for p,n,*_ in self.old.values()]
+        if self.parents:
+            session.update(full_path=[self.parents[-1], self.binding.hmi_device])
         plan = dict(session, status="plan_conflicts", request_id=folder.name, automatic_retry=False,
+                    persisted_project_key=self.binding.plc_cpu, live_project_key=self.binding.plc_cpu,
+                    apply_available=False, replacement_apply_available=True,
+                    publish_disposition="prepared", publish_detached_released=True,
                     queue_automatic_retry=False, queue_request_sha256="b"*64, driver_path=ui,
                     cache_sha256=bridge._sha(self.cache), root_aliases={"G2_PLC_1":"PLC"}, aglink_loaded=True,
                     channels_before_count=len(self.old), existing_channels_preserved=len(self.old),
@@ -86,6 +102,8 @@ class ReplacementProjection(TestCase):
                     unsupported_types=[], naming_conflicts=conflicts, operation_phase="build_channel_plan")
         if self.wrong:
             self.wrong(plan)
+        if plan["status"] == "planned":
+            return plan
         (folder / "stdout.json").write_text(json.dumps(plan), encoding="utf-8")
         # The installed CLI returns exit 2 even for a successful read with known conflicts.
         raise RuntimeError("read-only conflict")
@@ -123,6 +141,79 @@ class ReplacementProjection(TestCase):
             subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", program, str(scripts)],
                 check=True, input=json.dumps(self.spec), capture_output=True, encoding="utf-8",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=self.root)
+
+    def test_f3_l_project_key_and_preparation_required_even_for_approved_conflicts(self):
+        self.select("DB.New", previous="DB.Old", keep=True)
+        for field, value in (("persisted_project_key", None), ("persisted_project_key", ""),
+                             ("persisted_project_key", "peer"), ("live_project_key", "peer"),
+                             ("apply_available", True), ("replacement_apply_available", False),
+                             ("publish_disposition", "failed"), ("publish_detached_released", False),
+                             ("publish_cache_release_error", "failed")):
+            self.calls.clear()
+            self.wrong = lambda plan: plan.update({field: value})
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "工程键|发布"):
+                self.preview()
+            self.assertEqual(self.calls, ["device-catalog", "data-catalog", "device-s7plus-plan"])
+            self.assertEqual(self.project.read_bytes(), b"fixture")
+            (self.root / "request/stdout.json").unlink()
+            (self.root / "request").rmdir()
+
+    def test_n11_existing_ro_target_rw_requires_native_write_before_detach(self):
+        self.select("DB.A", previous="DB.A", keep=True)
+        path, = self.old
+        self.old[path] = (*self.old[path][:3], 2, 0)
+        self.native_direction = 0
+        with self.assertRaisesRegex(ValueError, "方向"):
+            self.preview()
+        self.assertEqual(self.spec["tags"], [{"tag": path, "rw_dir": 2}])
+        self.assertIs(self.spec["skip_existing_channels"], False)
+        self.assertEqual(self.calls, ["device-catalog", "data-catalog", "device-s7plus-plan"])
+        self.assertEqual(self.project.read_bytes(), b"fixture")
+
+    def test_n11_existing_ro_can_project_rw_when_native_supports_it(self):
+        self.select("DB.A", previous="DB.A", keep=True)
+        path, = self.old
+        self.old[path] = (*self.old[path][:3], 2, 0)
+        result = self.preview()
+        self.assertTrue(result.receipt["preflight_passed"])
+        self.assertEqual(self.spec["tags"], [{"tag": path, "rw_dir": 2}])
+        self.assertIs(self.spec["skip_existing_channels"], False)
+        self.assertEqual(self.old[path][-1], 0)
+
+    def test_n11_new_path_keeps_alias_and_narrows_rw_to_ro(self):
+        self.select("DB.New", previous="DB.Old", keep=True)
+        item, = self.items
+        self.items = [replace(item, new_tag=replace(item.new_tag, access="RO", external_writable=False))]
+        result = self.preview()
+        self.assertEqual(result.accepted_ids, {item.item_id})
+        self.assertTrue(result.receipt["preflight_passed"])
+        self.assertEqual(self.spec["tags"], [{"tag": "PLC.Blocks.DB.New", "rw_dir": 0}])
+        self.assertEqual(item.hmi_var_name, self.old["PLC.Blocks.DB.Old"][1])
+
+    def test_f3_m_sync_command_carries_segmented_path_before_and_after_pinning(self):
+        for path in (["PLC"], ["COM2", "PLC"], ["COM2/PLC"]):
+            binding = replace(self.binding, hmi_device=path[-1],
+                              hmi_options=dict(self.binding.hmi_options, full_path=path))
+            stu = StuBridge.from_binding(binding, runner=self.reply)
+            for dry_run in (True, False):
+                if not dry_run:
+                    stu._pin_device_path(dict(name=path[-1], full_path=path))
+                argv = stu.build_command(stu.SYNC, self.root, dry_run=dry_run)
+                self.assertIn("--device=" + "/".join(path), argv)
+                arg, = [a for a in argv if a.startswith("--stu-device-path=")]
+                self.assertEqual(json.loads(arg.split("=", 1)[1]), path)
+
+    def test_n20_replacement_uses_exact_parent_and_rejects_wrong_receipt(self):
+        self.parents = ("COM1", "COM2")
+        path = ["COM2", self.binding.hmi_device]
+        self.binding = replace(self.binding, hmi_options=dict(self.binding.hmi_options, full_path=path))
+        self.select("DB.A", previous="DB.A")
+        self.wrong = lambda plan: plan.update(full_path=["COM1", self.binding.hmi_device])
+        with self.assertRaisesRegex(ValueError, "设备"):
+            self.preview()
+        self.assertEqual(self.spec["full_path"], path)
+        self.assertEqual(self.spec["device"], "/".join(path))
+        self.assertEqual(self.calls, ["device-catalog", "data-catalog", "device-s7plus-plan"])
 
     def test_native_plan_uses_warm_direct_cli_and_original_request_id(self):
         self.select("DB.值", previous="DB.值")
@@ -164,6 +255,11 @@ class ReplacementProjection(TestCase):
                    lambda p: p["naming_conflicts"][0].update(reason="tag_not_found"),
                    lambda p: p["naming_conflicts"][0].update(var_name="未选变量"),
                    lambda p: p["channels"][0].update(native_type=1),
+                   lambda p: p["channels"][0].update(rw_dir=0),
+                   lambda p: p["channels"][0].update(project_key="Peer"),
+                   lambda p: p["channels"][0].update(native_rw_dir=True),
+                   lambda p: p["channels"][0].pop("native_rw_dir"),
+                   lambda p: p["channels"][0].pop("project_key"),
                    lambda p: p.update(process_id=4), lambda p: p.update(root_aliases={"G2_PLC_1":"CPU"}),
                    lambda p: p.update(unsupported_types=["unsupported"]))
         for i, self.wrong in enumerate(changes):

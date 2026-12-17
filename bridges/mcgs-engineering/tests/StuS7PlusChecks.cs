@@ -57,15 +57,15 @@ namespace McgsInternalBridge {
                 }
             }
 
-            private static byte[] SymbolTree(string left, string right, int width = 0) {
+            private static byte[] SymbolTree(string left, string right, int width = 0, bool overlap = false) {
                 using (var buffer = new MemoryStream())
                 using (var writer = new BinaryWriter(buffer)) {
                     PutText(writer, "Tree");
                     writer.Write(width > 0 ? 6 : 5);
                     Definition(writer, "Tree", left, "CPU-02", right, "控制器甲");
-                    Definition(writer, "CPU-02", "Tags", "Group");
-                    Definition(writer, "控制器甲", "bLoCkS", "Group");
-                    Definition(writer, "Group", "温度", width > 0 ? "Array" : "Float");
+                    Definition(writer, "CPU-02", overlap ? "Blocks" : "Tags", "Group");
+                    Definition(writer, "控制器甲", overlap ? "Blocks" : "bLoCkS", "Group");
+                    Definition(writer, "Group", overlap ? "DB.Run" : "温度", width > 0 ? "Array" : "Float");
                     Definition(writer, "Float");
                     if (width > 0) {
                         writer.Write((byte)1);
@@ -128,7 +128,9 @@ namespace McgsInternalBridge {
                 var rootsOnly = S7PlusTypeTree.Read(largeTree, null, null, null, false);
                 Expect(rootsOnly.Paths.Count == 0 && rootsOnly.RootAliases.Count == 2, "no expansion for empty selection");
                 Expect(tree.Paths.SequenceEqual(new[] { "Line.Tags.温度", "Line.二.bLoCkS.温度" }), "multiple native roots");
-                Expect(S7PlusTypeTree.ProjectForPath(tree.RootAliases, tree.Paths[1]) == "控制器甲", "longest alias");
+                Expect(tree.ProjectKeys[tree.Paths[1]] == "控制器甲", "tree root owns dotted alias");
+                Expect(expanded.ProjectKeys[expanded.Paths[0]] == "CPU-02" &&
+                    expanded.ProjectKeys[expanded.Paths.Last()] == "控制器甲", "array elements retain the owning root");
                 Expect(S7PlusTypeTree.SelectKey(tree.RootAliases.Keys, "Unit/cpu-02") == "CPU-02", "qualified selector");
                 Expect(S7PlusTypeTree.SelectKey(new[] { "CPU", "Station/CPU" }, "station/cpu") == "Station/CPU",
                     "full selector has precedence");
@@ -177,6 +179,166 @@ namespace McgsInternalBridge {
 
             private static Leaf Scalar(string path, string alias, int kind = 2, int direction = 2) {
                 return new Leaf { Path = path, Alias = alias, NativeType = kind, DataType = 1, RwDir = direction };
+            }
+
+            private static void HotIdentityChecks() {
+                var one = Device("PLC", Device("COM1", null), "FreeTag.ui");
+                var two = Device("PLC", Device("COM2", null), "FreeTag.ui");
+                var devices = new[] { one, two };
+                Func<DeviceRecord, int> id = row => row == one ? 7 : 17;
+                var request = new Map { {"xml_path", "synthetic.xml"}, {"device", "PLC"},
+                    {"full_path", new[] {"COM2", "PLC"}}, {"parent_path", new[] {"COM2"}}, {"native_id", 17} };
+                ValidateFreeTagImportOptions(request);
+                var selector = DeviceSelector.Read(request);
+                Refuse(() => FindFreeTagDevice(new[] {one}, selector), "wrong unique FreeTag leaf");
+                Expect(FindFreeTagDevice(devices, selector, 17, id) == two, "path and ID select COM2");
+                RequireFreeTagIdentity(two, two);
+                Refuse(() => RequireFreeTagIdentity(two, one), "FreeTag parent changed after parsing");
+                Refuse(() => FindFreeTagDevice(devices, selector, 7, id), "path and ID disagree");
+                Refuse(() => FindFreeTagDevice(devices, selector, 17), "unavailable ID reader");
+                var leaf = DeviceSelector.Read(new Map {{"device", "PLC"}});
+                Refuse(() => FindFreeTagDevice(devices, leaf), "ambiguous leaf");
+                Expect(FindFreeTagDevice(devices, leaf, 7, id) == one, "native ID disambiguation");
+                request["parent_path"] = new[] {"COM1"};
+                Refuse(() => FindFreeTagDevice(devices, DeviceSelector.Read(request), 17, id), "wrong parent");
+                request["native_id"] = true;
+                Refuse(() => ValidateFreeTagImportOptions(request), "boolean native ID");
+                request["native_id"] = 17;
+                request["device_row"] = 2;
+                Refuse(() => ValidateFreeTagImportOptions(request), "unknown selector");
+
+                var a = Current(5, "T0", "A");
+                var ab = Current(6, "T1", "A.B");
+                a.ObjId = 41;
+                ab.ObjId = 42;
+                two.Channels.AddRange(new[] {a, ab});
+                Expect(((List<int>)two.Value(true)["channel_obj_ids"]).SequenceEqual(new[] {41, 42}),
+                    "channel object IDs are aligned with native channel order");
+                var variables = new Dictionary<string, VariableRecord>(StuNameComparer.Instance) {
+                    {"A", new VariableRecord(new IntPtr(10), 0) { Name = "A", Id = 41, Kind = 2 }},
+                    {"A.B", new VariableRecord(new IntPtr(11), 1) { Name = "A.B", Id = 42, Kind = 2 }}
+                };
+                var owner = "Devices.COM2.PLC";
+                var exact = new ReferenceEdge { Source = owner, Target = "Data.A" };
+                var dotted = new ReferenceEdge { Source = owner, Target = "Data.A.B" };
+                var other = new ReferenceEdge { Source = "Devices.COM1.PLC", Target = "Data.A" };
+                var screen = new ReferenceEdge { Source = "Screen.PLC", Target = "Data.A.B" };
+                var graph = new List<ReferenceEdge> {exact, dotted, other, screen};
+                var selected = new List<ChannelRecord> {a};
+                Func<HashSet<string>> release = () => ScalarReleases(two, selected, variables,
+                    new HashSet<int>(), graph.Where(e => StuDeletion.Guard.DeviceSource(e.Source, two.FullPath, false)),
+                    ptr => ptr == new IntPtr(10) ? "Data.A" : "Data.A.B");
+                Expect(release().SetEquals(new[] {exact.Key}), "only the exact scalar and device can be released");
+                Expect(ScalarIncomingEdges(graph, "Data.A").SequenceEqual(new[] {exact, other}), "scalar incoming edges");
+                Expect(ScalarIncomingEdges(graph, "Data.A.B").SequenceEqual(new[] {dotted, screen}), "dotted incoming edges");
+                Expect(StuDeletion.Guard.PreservesReferences(graph.Select(e => e.Key), release(),
+                    new[] {dotted.Key, other.Key, screen.Key}), "all independent edges retained");
+                Expect(!StuDeletion.Guard.PreservesReferences(graph.Select(e => e.Key), release(),
+                    new[] {other.Key, screen.Key}), "dotted edge loss detected");
+                Expect(RenamedReferenceKeys(graph, "Data.A", "Data.C", true).SequenceEqual(new[] {
+                    owner + "\0Data.C", dotted.Key, other.Source + "\0Data.C", screen.Key }), "scalar-only rename");
+                Expect(RenamedReferenceKeys(graph, "Data.A", "Data.C", false).Contains(owner + "\0Data.C.B"),
+                    "hierarchical rename remains separate");
+                selected[0] = ab;
+                Expect(release().SetEquals(new[] {dotted.Key}), "dotted scalar itself is selectable");
+                selected[0] = a;
+                a.ObjId = 42;
+                Refuse(() => release(), "stale object ID");
+                a.ObjId = 41;
+                variables["A"].Kind = 4;
+                Refuse(() => release(), "non-scalar cannot authorize member removal");
+                variables["A"].Kind = 2;
+                var shared = Current(7, "T2", "A");
+                two.Channels.Add(shared);
+                Expect(release().Count == 0, "surviving binding retains the owner edge");
+                selected.Add(shared);
+                Expect(release().SetEquals(new[] {exact.Key}), "last two bindings release one edge");
+            }
+
+            private static void OverlappingRootAndDirectionChecks() {
+                var tree = S7PlusTypeTree.Read(SymbolTree("Line-A", "Line-A.Blocks", 0, true), null);
+                string a = "Line-A.Blocks.DB.Run", b = "Line-A.Blocks.Blocks.DB.Run";
+                Expect(tree.Paths.SequenceEqual(new[] {a, b}) && tree.ProjectKeys[a] == "CPU-02" &&
+                    tree.ProjectKeys[b] == "控制器甲", "N10 same leaf belongs to actual root");
+                var leaves = new List<Leaf> { Scalar(b, "Run"), Scalar(a, "Run") };
+                foreach (var leaf in leaves) leaf.ProjectKey = tree.ProjectKeys[leaf.Path];
+                var options = new S7PlusRequest { All = true, Aliases = tree.RootAliases };
+                var before = new List<ChannelRecord>();
+                var variables = new Dictionary<string, VariableRecord>();
+                foreach (var path in new[] {a, b}) {
+                    options.Cpu = tree.ProjectKeys[path];
+                    var plan = BuildS7PlusPlan(options, leaves, before, variables);
+                    Expect(plan.CanApply && plan.BlocksCount == 1 && plan.Items.Single().Leaf.Path == path,
+                        "N10 import_all filters on tree root");
+                    var report = new Map();
+                    WriteS7PlusPlan(report, plan, new StuS7PlusNative.DetachedResult { RootAliases = tree.RootAliases });
+                    var row = (Map)((List<object>)report["channels"]).Single();
+                    Expect((string)row["project_key"] == options.Cpu &&
+                        ((List<string>)report["selected_project_keys"]).Single() == options.Cpu,
+                        "N10 receipt identifies native root");
+                }
+                options.All = false;
+                options.Tags.Add(a, null);
+                Expect(!BuildS7PlusPlan(options, leaves, before, variables).CanApply, "N10 explicit cross-CPU tag refused");
+                options.Cpu = null;
+                var onlyA = BuildS7PlusPlan(options, leaves, before, variables);
+                Expect(SelectS7PlusProjectKey(options, onlyA, "控制器甲") == "CPU-02", "N10 selected leaf chooses owner");
+                leaves[1].ProjectKey = null;
+                Refuse(() => BuildS7PlusPlan(options, leaves, before, variables), "N10 missing native root");
+                leaves[1].ProjectKey = tree.ProjectKeys[a];
+                var old = Current(3, a, "Prior");
+                old.RwDir = 0;
+                before.Add(old);
+                options.Directions[a] = 2;
+                leaves[1].RwDir = 0;
+                var denied = BuildS7PlusPlan(options, leaves, before, variables);
+                Expect(!denied.CanApply && denied.Items.Count == 0 &&
+                    (string)((Map)denied.Conflicts.Single())["reason"] == "requested_direction_would_change_existing_or_exceed_native",
+                    "N11 RO cannot grant RW even on a retiring path");
+                leaves[1].RwDir = 2;
+                var changed = BuildS7PlusPlan(options, leaves, before, variables);
+                Expect(changed.CanApply && changed.Items.Single().Direction == 2 && old.RwDir == 0,
+                    "N11 projection can request RW without mutating old RO");
+                changed.Conflicts.Add(S7PlusProblem(a, "Prior", "existing_channel_type_mismatch"));
+                Expect(CanProjectS7PlusReplacement(options, changed, "CPU-02") && !changed.CanApply,
+                    "F3 L approved projection still cannot publish");
+                foreach (string key in new string[] { null, "", "控制器甲", "unknown" })
+                    Expect(!CanProjectS7PlusReplacement(options, changed, key), "F3 L missing or wrong persisted owner");
+                changed.Conflicts.Add(S7PlusProblem(a, "Prior", "tag_not_found"));
+                Expect(!CanProjectS7PlusReplacement(options, changed, "CPU-02"), "F3 L non-retirement conflict");
+                before.Clear();
+                options.Directions[a] = 0;
+                var narrowed = BuildS7PlusPlan(options, leaves, before, variables);
+                Expect(narrowed.CanApply && narrowed.Add == 1 && narrowed.Items.Single().Direction == 0,
+                    "N11 new path narrows native RW to RO");
+            }
+
+            private static void QualifiedDetachChecks() {
+                var one = Device("PLC", Device("COM1", null), "S7Plus.ui");
+                var two = Device("PLC", Device("COM2", null), "S7Plus.ui");
+                var nested = Device("PLC", Device("COM2", Device("Other", null)), "S7Plus.ui");
+                var spec = new Map { {"device", "PLC"}, {"full_path", two.FullPath}, {"channels", new[] {"T"}}, {"save", false} };
+                StuDeletion.Request request;
+                DeviceSelector selector;
+                Expect(ReadDeleteRequest(DeviceChannelDeleteAction, spec, out request, out selector) == null &&
+                    selector.Matches(two) && !selector.Matches(one) && !selector.Matches(nested) &&
+                    request.Tags.Single() == "T", "N20 detach only exact COM2/PLC");
+                Expect(FindS7PlusDevice(new[] {one, two, nested}, selector) == two, "N20 same identity on reimport");
+                var removed = ChannelReceipt(two, Current(1, "T", "Old"));
+                Expect(((string[])removed["full_path"]).SequenceEqual(two.FullPath), "N20 removed row carries full path");
+                var slash = Device("PLC", Device("Bus/COM2", null), "S7Plus.ui");
+                spec["device"] = "Bus/COM2/PLC";
+                spec["full_path"] = slash.FullPath;
+                Expect(ReadDeleteRequest(DeviceChannelDeleteAction, spec, out request, out selector) == null &&
+                    selector.Matches(slash) && !selector.Matches(Device("PLC", Device("COM2", Device("Bus", null)), "S7Plus.ui")),
+                    "N20 literal slash remains one segment");
+                spec["full_path"] = "COM2/PLC";
+                Expect(ReadDeleteRequest(DeviceChannelDeleteAction, spec, out request, out selector) == "bad_fields",
+                    "N20 never discard malformed path");
+                spec["full_path"] = two.FullPath;
+                spec["save"] = true;
+                Expect(ReadDeleteRequest(DeviceChannelDeleteAction, spec, out request, out selector) == "compile_and_readback_required",
+                    "N20 path cannot bypass save guard");
             }
 
             private static void DeviceChecks() {
@@ -255,6 +417,8 @@ namespace McgsInternalBridge {
                     Scalar("Line.二.bLoCkS.C", "Value"), Scalar("Line.二.UDTs.U", "Type"),
                     Scalar("Line.二.Custom.D", "Ext", 3), Scalar("Line.二.Custom.New", "Future", 4)
                 };
+                leaves[0].ProjectKey = "CPU-02";
+                foreach (var leaf in leaves.Skip(1)) leaf.ProjectKey = "控制器甲";
                 var current = new List<ChannelRecord> { Current(-2, "状态", "State", 1), Current(20, leaves[0].Path, "Prior") };
                 current[1].VectorIndex = 1;
                 var variables = new Dictionary<string, VariableRecord> {
@@ -491,6 +655,9 @@ namespace McgsInternalBridge {
                         SourceChecks(root);
                         TreeChecks();
                         DeviceChecks();
+                        HotIdentityChecks();
+                        OverlappingRootAndDirectionChecks();
+                        QualifiedDetachChecks();
                         NameChecks();
                         DataChecks();
                         ReferenceScopeChecks();

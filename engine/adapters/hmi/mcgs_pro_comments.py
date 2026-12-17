@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
-from engine.core.comments import normalize_comment
+from engine.core.comments import checked_comment, normalize_comment
 from engine.core.reconciler import protected_name
 
 
@@ -19,10 +19,10 @@ def comment(value):
     # both operate on the number of UTF-16 code units.
     text = normalize_comment(value)
     try:
-        size = len(text.encode("utf-16le"))
+        text.encode("utf-16le")
     except UnicodeEncodeError:
         raise ValueError("Pro 注释不是有效的 UTF-16 文本") from None
-    return text.encode("utf-16-le")[:8192].decode("utf-16-le", errors="ignore")
+    return checked_comment(text, max_units=4096)
 
 
 def validate_item(item):
@@ -93,6 +93,7 @@ def set_notes(native, codec, raw, edits):
 def online_actions(before, edits, preview):
     """Pin the live data-catalog and S7Plus binding. IDs for ADD only exist after import."""
     actions = []
+    require(getattr(before, "status_complete", True), "Pro 通讯状态槽目录不完整")
     variables = dict(before.variables)
     targets = set()
     for row in edits:
@@ -165,22 +166,33 @@ def run_online(bridge, request, report):
     require(actions and len(actions) == len(request["edits"]), "Pro 注释执行范围不符")
     # The direct engine obtains each full native preimage just before execution.
     # Supplying one shared 'before' would go stale after the first in-memory edit.
-    response = bridge.execute("comments", actions)
-    verify_edits(response, actions, expected, bridge)
-    memory = catalog(bridge, "memory", device, identity)
-    stages["memory"] = expected.check(memory, {})
-    populated = {**memory.target, "configuration_sha256": configuration_hash(memory)}
-    stages["save"] = save_project(bridge.execute, bridge.project, populated=populated)
-    bridge.expected_sha = stages["save"]["project_sha256"]
-
     def root85(phase, checks):
         raw = bridge.execute(phase, checks)
         report["original_root85"] = raw["direct_action_results"][0]["result"]["actions"][0]["apply"]
         return raw
 
-    stages["root85"] = check_project(root85, bridge.project, bridge.expected_sha)
-    bridge.expected_sha = stages["root85"]["project_sha256"]
-    saved = catalog(bridge, "saved", device, identity)
-    stages["saved"] = check_saved(memory, saved, stages["save"])
+    try:
+        response = bridge.execute("comments", actions)
+        verify_edits(response, actions, expected, bridge)
+        memory = catalog(bridge, "memory", device, identity)
+        stages["memory"] = expected.check(memory, {})
+        populated = {**memory.target, "configuration_sha256": configuration_hash(memory)}
+        stages["save"] = save_project(bridge.execute, bridge.project, populated=populated)
+        bridge.expected_sha = stages["save"]["project_sha256"]
+        stages["root85"] = check_project(root85, bridge.project, bridge.expected_sha)
+        bridge.expected_sha = stages["root85"]["project_sha256"]
+        saved = catalog(bridge, "saved", device, identity)
+        stages["saved"] = check_saved(memory, saved, stages["save"])
+    except Exception as exc:
+        import hashlib
+        state = "已回读修改" if "memory" in stages else "修改结果未确认"
+        try:
+            with bridge.project.open("rb") as stream:
+                current = hashlib.file_digest(stream, "sha256").hexdigest()
+            disk = "与前像相同" if current == request["expected_sha"] else "已变化"
+        except OSError:
+            disk = "无法读取"
+        saved_state = "已核验" if "save" in stages else "未确认"
+        raise RuntimeError(f"Pro 注释内存{state}，磁盘{disk}，保存{saved_state}。请核对原请求，禁止重放。{exc}") from exc
     report.update(committed=True, project_sha256_after=bridge.expected_sha)
     return report

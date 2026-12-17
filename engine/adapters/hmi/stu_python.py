@@ -62,8 +62,8 @@ def seal(key, records):
     return hmac.digest(key, _bytes(records), "sha256").hex()
 
 
-def check_reuse(reuse, records, selected, devices=()):
-    """Only exact, unbound rows approved by this batch may be linked again."""
+def check_reuse(reuse, records, selected, devices=(), *, target=None, detaching=()):
+    """Only pre-delete planning supplies a target and exact (id, path) detach set."""
     if not reuse:
         return
     from engine.core.reconciler import protected_name
@@ -72,7 +72,8 @@ def check_reuse(reuse, records, selected, devices=()):
         raise RuntimeError("原地复用清单与选点不一致")
     from engine.adapters.hmi.stu_bindings import protected_ids
     protected = protected_ids(devices, records)
-    names = set()
+    names = {}
+    pending = set(detaching)
     for name, triple in reuse.items():
         if (protected_name(name) or not name or not isinstance(triple, (list, tuple))
                 or len(triple) != 3 or not all(type(n) is int for n in triple)):
@@ -86,16 +87,80 @@ def check_reuse(reuse, records, selected, devices=()):
         if (row.get("is_system") or row.get("name") != name or fields != tuple(triple)
                 or not all(type(n) is int for n in fields)):
             raise RuntimeError(f"原地复用变量 {name} 的名称、编号、索引或类型发生变化")
-        names.add(name.casefold())
+        names[name.casefold()] = ident
+    ids = set(names.values())
     for device in devices:
         # Non-tag parent rows in the vendor's device catalog have no channel fields.
-        if device.get("is_tag_device") is False and "channels" not in device and not device.get("channel_count"):
+        if (device.get("is_tag_device") is False and "channels" not in device
+                and device.get("channel_count", 0) == device.get("bound_channel_count", 0) == 0
+                and device.get("channel_obj_ids", []) == []):
             continue
         channels = device.get("channels")
-        if (not isinstance(channels, list) or device.get("channel_count", len(channels)) != len(channels)
-                or any(not isinstance(ch.get("var_name"), str) or ch["var_name"].casefold() in names
-                       for ch in channels)):
-            raise RuntimeError("待复用变量仍有设备通道绑定或设备目录不完整")
+        count = device.get("channel_count")
+        if (not isinstance(channels, list) or type(count) is not int or count != len(channels)
+                or any(not isinstance(ch, dict) or not isinstance(ch.get("var_name"), str) for ch in channels)
+                or "bound_channel_count" in device and (type(device["bound_channel_count"]) is not int
+                    or device["bound_channel_count"] != sum(bool(ch["var_name"]) for ch in channels))):
+            raise RuntimeError("待复用变量的设备目录不完整")
+        objects = device.get("channel_obj_ids")
+        if "channel_obj_ids" in device and (not isinstance(objects, list) or len(objects) != count):
+            raise RuntimeError("待复用变量的设备通道对象编号不完整")
+        for position, ch in enumerate(channels):
+            ident = names.get(ch["var_name"].casefold())
+            obj_id = objects[position] if objects is not None else ch.get("obj_id", 0)
+            if type(obj_id) is not int or ch.get("obj_id", obj_id) != obj_id:
+                raise RuntimeError("待复用变量的设备通道对象编号不符")
+            if ident is None and not (obj_id and obj_id in ids):
+                continue
+            key = ident, ch.get("tag_name")
+            if (device is not target or key not in pending or ch.get("ch_index") == -2
+                    or obj_id not in (0, ident)):
+                raise RuntimeError("待复用变量仍有设备通道绑定或绑定身份不符")
+            pending.remove(key)
+    if pending:
+        raise RuntimeError("待复用变量的原通道未精确匹配")
+
+
+def matches_project_rows(plan, cpu, *, require_owner=False):
+    """A single legacy root is unambiguous. Multiple roots require per-leaf ownership."""
+    from engine.adapters.hmi.stu_bindings import cpu_key, root_alias
+    from engine.core.naming import native_root
+    roots = plan.get("root_aliases")
+    rows = plan.get("channels")
+    if not isinstance(roots, dict) or not isinstance(rows, list) or not all(isinstance(k, str) for k in roots):
+        return False
+    key = cpu_key(roots, cpu)
+    alias = root_alias(roots, cpu)
+    if not key or not alias or plan.get("selected_project_keys", [key]) != [key]:
+        return False
+    legacy = not require_owner and len(roots) == 1 and "selected_project_keys" not in plan
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        if not isinstance(row.get("tag"), str) or not native_root(row["tag"], owner=alias):
+            return False
+        if legacy and "project_key" not in row:
+            continue
+        if row.get("project_key") != key:
+            return False
+    return True
+
+
+def publication_released(plan, *, required=False):
+    """Every prepared plan must release both detached resources before reuse."""
+    if "publish_cache_release_error" in plan or "publish_detached_release_error" in plan:
+        return False
+    if not required and "publish_disposition" not in plan and "publish_detached_released" not in plan:
+        return True
+    return plan.get("publish_disposition") == "prepared" and plan.get("publish_detached_released") is True
+
+
+def _check_review_target(review, plan):
+    path = review.get("device_options", {}).get("full_path")
+    if plan.get("device") != review["device"] or path and plan.get("full_path") != path:
+        raise RuntimeError("原厂回执设备父路径与审批不符，禁止保存或重放")
+    if not matches_project_rows(plan, review["cpu"]):
+        raise RuntimeError("原厂逐行 CPU 归属与审批不符，禁止保存或重放")
 
 
 def _pre_write(review, receipts, project):
@@ -108,6 +173,8 @@ def _pre_write(review, receipts, project):
                    or row.get("write_attempted", False) is not False
                    or [row[k] for k in SESSION_KEYS] != review["session"] for row in receipts)):
         raise RuntimeError("写前会话或预检顺序与扫描结果不符")
+    if not publication_released(plan):
+        raise RuntimeError("预检发布资源未确认释放，禁止导入")
     rows = []
     for i, page in enumerate(pages):
         if (page["offset"] != len(rows) or page["data_module_dirty"] != 0
@@ -119,6 +186,7 @@ def _pre_write(review, receipts, project):
     if (devices["device_doc_dirty"] != 0 or digest(devices["devices"]) != review["devices"]
             or len(rows) != review["count"] or digest(rows) != review["records"]):
         raise RuntimeError("写前设备或实时库与扫描前像不符，请重新扫描")
+    _check_review_target(review, plan)
     reuse = review.get("reuse") or {}
     requested = review["selected"]
     check_reuse(reuse, rows, {v[0]: v[1] for v in requested.values()}, devices["devices"])
@@ -185,6 +253,15 @@ def _sync(client, key):
 
     class ReviewedBridge(client.OnlineStuBridge):
         def call(self, op, project, *args, **kwargs):
+            if review and op in ("device-s7plus-plan", "device-s7plus-import"):
+                options = dict(kwargs["options"], cpu=review["cpu"])
+                path = review.get("device_options", {}).get("full_path")
+                if path:
+                    if (options.get("device") != "/".join(path)
+                            or "full_path" in options and options["full_path"] != list(path)):
+                        raise RuntimeError("提交设备完整路径与审批不符")
+                    options["full_path"] = list(path)
+                kwargs["options"] = options
             if review and op == "device-s7plus-import":
                 if review.get("fast") is True:
                     from engine.adapters.hmi.stu_fast_sync import check_freshness
@@ -201,6 +278,8 @@ def _sync(client, key):
             else:
                 receipt = super().call(op, project, *args, **kwargs)
             if receipt.get("ok") is True:
+                if review and op == "device-s7plus-import":
+                    _check_review_target(review, receipt)
                 request = receipt["request_id"]
                 if request in records:
                     raise RuntimeError("原厂队列请求 ID 重复")

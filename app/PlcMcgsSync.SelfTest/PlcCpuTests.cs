@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -21,7 +22,7 @@ internal static class PlcCpuTests
         }
 
         using var wire = new ContractTransport();
-        using var http = new HttpClient(wire);
+        using var http = wire.CreateClient();
         IEngineApi api = new EngineApiClient(http);
 
         foreach (var (platform, extension) in new[]
@@ -158,6 +159,36 @@ internal static class PlcCpuTests
         await ExpectFailure<JsonException>(single.Replace("PLC_1", "  "), "空 CPU 名称", _ => true);
         await ExpectFailure<JsonException>(single.Replace("attach", "headless"), "未允许后台打开时拒绝相关回执", _ => true);
         await ExpectFailure<JsonException>(single.Replace("\"db_count\":12", "\"db_count\":-1"), "无效 DB 数量", _ => true);
+
+        async Task RejectProbe(string platform, string mode, string requested, string returned, string reason,
+            string? replyPlatform = null)
+        {
+            var filter = new Dictionary<string, JsonElement>();
+            if (mode.Length != 0) filter["ifa_mode"] = JsonSerializer.SerializeToElement(mode);
+            if (mode == "openapi") filter["ifa_addr"] = JsonSerializer.SerializeToElement(PlatformOptions.LocalAddress);
+            var request = JsonSerializer.Serialize(new
+            {
+                plc_platform = platform, plc_project_path = requested, allow_headless_open = false, plc_filter = filter
+            });
+            var response = JsonSerializer.Serialize(new
+            {
+                ok = true, plc_platform = replyPlatform ?? platform, plc_project_path = returned,
+                access_mode = mode == "openapi" ? "openapi" : "offline", cpu_count = 1, cpus = new[] { new { name = "CPU_A" } }
+            });
+            wire.Expect(route, response, request);
+            try { await api.InspectPlcCpusAsync(platform, requested, plcFilter: filter); }
+            catch (JsonException) { ++checks; return; }
+            throw new InvalidOperationException("未拒绝异常 CPU 回执 · " + reason);
+        }
+
+        const string ifaPath = @"D:\自检\生产线.inoapp";
+        await RejectProbe(PlatformOptions.Ifa, "openapi", ifaPath, "", "指定了 iFA 工程却返回空路径");
+        await RejectProbe(PlatformOptions.Ifa, "openapi", "", ifaPath, "空路径 iFA 请求却返回其他工程");
+        await RejectProbe(PlatformOptions.Ifa, "openapi", "", "\"\"", "带引号的空值不能冒充明确的空路径");
+        await RejectProbe(PlatformOptions.Ifa, "openapi", "", "", "空路径 iFA 回执平台不匹配", PlatformOptions.Tia);
+        await RejectProbe(PlatformOptions.Ifa, "offline", "", "", "离线 iFA 请求与回执路径均为空");
+        await RejectProbe(PlatformOptions.Ifa, "", "", "", "未指定 OpenApi 的 iFA 空路径回执");
+        await RejectProbe(PlatformOptions.Tia, "openapi", "", "", "其他平台携带 iFA 模式不能接受空路径回执");
 
         foreach (var (platform, project, expected) in new[]
         {

@@ -301,6 +301,7 @@
                                         <DataGridTextColumn Header="工程文件" Width="2*" MinWidth="140" Binding="{Binding Backup.SourcePath}" ElementStyle="{StaticResource LongText}"/>
                                         <DataGridTextColumn Header="文件校验码" Width="2.3*" MinWidth="160" Binding="{Binding Backup.SourceSha256}" FontFamily="Consolas" ElementStyle="{StaticResource LongText}"/>
                                         <DataGridTextColumn Header="最近恢复" Width="1.55*" MinWidth="156" Binding="{Binding Restored}" ElementStyle="{StaticResource LongText}"/>
+                                        <DataGridTextColumn Header="本次会话恢复结果" Width="1.6*" MinWidth="138" Binding="{Binding RestoreNote}" ElementStyle="{StaticResource LongText}"/>
                                     </DataGrid.Columns>
                                 </DataGrid>
                             </DockPanel>

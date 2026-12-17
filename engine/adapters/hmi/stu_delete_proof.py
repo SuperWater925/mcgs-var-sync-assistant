@@ -28,35 +28,52 @@ def _scalar(value):
 
 
 def under_reference_path(linker, roots):
-    """Stu IncomingEdges includes descendants delimited by a dot.
+    """Online deletes and variable renames target scalars. A dot can be literal."""
+    return bool(_label(linker) and linker.casefold() in roots)
 
-    Roots are case-folded names of variables with proven device bindings.
-    A partial variable-name prefix or an empty member is never evidence.
-    """
-    if not _label(linker):
+
+def reference_identity(catalog, target):
+    """Count all native devices, including non-tag parents, before folding a linker."""
+    rows = catalog.get("devices")
+    if (not isinstance(rows, list) or not any(row is target for row in rows)
+            or any(type(catalog.get(k)) is not int or catalog[k] != len(rows)
+                   for k in ("device_count", "total_device_count"))):
+        return (), False
+    paths = []
+    for row in rows:
+        path = row.get("full_path") if isinstance(row, dict) else None
+        if (not isinstance(path, (list, tuple)) or not path or any(not _label(p) for p in path)
+                or path[-1] != row.get("name") or row.get("depth", len(path) - 1) != len(path) - 1
+                or row.get("parent_name", path[-2] if len(path) > 1 else "") != (path[-2] if len(path) > 1 else "")):
+            # Older single-device catalogs carried only a simple root name.
+            if (len(rows) == 1 and path is None and _label(target.get("name")) and "." not in target["name"]
+                    and not target.get("depth") and not target.get("parent_name")):
+                return (target["name"],), False
+            return (), False
+        paths.append(".".join(path).casefold())
+    if paths.count(".".join(target["full_path"]).casefold()) != 1:
+        return (), False
+    leaf = target["name"].casefold()
+    return tuple(target["full_path"]), sum(row["name"].casefold() == leaf for row in rows) == 1
+
+
+def device_edge(source, device, unique_leaf=False):
+    """Match Guard.DeviceSource after checking catalog-wide path uniqueness."""
+    if isinstance(device, str):
+        device = [device]
+    if (not _label(source) or not isinstance(device, (list, tuple)) or not device
+            or any(not _label(part) for part in device)):
         return False
-    path = linker.casefold()
-    if path in roots:
-        return True
-    # Probe only path boundaries; never scan a whole variable batch per edge.
-    while "." in path:
-        path, _, member = path.rpartition(".")
-        if not member.strip():
-            return False
-        if path in roots:
-            return True
+    parts = source.split(".")
+    for index in range(min(2, len(parts) - 1)):
+        scope = parts[index].replace(" ", "").replace("_", "").lower()
+        if scope in {"设备窗口", "設備窗口", "devicewindow", "devices", "device"}:
+            tail = ".".join(parts[index + 1:])
+            # OrdinalIgnoreCase does not expand one character into several.
+            def same(value):
+                return len(tail) == len(value) and tail.casefold() == value.casefold()
+            return same(".".join(device)) or (unique_leaf is True and same(device[-1]))
     return False
-
-
-def device_edge(source, device):
-    """Match complete linker segments, allowing localized prefixes and nested parents."""
-    if not _label(source) or not _label(device):
-        return False
-    path = source.casefold().split(".")
-    target = device.casefold().replace("/", ".").split(".")
-    return (len(path) > len(target) and path[-len(target):] == target and all(path)
-            and not any(s in {"用户窗口", "画面", "运行策略", "策略", "userwindow", "screen", "strategy"}
-                        for s in path[:-len(target)]))
 
 
 def _targets(variables, channels, device, inventory, channel_indices, *, retained=(), vectors=None):
@@ -116,7 +133,8 @@ _FALSE = ("read_only", "automatic_retry", "native_result_may_be_partial", "saved
           "project_closed", "project_reopened")
 
 
-def validate_delete(receipt, variables, channels, device, *, inventory=None, channel_indices=None, vectors=None):
+def validate_delete(receipt, variables, channels, device, *, inventory=None, channel_indices=None, vectors=None,
+                    full_path=None, unique_leaf=False):
     """Require the precise preselected removals; order does not matter to the native driver."""
     by_id, kinds, paths, positions = _targets(variables, channels, device, inventory, channel_indices, vectors=vectors)
     r = receipt
@@ -138,11 +156,16 @@ def validate_delete(receipt, variables, channels, device, *, inventory=None, cha
     incoming = r.get("registered_incoming_edges")
     _require(isinstance(incoming, list), "Stu 在线删除未返回原生引用清单，禁止重放")
     bound = {c[1].casefold() for c in channels}
+    known = {v[0].casefold() for v in inventory[1].values()} if inventory is not None else bound
     for edge in incoming:
         target = edge.get("target") if isinstance(edge, dict) else None
-        _require(_label(target) and device_edge(edge.get("source"), device)
-                 and any(under_reference_path(suffix, bound) for suffix in
-                         (target, target.partition(".")[2], target.split(".", 2)[-1])),
+        # Try the longest known name first. Data.A.B must not be attributed
+        # to B if A.B is a separate surviving object.
+        candidates = (target, target.partition(".")[2], target.split(".", 2)[-1]) if _label(target) else ()
+        owner = next((s.casefold() for s in candidates if under_reference_path(s, known)), None)
+        path = (device,) if full_path is None else full_path
+        _require(owner in bound and path and path[-1] == device
+                 and device_edge(edge.get("source"), path, unique_leaf),
                  "Stu 在线删除回执发现未授权的引用来源，禁止重放")
     before, view, after = (r.get(k) for k in
                            ("data_vector_count_before", "data_view_vector_count_before", "total_data_count_after"))

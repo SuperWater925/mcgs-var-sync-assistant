@@ -57,12 +57,17 @@ class MixedFieldTests(unittest.TestCase):
         edges = _identities(rows)
         report = dict(status="plan_conflicts", naming_conflicts=[dict(tag=p, var_name=n, reason="new_tree_would_orphan_channel")
                                         for p, n, *_ in edges], unsupported_types=[])
-        s7._check_retiring_conflicts(report, s7._approved_edges(rows, edges))
+        report.update(root_aliases={"G2_PLC_1": "PLC"}, operation_phase="build_channel_plan",
+                      persisted_project_key="G2_PLC_1", live_project_key="G2_PLC_1", apply_available=False,
+                      replacement_apply_available=True, publish_disposition="prepared", publish_detached_released=True)
+        s7._check_retiring_conflicts(report, s7._approved_edges(rows, edges), "G2_PLC_1")
+        with self.assertRaisesRegex(ValueError, "工程键"):
+            s7._check_retiring_conflicts(report, s7._approved_edges(rows, edges), "Other")
         for i in range(9):
             less = edges[:i] + edges[i + 1:]
             for selected in (less, less + [(*edges[i][:2], 999, 1, 2)]):
                 with self.subTest(skipped=i), self.assertRaises(StuPlanConflict) as caught:
-                    s7._check_retiring_conflicts(report, s7._approved_edges(rows, selected))
+                    s7._check_retiring_conflicts(report, s7._approved_edges(rows, selected), "G2_PLC_1")
                 self.assertIn(rows[i].hmi_channel_path, str(caught.exception))
                 self.assertNotIn("new_tree_would_orphan_channel", str(caught.exception))
         self.assertEqual(len(report["naming_conflicts"]), 9)

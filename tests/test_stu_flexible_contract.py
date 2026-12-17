@@ -91,7 +91,8 @@ class FlexibleInventoryTests(unittest.TestCase):
         sources = [source, source.lower(), "Editor.Devices.COM.--Dev", "Editor.Screen.--Dev"]
         proof = dict(before_reference=dict(status=4, target_linker=target, first_reference_linker=source),
                      registered_incoming_edges=[dict(source=s, target=target.lower()) for s in sources])
-        self.assertEqual(business_edges(proof, "--Dev", "tag", verified_binding=True), tuple(sources[2:]))
+        self.assertEqual(business_edges(proof, ["TCP", "--Dev"], "tag", verified_binding=True), tuple(sources[2:]))
+        self.assertEqual(business_edges(proof, "--Dev", "tag", verified_binding=True), tuple(sources))
         self.assertEqual(business_edges(proof, "--Dev", "tag", verified_binding=False), tuple(sources))
 
     def test_cpu_selector_and_alias_scope(self):
@@ -201,7 +202,11 @@ class SharedAliasTests(unittest.TestCase):
         paths = [c.path for c in selection.channels]
         first, second = self.allocations
         proof = dict(allocated_objects=[first, dict(second, reused=True)], allocated_object_count=1,
-                     added_channel_count=2)
+                     added_channel_count=2, retired_channels=[])
+        for retirement in (None, [dict(path=paths[0], id=first["id"])]):
+            with patch.object(bridge, "exact_s7_plan", return_value=dict(proof, retired_channels=retirement)):
+                with self.assertRaisesRegex(ValueError, "退役"):
+                    bridge._shared_s7_plan(None, selection=selection, explicit_tags=paths)
         with patch.object(bridge, "exact_s7_plan", return_value=proof) as run:
             plan = bridge._shared_s7_plan(None, selection=selection, explicit_tags=paths)
             self.assertTrue(run.call_args.kwargs["reuse_existing_obj"])

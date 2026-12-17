@@ -1,16 +1,17 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-    校验 Release 采集器的 UTF-8 管道协议、错误恢复和退出行为。
+    校验 Release 采集器版本、UTF-8 管道协议、分组路径、增量复用和退出行为。
 .DESCRIPTION
-    在当前脚本目录运行 .\DaemonSmokeTest.ps1。仅启动此目录的采集器子进程。
-    全部工程参数均为不存在的随机路径，不创建文件、不枚举会话、不打开工程。
+    在当前脚本目录运行 .\DaemonSmokeTest.ps1。仅启动采集器和 PoolChecks 离线探针。
+    采集器使用不存在的随机工程路径，探针继承父进程的临时目录。均不枚举真实会话或打开工程。
     成功时报告进程数、JSON 响应数和断言数。失败或超时立即抛错。
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'bin\Release\net48\TiaOpennessCollector.exe'
-$missing = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N') + '.ap21')
+$poolExe = Join-Path $PSScriptRoot 'PoolChecks\bin\Release\net48\PoolChecks.exe'
+$missing = Join-Path $PSScriptRoot ('Ambiguous Pro DB or table 拒绝访问-' + [guid]::NewGuid().ToString('N') + '.ap21')
 $schema = 'tia-openness-collector/v1'
 $timeoutMs = 15000
 $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
@@ -38,6 +39,9 @@ function Read-CollectorReply([System.Diagnostics.Process]$Child, [string]$Step, 
 
 function Assert-CollectorError($Response, [string]$Code, [string]$Step) {
     Assert-CollectorProtocol (-not $Response['ok'] -and $Response['error_code'] -ceq $Code) "$Step 应返回 $Code，实际为 $($Response['error_code'])"
+    Assert-CollectorProtocol ($Response['schema'] -ceq $schema -and $Response['error'] -is [string] -and
+        -not [string]::IsNullOrWhiteSpace($Response['error'])) "$Step 缺少错误描述或协议版本"
+    Assert-CollectorProtocol ($Response['open_projects'] -is [array] -and $Response['open_projects'].Count -eq 0) "$Step 应返回空工程数组"
 }
 
 function Invoke-CollectorRequest([System.Diagnostics.Process]$Child, [hashtable]$Request, [string]$ExpectedError = '') {
@@ -51,6 +55,9 @@ function Invoke-CollectorRequest([System.Diagnostics.Process]$Child, [hashtable]
     Assert-CollectorProtocol ($response.Contains('id') -and [object]::Equals($Request.id, $response['id'])) "$step 未原样保留 id"
     if ($ExpectedError) {
         Assert-CollectorError $response $ExpectedError $step
+        if ($ExpectedError -eq 'PROJECT_NOT_FOUND') {
+            Assert-CollectorProtocol ($response['error'] -ceq $Request.project) "$step 工程路径应完整保留"
+        }
         if ($command -in 'inspect', 'export') {
             $metric = if ($command -eq 'inspect') { 'inventory_ms' } else { 'collection_ms' }
             Assert-CollectorProtocol ($response['reused_connection'] -eq $false -and
@@ -68,9 +75,110 @@ function Invoke-CollectorRequest([System.Diagnostics.Process]$Child, [hashtable]
     }
 }
 
+function Assert-FolderProbe([System.Diagnostics.Process]$Child) {
+    $nested = @('GroupA', 'SubB')
+    $expected = @(
+        @{ Source = 'Top';     Inventory = 'db_inventory';        Rel = 'db/Top.xml';             Folder = @();        Unit = $null }
+        @{ Source = 'Nested';  Inventory = 'db_inventory';        Rel = 'db/Nested.xml';          Folder = $nested;     Unit = $null }
+        @{ Source = 'Signals'; Inventory = 'tag_table_inventory'; Rel = 'tag_tables/Signals.xml'; Folder = $nested;     Unit = $null }
+        @{ Source = 'Recipe';  Inventory = 'udt_inventory';       Rel = 'types/Recipe.xml';       Folder = $nested;     Unit = $null }
+        @{ Source = 'UnitDb';  Inventory = 'db_inventory';        Rel = 'db/UnitDb.xml';          Folder = @('Sub1');   Unit = 'Unit1' }
+    )
+    $stages = @(
+        @{ Id = 'inspect'; Command = 'inspect' }
+        @{ Id = 'first';   Command = 'export'; Exported = 5; Reused = 0 }
+        @{ Id = 'warm';    Command = 'export'; Exported = 0; Reused = 5 }
+        @{ Id = 'moved';   Command = 'export'; Exported = 1; Reused = 4 }
+        @{ Id = 'legacy';  Command = 'export'; Exported = 5; Reused = 0 }
+    )
+    foreach ($stage in $stages) {
+        $step = "folder-probe / $($stage.Id)"
+        $reply = Read-CollectorReply $Child $step
+        Assert-CollectorProtocol ($reply['ok'] -and [object]::Equals($reply['schema'], $schema) -and
+            [object]::Equals($reply['command'], $stage.Command) -and [object]::Equals($reply['id'], $stage.Id)) "$step 回执顺序或协议错误"
+        $inspect = $stage.Command -ceq 'inspect'
+        if ($inspect) {
+            Assert-CollectorProtocol ($reply['cpus'] -is [array] -and $reply['cpus'].Count -gt 0 -and
+                $reply['cpus'][0] -is [System.Collections.IDictionary]) "$step 缺少 CPU 清单"
+            $cpu = $reply['cpus'][0]
+            foreach ($inventory in 'db_inventory', 'tag_table_inventory', 'udt_inventory') {
+                $count = @($expected | Where-Object { $_.Inventory -ceq $inventory }).Count
+                Assert-CollectorProtocol ($cpu[$inventory] -is [array] -and $cpu[$inventory].Count -eq $count) "$step $inventory 应有 $count 项"
+            }
+        } else {
+            Assert-CollectorProtocol ($reply['exported_count'] -is [long] -and $reply['exported_count'] -eq $stage.Exported -and
+                $reply['reused_count'] -is [long] -and $reply['reused_count'] -eq $stage.Reused) "$step 应导出 $($stage.Exported) 项并复用 $($stage.Reused) 项"
+            $index = $reply['cache_index']
+            Assert-CollectorProtocol ($index -is [System.Collections.IDictionary] -and $index.Count -eq $expected.Count) "$step 缓存索引应有五项"
+        }
+        foreach ($item in $expected) {
+            $label = "$step / $($item.Rel)"
+            if ($inspect) {
+                $rows = @($cpu[$item.Inventory] | Where-Object {
+                    $_ -is [System.Collections.IDictionary] -and [object]::Equals($_['source_name'], $item.Source)
+                })
+                Assert-CollectorProtocol ($rows.Count -eq 1) "$label 清单中的 source_name 应唯一"
+                $row = $rows[0]
+            } else {
+                $row = $index[$item.Rel]
+                Assert-CollectorProtocol ($index.Keys -ccontains $item.Rel -and $row -is [System.Collections.IDictionary] -and
+                    [object]::Equals($row['source_name'], $item.Source)) "$label 缓存键与 source_name 不匹配"
+            }
+            Assert-CollectorProtocol ($row.Contains('unit_name') -and [object]::Equals($row['unit_name'], $item.Unit)) "$label 软件单元不匹配"
+            $folder = $item.Folder
+            if ($item.Source -ceq 'Nested' -and $stage.Id -cin 'moved', 'legacy') { $folder = @('GroupA', 'Moved') }
+            $path = $row['folder_path']
+            Assert-CollectorProtocol ($path -is [array] -and $path.Length -eq $folder.Length) "$label folder_path 应为 $($folder.Length) 层数组"
+            for ($i = 0; $i -lt $folder.Length; $i++) {
+                Assert-CollectorProtocol ([object]::Equals($path[$i], $folder[$i])) "$label 分组第 $($i + 1) 层应为 $($folder[$i])"
+            }
+        }
+    }
+}
+
+function Assert-SaveStateProbe([System.Diagnostics.Process]$Child) {
+    $states = @(
+        @{ Label = 'saved';   Modified = $false; Known = $true;  Preview = $false }
+        @{ Label = 'dirty';   Modified = $true;  Known = $true;  Preview = $true  }
+        @{ Label = 'unknown'; Modified = $null;  Known = $false; Preview = $true  }
+    )
+    foreach ($mode in 'attach', 'headless') {
+        $root = $null
+        $previousPreview = $null
+        foreach ($state in $states) {
+            $step = "$mode-$($state.Label)"
+            $reply = Read-CollectorReply $Child $step
+            Assert-CollectorProtocol ($reply.ok -and $reply.schema -ceq $schema -and $reply.command -ceq 'export' -and
+                $reply.id -ceq $step -and $reply.access_mode -ceq $mode) "$step 回执身份"
+            foreach ($key in 'project', 'project_before', 'project_after') {
+                Assert-CollectorProtocol ($reply[$key].Contains('is_modified') -and
+                    [object]::Equals($reply[$key]['is_modified'], $state.Modified)) "$step $key 保存状态"
+            }
+            $capture = $reply.capture
+            Assert-CollectorProtocol ([object]::Equals($capture.save_state_known, $state.Known) -and
+                [object]::Equals($capture.preview_only, $state.Preview)) "$step 预览及保存状态标志"
+            Assert-CollectorProtocol ($capture.complete -and $capture.saved_revision_stable -and
+                $reply.reused_count -eq 0 -and $reply.removed_count -eq 0) "$step 完整性与复用计数"
+            if ($state.Preview) {
+                Assert-CollectorProtocol ([IO.Path]::GetDirectoryName($reply.raw_root) -ceq $root -and
+                    [IO.Path]::GetFileName($reply.raw_root) -cmatch '^\.preview-[0-9a-f]{32}$' -and
+                    $reply.raw_root -cne $previousPreview) "$step 预览目录未隔离"
+                Assert-CollectorProtocol ($reply.exported_count -eq 1 -and $reply.warnings.Count -gt 0 -and
+                    -not $reply.cache_index.Contains('db/Prior.xml')) "$step 预览沿用了旧清单或缺少警告"
+                $previousPreview = $reply.raw_root
+            } else {
+                $root = $reply.raw_root
+                Assert-CollectorProtocol ([IO.Path]::GetFileName($root) -ceq $mode -and
+                    $reply.exported_count -eq 2 -and $reply.cache_index.Contains('db/Prior.xml')) "$step 正式缓存基线"
+            }
+        }
+    }
+}
+
 function Invoke-CollectorCase([string]$Case) {
     $start = [System.Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $exe
+    $probe = $Case -in 'folder-probe', 'save-state-probe'
+    $start.FileName = if ($probe) { $poolExe } else { $exe }
     # A non-existent override keeps discovery local to the test, with no registry probing.
     $start.Environment['TIA_OPENNESS_DIR'] = $missing
     $start.WorkingDirectory = $PSScriptRoot
@@ -80,9 +188,14 @@ function Invoke-CollectorCase([string]$Case) {
     $start.StandardInputEncoding = $start.StandardOutputEncoding = $start.StandardErrorEncoding = $utf8
     $daemon = $Case -in 'shutdown', 'eof'
     if ($daemon) { $start.ArgumentList.Add('daemon') }
+    elseif ($probe) { $start.ArgumentList.Add("--$Case") }
     elseif ($Case -eq 'bad-option') {
         $start.ArgumentList.Add('inspect')
         $start.ArgumentList.Add('--invalid-option')
+    } elseif ($Case -eq 'missing-project') {
+        $start.ArgumentList.Add('inspect')
+        $start.ArgumentList.Add('--project')
+        $start.ArgumentList.Add($missing)
     }
 
     $child = [System.Diagnostics.Process]::Start($start)
@@ -136,14 +249,22 @@ function Invoke-CollectorCase([string]$Case) {
             # The daemon must exit on shutdown even with stdin still open.
         } else {
             $child.StandardInput.Close()
-            if (-not $daemon) {
+            if ($Case -eq 'save-state-probe') {
+                Assert-SaveStateProbe $child
+            } elseif ($Case -eq 'folder-probe') {
+                Assert-FolderProbe $child
+            } elseif ($Case -eq 'missing-project') {
+                $reply = Read-CollectorReply $child $Case
+                Assert-CollectorError $reply 'PROJECT_NOT_FOUND' $Case
+                Assert-CollectorProtocol ($reply['command'] -ceq 'inspect' -and $reply['error'] -ceq $missing) 'CLI 错误码与关键词路径'
+            } elseif (-not $daemon) {
                 Assert-CollectorError (Read-CollectorReply $child $Case) 'INVALID_ARGUMENT' $Case
             }
         }
         if (-not $child.WaitForExit($timeoutMs)) { throw "等待进程退出超时 · $Case" }
         Read-CollectorReply $child $Case -End
         if (-not $errors.Wait($timeoutMs)) { throw "等待诊断流关闭超时 · $Case" }
-        $expectedExit = if ($daemon) { 0 } else { 2 }
+        $expectedExit = if ($daemon -or $probe) { 0 } elseif ($Case -eq 'missing-project') { 1 } else { 2 }
         Assert-CollectorProtocol ($child.ExitCode -eq $expectedExit) "$Case 退出码 $($child.ExitCode) · $($errors.GetAwaiter().GetResult())"
     } finally {
         try {
@@ -156,8 +277,14 @@ function Invoke-CollectorCase([string]$Case) {
 }
 
 Assert-CollectorProtocol (Test-Path -LiteralPath $exe -PathType Leaf) "未找到 $exe"
+$version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+$assemblyVersion = [System.Reflection.AssemblyName]::GetAssemblyName($exe).Version.ToString()
+Assert-CollectorProtocol ($version.ProductVersion -ceq '0.1.3') "ProductVersion 应为 0.1.3，实际为 $($version.ProductVersion)"
+Assert-CollectorProtocol ($version.FileVersion -ceq '0.1.3.0') "FileVersion 应为 0.1.3.0，实际为 $($version.FileVersion)"
+Assert-CollectorProtocol ($assemblyVersion -ceq '0.1.3.0') "AssemblyVersion 应为 0.1.3.0，实际为 $assemblyVersion"
+Assert-CollectorProtocol (Test-Path -LiteralPath $poolExe -PathType Leaf) "未找到 $poolExe"
 Assert-CollectorProtocol (-not (Test-Path -LiteralPath $missing)) '随机工程路径必须不存在'
-foreach ($caseName in 'shutdown', 'eof', 'no-args', 'bad-option') { Invoke-CollectorCase $caseName }
+foreach ($caseName in 'shutdown', 'eof', 'no-args', 'bad-option', 'missing-project', 'folder-probe', 'save-state-probe') { Invoke-CollectorCase $caseName }
 Assert-CollectorProtocol (-not (Test-Path -LiteralPath $missing)) '测试结束时出现意外工程文件'
 Assert-CollectorProtocol (-not (Test-Path -LiteralPath "$missing.out")) '参数校验不应创建导出目录'
-"PASS  daemon / EOF / CLI  |  $($stats.Processes) 个子进程  |  $($stats.Replies) 条 JSON 回执  |  $($stats.Checks) 项断言"
+"PASS  daemon / EOF / CLI / folder-probe / save-state-probe  |  $($stats.Processes) 个子进程  |  $($stats.Replies) 条 JSON 回执  |  $($stats.Checks) 项断言"

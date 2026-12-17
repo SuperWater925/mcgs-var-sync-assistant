@@ -14,7 +14,7 @@ _KEYWORDS = frozenset(
 )
 _ILLEGAL = re.compile(r"[^\w]")
 _PUNCTUATION = re.compile(r"[^\w]+")
-_NATIVE_PATH = re.compile(r"^(.+?)\.(Tags|Blocks)\.(.+)$", re.IGNORECASE)
+_NATIVE_BRANCH = re.compile(r"(?=\.(Tags|Blocks|UDTs)\..)", re.IGNORECASE)
 
 
 def alias_error(name) -> str:
@@ -72,40 +72,108 @@ def native_driver(binding):
     return None
 
 
-def native_root(path):
-    """Read the entire display alias, including dots, before the native branch."""
-    match = _NATIVE_PATH.match(path or "")
-    return match[1] if match else None
+def _native_markers(path):
+    for marker in _NATIVE_BRANCH.finditer(path):
+        if marker.start() and path.count('"', 0, marker.start()) % 2 == 0:
+            yield marker
+
+
+def native_roots(path):
+    """Possible boundaries only. A branch label inside a quoted identifier is data."""
+    return [path[:marker.start()] for marker in _native_markers(path or "")]
+
+
+def _structured_member(branch, tail, tag):
+    """Match all declared components, including scope, table and array indices."""
+    table = tag.container_kind.casefold() in ("plc_tag_table", "tag_table", "tagtable")
+    if branch.casefold() != ("tags" if table else "blocks") or not tag.symbol_parts:
+        return False
+    expected = [*([tag.unit_name] if tag.unit_name else ()), *tag.folder_path]
+    if table:
+        expected.append(tag.container_name)
+    for part in tag.symbol_parts:
+        expected.extend(part if isinstance(part, (list, tuple)) else [part])
+    actual = []
+    for part in re.split(r'\.(?=(?:[^"]*"[^"]*")*[^"]*$)', tail):
+        match = re.fullmatch(r'("(?:[^"]|"")*"|[^"\[\]]+)((?:\[-?\d+(?:\s*,\s*-?\d+)*\])*)', part)
+        if not match:
+            return False
+        name, indices = match.groups()
+        actual.append(name[1:-1].replace('""', '"') if name.startswith('"') else name)
+        actual.extend(map(int, re.findall(r"-?\d+", indices)))
+    return expected == actual
+
+
+def _native_parts(path, *, owner=None, table="", tag=None):
+    """Use decoded ownership first and complete structural evidence for repeated branches."""
+    if not path:
+        return None
+    if owner is not None:
+        marker = _NATIVE_BRANCH.match(path, len(owner)) if owner and path.startswith(owner) else None
+        return (path, owner, marker[1], path[len(owner) + len(marker[1]) + 2:]) if marker else None
+    matches = []
+    for marker in _native_markers(path):
+        index, branch = marker.start(), marker[1]
+        matches.append((path, path[:index], branch, path[index + len(branch) + 2:]))
+        if not table and tag is None and len(matches) > 1:
+            return None
+    if tag is not None and len(matches) > 1 and tag.symbol_parts:
+        matches = [m for m in matches if _structured_member(m[2], m[3], tag)]
+    if table and len(matches) > 1:
+        matches = [m for m in matches if m[2].casefold() == "tags" and _without_table(m[3], table) is not None]
+    return matches[0] if len(matches) == 1 else None
+
+
+def native_root(path, *, owner=None, tag=None):
+    """A dotted path alone cannot prove which nested Tags/Blocks belongs to a PLC."""
+    parts = _native_parts(path, owner=owner, tag=tag)
+    return parts[1] if parts else None
 
 
 def same_native_path(left, right):
     """Only the reserved path segment is case insensitive."""
     if left == right:
         return True
-    a, b = _NATIVE_PATH.match(left or ""), _NATIVE_PATH.match(right or "")
+    a, b = _native_parts(left), _native_parts(right)
     return bool(a and b and a[1] == b[1] and a[2].casefold() == b[2].casefold() and a[3] == b[3])
 
 
 def channel_root(channels):
     """Return a common alias only if every identified channel agrees."""
+    verified = getattr(channels, "root_alias", None)
+    if verified:
+        return verified
     roots = {}
     for ch in channels:
-        root = native_root(ch.hmi_channel_path)
+        if getattr(ch, "occupancy_only", False):
+            continue
+        root = native_root(ch.hmi_channel_path, owner=getattr(ch, "native_root", "") or None,
+                           tag=ch if isinstance(ch, CanonicalTagIR) else None)
         if root:
             roots.setdefault(root.casefold(), root)
+        elif any(_native_markers(ch.hmi_channel_path or "")):
+            return None
     return next(iter(roots.values())) if len(roots) == 1 else None
 
 
-def pro_paths(paths, channels):
+def pro_paths(paths, channels, *, root_alias=None, tags=()):
     """Use the same flat DB names as the saved host when G2 adds folders.
 
     Only a complete, already bound symbol can establish a prefix. The
     detached driver tree must independently prove type and uniqueness.
     """
+    root_alias = root_alias or getattr(channels, "root_alias", None)
+    groups = getattr(channels, "root_groups", {}) if root_alias else {}
+    # Resolve a repeated branch in the detached alias before localizing the
+    # table. Afterwards its name will no longer match the source tag.
+    by_symbol = {tag.symbolic_path: tag for tag in tags} if root_alias else {}
+    source = {key: _native_parts(path, tag=by_symbol.get(key)) for key, path in paths.items()}
+    roots = {part[1] for part in source.values() if part}
+    single_root = root_alias if by_symbol and len(roots) == 1 and all(source.values()) else None
     moved = {}
     for ch in channels:
-        old = _NATIVE_PATH.match(ch.hmi_channel_path or "")
-        fresh = _NATIVE_PATH.match(paths.get(ch.symbolic_path, ""))
+        old = _native_parts(ch.hmi_channel_path, owner=root_alias)
+        fresh = source.get(ch.symbolic_path)
         if not old or not fresh or old[2].casefold() != fresh[2].casefold():
             continue
         if old[2].casefold() == "tags":
@@ -128,22 +196,26 @@ def pro_paths(paths, channels):
         moved.setdefault(key, {}).setdefault(prefix, set()).add(container + ".")
     moved = {root: {p: aliases for p, aliases in prefixes.items() if aliases != {p}}
              for root, prefixes in moved.items()}
-    if not any(moved.values()):
+    if not single_root and not any(moved.values()):
         return paths
     result = {}
     for symbol, path in paths.items():
         result[symbol] = path
-        match = _NATIVE_PATH.match(path)
+        match = source[symbol]
         if not match:
             continue
-        prefixes = moved.get((match[1].casefold(), match[2].casefold()), {})
+        branch = match[2].casefold()
+        if single_root and symbol in by_symbol:
+            path = ".".join((single_root, groups.get(branch, match[2]), match[3]))
+            result[symbol] = path
+        prefixes = moved.get((match[1].casefold(), branch), {})
         matches = [(p, choices) for p, choices in prefixes.items() if match[3].startswith(p)]
         if not matches:
             continue
         if len(matches) != 1 or len(matches[0][1]) != 1:
             raise ValueError("Pro 数据块或变量表分组路径不唯一，无法安全选点")
         prefix, choices = matches[0]
-        result[symbol] = path[:match.start(3)] + next(iter(choices)) + match[3][len(prefix):]
+        result[symbol] = path[:-len(match[3])] + next(iter(choices)) + match[3][len(prefix):]
     if len({p.casefold() for p in result.values()}) != len(result):
         raise ValueError("Pro 数据块或变量表存在同名符号，无法安全选点")
     return result
@@ -186,13 +258,17 @@ def native_path(binding, tag, root=None):
     is_table = tag.container_kind.casefold() in ("plc_tag_table", "tag_table", "tagtable")
     table = tag.container_name if is_table else ""
     # A raw PLC symbol may itself start with a table named Tags or Blocks.
-    match = _NATIVE_PATH.match(path)
+    match = _native_parts(path, table=table, tag=tag)
     if (path == tag.symbolic_path and _without_table(path, table) is not None
             and (not match or len(table) > len(match[1]))):
         head, tail = cpu, "Tags." + path
     elif match:
         head = match[1]
         tail = path[len(head) + 1:]
+    elif any(_native_markers(path)) and not path.casefold().startswith(("tags.", "blocks.")):
+        # Preserve a full native selector for later validation against its
+        # scalar owner. Replacing the first prefix could retarget a sibling.
+        return path
     else:
         head = cpu
         if path.casefold().startswith(("tags.", "blocks.")):
@@ -214,6 +290,9 @@ def native_path(binding, tag, root=None):
         if len(matches) == 1 and "/" not in binding.plc_cpu:
             alias, = matches
     saved = binding.hmi_options.get("saved_root_alias") if selected or not cpu else None
+    if binding.hmi_platform == "mcgs_pro" and root and (selected or not cpu):
+        # A current catalog or reviewed ADD takes precedence over an old hint.
+        saved = root
     if not head and not root and len(lookup) == 1:
         alias = next(iter(lookup.values()))
     effective = alias or saved or (root if selected or not aliases or not head else None) or head
@@ -233,8 +312,27 @@ def reviewed_channel(binding, tag, expected, reviewed):
         if same_native_path(expected, reviewed):
             return reviewed
         if binding.hmi_platform == "mcgs_pro" and binding.hmi_options.get("native_paths_file"):
-            raw, saved = _NATIVE_PATH.match(expected), _NATIVE_PATH.match(reviewed)
+            raw, saved = _native_parts(expected, tag=tag), _native_parts(reviewed, tag=tag)
+            if raw and not saved:
+                # The saved table may differ from the PLC table, so the full
+                # source tag cannot disambiguate a dotted display alias. Require
+                # one boundary with the original branch and complete member.
+                branch = raw[2].casefold()
+                member = _without_table(tag.symbolic_path, tag.container_name) or tag.symbolic_path
+                candidates = []
+                for owner in native_roots(reviewed):
+                    part = _native_parts(reviewed, owner=owner)
+                    if part and part[2].casefold() == branch and (
+                            branch == "tags" and member and part[3].endswith("." + member)
+                            or branch == "blocks" and part[3] == tag.symbolic_path):
+                        candidates.append(part)
+                if len(candidates) == 1:
+                    saved, = candidates
+                    expected = native_path(binding, tag, saved[1])
+                    raw = _native_parts(expected, owner=saved[1])
             if raw and saved and raw[1] == saved[1] and raw[2].casefold() == saved[2].casefold():
+                if raw[3] == saved[3]:
+                    return reviewed
                 symbol = tag.symbolic_path
                 if raw[2].casefold() == "blocks":
                     if "." in saved[3] and saved[3] == symbol and raw[3].endswith("." + symbol):
@@ -285,7 +383,7 @@ def strict_tag_name(tag: CanonicalTagIR) -> str:
     is_table = tag.container_kind.casefold() in {"plc_tag_table", "tag_table", "tagtable"}
     table = tag.container_name if is_table else ""
     member = _without_table(path, table)
-    match = _NATIVE_PATH.match(path)
+    match = _native_parts(path, table=table, tag=tag)
     if member is not None and (not match or len(table) > len(match[1])):
         path = member
     elif match and match[2].casefold() == "tags":

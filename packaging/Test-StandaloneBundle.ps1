@@ -10,7 +10,7 @@ if ($archive.PSIsContainer -or $archive.Extension -ne '.zip') { throw '需要绿
 $parent = Get-Item -LiteralPath ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()))
 $leaf = 'PlcMcgsSync-test-' + [guid]::NewGuid().ToString('N')
 $work = Join-Path $parent.FullName $leaf
-$root = Join-Path $work '中文 下载目录\全新电脑解压验证'
+$root = (Join-Path $work '中文 下载目录\全新电脑解压验证').PadRight(109, '深')
 $profileDir = Join-Path $work '空白 用户'
 $python = Join-Path $root 'runtime\python\python.exe'
 $system = Join-Path $env:SystemRoot 'System32'
@@ -114,6 +114,7 @@ function Test-WindowsExtraction {
         $count++
     }
     if ($expected.Count -or $maximum -ne $root.Length + 1 + $longest.Length) { throw '系统解压存在缺件或路径长度不符。' }
+    if ($longest.Length -gt 120 -or $maximum -ge 260) { throw "外层路径超出发布限制 $longest" }
     $report.extraction = [ordered]@{
         tool = 'Windows PowerShell 5.1 Expand-Archive'; rootLength = $root.Length
         files = $count; longestPath = $longest; maxRelative = $longest.Length
@@ -128,6 +129,7 @@ function Invoke-TestApi([string]$Route, [hashtable]$Body) {
     $options = @{
         Uri = "http://127.0.0.1:$port/api/$Route"; NoProxy = $true
         MaximumRedirection = 0; TimeoutSec = 90
+        Headers = @{ 'X-PlcMcgsSync-Instance-Id' = $started.InstanceId }
     }
     if ($Body) {
         $options.Method = 'POST'
@@ -140,6 +142,154 @@ function Invoke-TestApi([string]$Route, [hashtable]$Body) {
     $method = if ($Body) { 'POST' } else { 'GET' }
     $report.http["$method $Route"] = [int]$reply.StatusCode
     return $data
+}
+
+# 两个外部校验器均须给出明确失败原因。脚本篡改还要在已知可信的同版校验器副本上复测。
+function Assert-RejectedBundle([string]$Reason, [switch]$SelfTest) {
+    $verify = if ($SelfTest) { "$root\Verify-Bundle.ps1" } else { "$PSScriptRoot\Verify-Bundle.ps1" }
+    $result = & $verify -BundleRoot $root -Strict -Json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 1 -or $result.ok -or -not ($result.errors -match $Reason)) {
+        throw "PowerShell 7 未按预期拦截 $Reason $($result.errors)"
+    }
+    $quoted = $verify.Replace("'", "''")
+    $command = "& '$quoted' -BundleRoot . -Strict -Json" + '
+        if ($LASTEXITCODE -ne 1) { throw "Expected rejection" }
+        exit 0'
+    $result = Invoke-WindowsPS $command | ConvertFrom-Json
+    if ($result.ok -or -not ($result.errors -match $Reason)) {
+        throw "Windows PowerShell 5.1 未按预期拦截 $Reason $($result.errors)"
+    }
+}
+
+# 仅修改隔离副本。同步替换外层摘要，确认独立发行条件仍能拦截。
+function Test-StandaloneContracts {
+    $file = Join-Path $root 'bundle-manifest.json'
+    $raw = [IO.File]::ReadAllBytes($file)
+    $bridge = 'bridges/mcgs-engineering'
+    $transport = "$bridge/bundle/engine/bridge/portable-bridge-manifest.json"
+    $materializer = "$bridge/assets/pro-native-bridge/portable-bridge/materialize.py"
+    $marker = Join-Path $root 'packaging\executed.flag'
+    $cases = [ordered]@{
+        engine = 'engine/core/rollback.py'
+        runtime = 'runtime/python/_sqlite3.pyd'
+        license = 'runtime/python/Lib/site-packages/pillow-13.0.0.dist-info/licenses/LICENSE'
+        proPack = "$bridge/assets/pro-native-bridge/delivery/source/pro-source-pack.zip"
+        stuPointer = "$bridge/turnkey-location.json"
+        bridgeIndex = "$bridge/references/package-files.sha256.json"
+        emptyModule = "$bridge/scripts/native/s7plus_aglink.py"
+        bridgeBytes = $transport
+        bridgeGuid = $transport
+        bytesCase = $transport
+        bytesAlias = $transport
+        bytesDuplicate = $transport
+        digestKeyCase = $transport
+        digestUpper = $transport
+        hookDigestUpper = $transport
+        sourceDigestUpper = $transport
+        emptyInitializer = 'engine/__init__.py'
+        missingMaterializer = $materializer
+        emptyMaterializer = $materializer
+        hookBytes = $transport
+        proSize = "$bridge/bundle/engine/business/portable-engine-manifest.json"
+        inventory = 'packaging/Portable-Inventory.ps1'
+        allowList = 'packaging/Portable-AllowList.ps1'
+    }
+    # 模拟删光 Stu 编译单元后重新发布清单。只在本轮隔离副本中操作。
+    $copy = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+    $pattern = "$bridge/assets/stu-native/src/*.cs"
+    $units = @($copy.files | Where-Object { $_.path -clike $pattern })
+    if (-not $units.Count) { throw '缺少用于回归的 Stu C# 编译单元。' }
+    $saved = @{}
+    try {
+        foreach ($unit in $units) {
+            $path = Join-Path $root $unit.path
+            $saved[$path] = [IO.File]::ReadAllBytes($path)
+            [IO.File]::Delete($path)
+            $copy.totalBytes -= $unit.bytes
+        }
+        $copy.files = @($copy.files | Where-Object { $_.path -cnotlike $pattern })
+        $copy.fileCount = $copy.files.Count
+        [IO.File]::WriteAllText($file, ($copy | ConvertTo-Json -Depth 6 -Compress))
+        Assert-RejectedBundle 'stu-native/src/[^/]+\.cs'
+        'missingStuCSharp'
+    } finally {
+        foreach ($path in $saved.Keys) { [IO.File]::WriteAllBytes($path, $saved[$path]) }
+        [IO.File]::WriteAllBytes($file, $raw)
+    }
+    foreach ($case in $cases.Keys) {
+        $name = $cases[$case]
+        $path = Join-Path $root $name
+        $original = [IO.File]::ReadAllBytes($path)
+        $copy = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+        $record = $copy.files | Where-Object { $_.path -ceq $name }
+        $reason = [regex]::Escape($name)
+        $scriptTest = $case -in 'inventory','allowList'
+        try {
+            if ($scriptTest) {
+                [IO.File]::WriteAllText($path, '[IO.File]::WriteAllText("$PSScriptRoot\executed.flag","executed")')
+                Assert-RejectedBundle $reason -SelfTest
+            } elseif ($case -in 'emptyModule','emptyInitializer','emptyMaterializer') {
+                [IO.File]::WriteAllBytes($path, [byte[]]::new(0))
+                $reason = '必要文件为空 ' + [regex]::Escape($name)
+            } elseif ($case -in 'bytesCase','bytesAlias','bytesDuplicate','digestKeyCase') {
+                # 直接篡改原文以保留重复键。转成 PowerShell 对象再序列化会合并同名字段。
+                $text = [Text.Encoding]::UTF8.GetString($original)
+                $pattern = [regex]::new('"bytes"\s*:\s*(\d+)')
+                $changed = switch ($case) {
+                    bytesCase { $pattern.Replace($text, '"Bytes":$1', 1) }
+                    bytesAlias { $pattern.Replace($text, '"bytes":$1,"Bytes":$1', 1) }
+                    bytesDuplicate { $pattern.Replace($text, '"bytes":$1,"b\u0079tes":$1', 1) }
+                    digestKeyCase { [regex]::new('"sha256"').Replace($text, '"SHA256"', 1) }
+                }
+                if ($changed -ceq $text) { throw "未注入清单反例 $case" }
+                [IO.File]::WriteAllText($path, $changed)
+                $reason = '组件清单字段名称不规范或重复'
+            } elseif ($case -in 'digestUpper','hookDigestUpper','sourceDigestUpper',
+                               'bridgeBytes','bridgeGuid','hookBytes','proSize','stuPointer') {
+                $data = [Text.Encoding]::UTF8.GetString($original) | ConvertFrom-Json
+                switch ($case) {
+                    digestUpper {
+                        $data.artifacts[1].sha256 = $data.artifacts[1].sha256.ToUpperInvariant()
+                        $reason = '小写 SHA-256'
+                    }
+                    hookDigestUpper {
+                        $data.native_hook.sha256 = $data.native_hook.sha256.ToUpperInvariant()
+                        $reason = '小写 SHA-256'
+                    }
+                    sourceDigestUpper {
+                        $data.source_inputs[0].sha256 = $data.source_inputs[0].sha256.ToUpperInvariant()
+                        $reason = '小写 SHA-256'
+                    }
+                    bridgeBytes { $data.artifacts[0].bytes++; $reason = '字节数不符' }
+                    bridgeGuid { $data.identity.class_guid = [guid]::Empty.ToString(); $reason = 'identity.+class_guid' }
+                    hookBytes { $data.native_hook.bytes++; $reason = '字节数不符' }
+                    proSize { $data.size++ }
+                    stuPointer { $data.stu_engine_source_sha256 = '0' * 64 }
+                }
+                [IO.File]::WriteAllText($path, ($data | ConvertTo-Json -Depth 32 -Compress))
+            } else {
+                [IO.File]::Delete($path)
+            }
+            $copy.totalBytes -= $record.bytes
+            if ([IO.File]::Exists($path)) {
+                $record.sha256 = (Get-FileHash -LiteralPath $path).Hash
+                $record.bytes = [IO.FileInfo]::new($path).Length
+                $copy.totalBytes += $record.bytes
+            } else {
+                $copy.files = @($copy.files | Where-Object { $_.path -cne $name })
+                $copy.engineModules = @($copy.engineModules -cne $name)
+                $copy.fileCount--
+            }
+            [IO.File]::WriteAllText($file, ($copy | ConvertTo-Json -Depth 6 -Compress))
+            Assert-RejectedBundle $reason
+            if ($scriptTest) { Assert-RejectedBundle $reason -SelfTest }
+            $case
+        } finally {
+            [IO.File]::WriteAllBytes($path, $original)
+            [IO.File]::WriteAllBytes($file, $raw)
+            if ([IO.File]::Exists($marker)) { throw "待验包辅助脚本被执行 $name" }
+        }
+    }
 }
 
 # 驱动目录只声明兼容性，此处另行验证便携 DLL 与源码指纹，绝不连接编辑器。
@@ -215,16 +365,19 @@ for profile in profiles:
     json.loads(raw)
 assert Path(bridge_paths.powershell_executable()).name.lower() == 'powershell.exe'
 assert stu._release() == (skill / 'scripts/turnkey.py', skill / 'bundle')
-capability = {'features': {'pro-s7plus-name-512/v1': {'state': 'located', 'registered': True}}}
-assert pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*256}], capabilities=capability)
+assert len(payload) == 339 and all(optional.values())
+pro_hash = hashlib.sha256(engine_bytes).hexdigest()
+assert pro_hash == pointer['packaged_engine_sha256']
+capability = {'engine_sha256': pro_hash, 'features': {'pro-s7plus-name-512/v1': {'state': 'located', 'registered': True}}}
+assert pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*256}], engine_sha256=pro_hash, capabilities=capability)
 try:
-    pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*257}], capabilities=capability)
+    pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*257}], engine_sha256=pro_hash, capabilities=capability)
 except ValueError:
     pass
 else:
     raise AssertionError('Pro accepted 514 bytes')
 print(json.dumps(dict(python=platform.python_version(), sqlite=sqlite3.sqlite_version,
-                      optional=optional, stuEngine=pointer['stu_engine_sha256'],
+                      optional=optional, proEngine=pro_hash, stuEngine=pointer['stu_engine_sha256'],
                       sources=len(sources), artifacts=len(artifacts), packVerified=len(payload),
                       abiVerified=len(profiles), publicProofVerified=True, memoryOnly=True,
                       pro512BudgetChecked=True, rejected514=True, isolated=True)))
@@ -237,13 +390,18 @@ try {
         $null = [IO.Directory]::CreateDirectory($dir)
     }
     Test-WindowsExtraction
-    $verified = (& "$PSScriptRoot\Verify-Bundle.ps1" -BundleRoot $root -Json) | ConvertFrom-Json
+    $verified = (& "$PSScriptRoot\Verify-Bundle.ps1" -BundleRoot $root -Strict -Json) | ConvertFrom-Json
     if ($LASTEXITCODE -or -not $verified.ok -or -not $verified.standalone) { throw "解压校验失败 $($verified.errors)" }
     $manifest = [IO.File]::ReadAllText("$root\bundle-manifest.json") | ConvertFrom-Json
     if ($verified.verified -ne $manifest.fileCount -or @($manifest.files.path -cmatch '^engine/.+\.py$').Count -ne $verified.verifiedPython) {
         throw '清单核验数或引擎源码计数不符。'
     }
-    $winResult = Invoke-WindowsPS '& .\Verify-Bundle.ps1 -Json' | ConvertFrom-Json
+    $external = Join-Path $PSScriptRoot 'Verify-Bundle.ps1'
+    if ((Get-FileHash -LiteralPath $external).Hash -ne (Get-FileHash -LiteralPath "$root\Verify-Bundle.ps1").Hash) {
+        throw '隔离测试仅运行与外部可信版本完全相同的校验器。'
+    }
+    $report.contractRejections = @(Test-StandaloneContracts)
+    $winResult = Invoke-WindowsPS ("& '" + $external.Replace("'", "''") + "' -BundleRoot . -Strict -Json") | ConvertFrom-Json
     if (-not $winResult.ok -or -not $winResult.standalone -or $winResult.verified -ne $verified.verified) {
         throw 'Windows PowerShell 5.1 未能验证完整绿色包。'
     }
@@ -261,6 +419,7 @@ try {
     }
     $report.doctor = $diagnosis.summary
     $report.warnings = @($diagnosis.checks | Where-Object { $_.status -eq 'WARN' } | Select-Object -ExpandProperty id)
+    if (@($report.warnings -ne 'port').Count) { throw "非预期的体检警告 $($report.warnings)" }
     $report.embedded = $diagnosis.embedded
     $repo = Split-Path $PSScriptRoot -Parent
     $csv = Join-Path $work 'siemens.csv'
@@ -314,6 +473,32 @@ try {
     $health = Invoke-TestApi 'health'
     if ($health.service -cne 'PlcMcgsSync.Engine' -or $health.active_watchers.Count -or
         (Invoke-TestApi 'bindings').bindings.Count) { throw '临时台账或引擎身份异常。' }
+    if ($health.version -cne '0.1.0' -or $health.instance_id -cne $started.InstanceId -or
+        $health.pid -ne $engine.Id -or $health.code_root -ne $root -or $health.db_path -ne $owner.db -or
+        $health.python_executable -ne $python -or -not $health.instance_id -or
+        [Math]::Abs(([DateTimeOffset]$health.process_started_at).UtcTicks - $engine.StartTime.ToUniversalTime().Ticks) -ge 10) {
+        throw '健康回执与实际进程或台账不一致。'
+    }
+    $report.identity = $health | Select-Object code_root,db_path,pid,instance_id,python_executable,process_started_at
+    $report.protocol = $health.version
+    $request = @{
+        NoProxy = $true; TimeoutSec = 10; MaximumRedirection = 0; SkipHttpErrorCheck = $true
+        Headers = @{ 'X-PlcMcgsSync-Instance-Id' = [guid]::NewGuid().ToString('N') }
+    }
+    $wrong = Invoke-WebRequest @request -Uri "http://127.0.0.1:$port/api/bindings"
+    $conflict = $wrong.Content | ConvertFrom-Json
+    if ($wrong.StatusCode -ne 409 -or $conflict.ok -ne $false -or $conflict.error_code -cne 'ENGINE_INSTANCE_MISMATCH' -or
+        $conflict.actual_instance_id -cne $started.InstanceId) { throw '实例标识不匹配时未明确拒绝。' }
+    $report.wrongInstanceStatus = [int]$wrong.StatusCode
+    $request.Headers['X-PlcMcgsSync-Instance-Id'] = $started.InstanceId
+    $body = @{plc_platform='inovance_ifa'; plc_filter=@{ifa_tool="$work\iFA接口工具.exe"}} | ConvertTo-Json -Compress
+    $override = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/plc/inspect-cpus" -Method POST @request -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+    $rejection = $override.Content | ConvertFrom-Json
+    if ($override.StatusCode -ne 400 -or $rejection.ok -ne $false -or $rejection.error -notmatch '不可替换') {
+        throw 'HTTP 未明确拒绝 ifa_tool 工具覆盖。'
+    }
+    $report.ifaToolStatus = [int]$override.StatusCode
+    $report.ifaToolRejected = $rejection.error
     $report.drivers = (Invoke-TestApi 'drivers').drivers.Count
     foreach ($platform in 'mcgs_stu','mcgs_pro') {
         $matrix = (Invoke-TestApi "drivers?plc_platform=tia_portal&hmi_platform=$platform&hmi_mode=auto").compatibility
@@ -342,7 +527,7 @@ try {
     $report.scan = @{mode = $scan.execution_mode; tags = $scan.collection.tag_count; matched = $scan.adoptable_count
         add = $scan.plan.summary.by_action.ADD; historyVerified = $true; inputsUnchanged = $true}
     $stage = Join-Path $root 'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source'
-    if ((Test-Path -LiteralPath "$stage\sources") -or
+    if ($report.http.Count -ne 9 -or (Test-Path -LiteralPath "$stage\sources") -or
         (Test-Path -LiteralPath "$stage\artifacts")) { throw '接口验收不完整或 Pro 资料意外落盘。' }
 } finally {
     try {

@@ -168,7 +168,9 @@ class SavedPayload(unittest.TestCase):
             db.save_binding(config)
             db.begin_run(config, RUN, "manual")
             db.save_plan(plan, "pending_confirmation", sha, raw_root=str(root), resolved_cpu=active.plc_cpu,
-                         context={"source_pin":_source_evidence(active)})
+                         context={"plan_safety_version": db.PLAN_SAFETY_VERSION,
+                                  "partial_export": False, "preview_only": False,
+                                  "source_pin": _source_evidence(active)})
             selected = {i.native_channel_path:i.symbolic_path for i in plan.items[1:]}
             manifest = dict(provenance=dict(aglink_cache_sha256=real._sha(cache)))
             with (patch.object(engine, "_route", return_value=active),

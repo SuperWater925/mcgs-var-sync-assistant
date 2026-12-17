@@ -10,6 +10,10 @@ namespace PlcMcgsSync.App;
 
 internal static class Display
 {
+    internal static string VersionSummary(string release, HealthInfo? health) =>
+        $"桌面发行版 v{release}    ·    引擎接口版本 " +
+        (string.IsNullOrWhiteSpace(health?.Version) ? "未获取" : health.Version);
+
     public const string OrphanAction = "ORPHAN_HMI_VARIABLE";
     public const string OrphanLabel = "清理多余变量";
     public const string CleanupDescription = "同时删除设备通道和触摸屏变量";
@@ -255,7 +259,7 @@ internal sealed class BindingRow(BindingInfo binding, bool watching)
         "tabular_plc" => "通用 PLC 变量表", "codesys_plcopen" => "CODESYS 变量文件（XML）", _ => "其他 PLC"
     };
     public string Plc => Platform + "   ·   " + (string.IsNullOrWhiteSpace(Binding.PlcCpu) ? "自动识别" : Binding.PlcCpu) +
-        (Binding.PlcFilter.ContainsKey("raw_root") ? "   ·   已导出的变量文件" : "");
+        (PlatformOptions.HasRawRoot(Binding) ? "   ·   已导出的变量文件" : "");
     public string Hmi => (Binding.HmiPlatform == "mcgs_stu" ? "McgsStu" : "McgsPro") + "   ·   " +
         (DriverSelection.PathOf(Binding) is { Length: > 1 } path ? string.Join(" / ", path)
             : string.IsNullOrEmpty(Binding.HmiDevice) ? "自动匹配" : Binding.HmiDevice);
@@ -277,12 +281,12 @@ internal sealed class BindingRow(BindingInfo binding, bool watching)
     {
         "tia_portal" when DriverStatus.ResolvedDriver == "siemens_s7plus" =>
             Binding.S7PlusDirectionPolicy == "native" ? "全部可读写（默认）" : "按 PLC 权限",
-        "inovance_ifa" => Binding.PlcFilter.TryGetValue("ifa_mode", out var mode) && mode.ToString().Equals("openapi", StringComparison.OrdinalIgnoreCase) ? "从软件读取" : "从工程文件读取",
+        "inovance_ifa" => PlatformOptions.IsOpenApi(Binding.PlcPlatform, Binding.PlcFilter) ? "从软件读取" : "从工程文件读取",
         "tabular_plc" => "表格导入", "codesys_plcopen" => "从变量文件导入", _ => "—"
     };
 }
 
-internal sealed record RunRow(RunInfo Run)
+internal sealed record RunRow(RunInfo Run, string? ReviewNote = null)
 {
     public ExecutionBadge Badge => ExecutionBadge.From(Run.Plan == null ? Run : ExecutionBadge.WithEvidence(Run.Plan, Run));
     public string Time => Display.Time(Run.StartedAt);
@@ -297,9 +301,17 @@ internal sealed record RunRow(RunInfo Run)
         "superseded" => "已过期", "no_changes" or "unchanged" => "无变更", "auto_synced" => "已自动同步",
         "running" => "处理中", "cancelled" or "canceled" => "已取消", "skipped" => "已跳过", _ => "状态未知"
     };
-    public string Note => !string.IsNullOrEmpty(Run.ErrorMessage) ? Display.FriendlyError(Run.ErrorMessage) : Run.BackupId ?? "—";
+    public string Note
+    {
+        get
+        {
+            var saved = !string.IsNullOrEmpty(Run.ErrorMessage) ? Display.FriendlyError(Run.ErrorMessage) : Run.BackupId;
+            if (ReviewNote == null) return saved ?? "—";
+            return string.IsNullOrEmpty(saved) ? ReviewNote : $"{saved} · {ReviewNote}";
+        }
+    }
 }
-internal sealed record SnapshotRow(BackupInfo Backup)
+internal sealed record SnapshotRow(BackupInfo Backup, string? RestoreNote = null)
 {
     public string Time => Display.Time(Backup.CreatedAt);
     public string Restored => Display.Time(Backup.RestoredAt);

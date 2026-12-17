@@ -21,7 +21,8 @@ class S7Reuse(unittest.TestCase):
         for row, symbol in zip(f.tags, ("数据块_1.dddd", "数据块_1.cccc"), strict=True):
             row.update(tag="PLC.Blocks." + symbol, var_name="设备0_PLC_Blocks_" + symbol.replace(".", "_"))
             plc = CanonicalTagIR(canonical_key="tia::" + symbol, symbolic_path=symbol,
-                                 container_kind="global_db", canonical_type="Int16", mcgs_kind=2, access="RW")
+                                 container_kind="global_db", canonical_type="Int16", mcgs_kind=2, access="RW",
+                                 external_accessible=True, external_writable=True)
             self.items.append(DiffItem(canonical_key=plc.canonical_key, symbolic_path=symbol, new_tag=plc,
                                        hmi_var_name=row["var_name"], native_channel_path=row["tag"]))
         first, second = [row["var_name"] for row in f.tags]

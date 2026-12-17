@@ -146,6 +146,25 @@ class SymbolTree:
         correspondence to the private channel names requires a native fixture.
         An empty type reference is a recorded placeholder and yields None.
         """
+        for parts, node, comment, _ in self._members(limit):
+            yield parts, node, comment
+
+    def bound_signatures(self, paths):
+        """Keep native type boundaries and array axes even when printed paths coincide."""
+        types = self.by_name()
+        result = {}
+        for parts, node, _, ancestors in self._members(1_000_000):
+            path = ".".join(parts)
+            if path not in paths or node is None:
+                continue
+            if path in result:
+                raise CodecError(f"ambiguous existing S7Plus path: {path!r}")
+            # The CPU name can change only under the separate root check.
+            shape = tuple((name, types[name].kind, types[name].dimensions) for name in ancestors[2:])
+            result[path] = (parts, shape, node.name, node.type_code, node.byte_size, node.access)
+        return result
+
+    def _members(self, limit):
         if not self.root and not self.types:
             return
         table = self.by_name()
@@ -157,11 +176,11 @@ class SymbolTree:
             if visited_rows > limit or name in ancestors:
                 raise CodecError(f"cyclic or oversized tree at {path!r}")
             if not name:
-                yield path, None, comment
+                yield path, None, comment, ancestors
                 return
             node = table[name]
             if node.kind == 0:
-                yield path, node, comment
+                yield path, node, comment, ancestors
             elif node.kind == 1:
                 ranges = [range(lo, hi + 1) for lo, hi in node.dimensions]
                 combinations = 1
@@ -340,44 +359,146 @@ def plc_roots(tree):
     return roots
 
 
-def select_root(tree, cpu=None):
-    roots = plc_roots(tree)
+def resolve_cpu_key(keys, cpu):
+    """Resolve real software keys only. A display alias never identifies a CPU."""
+    keys = list(keys)
+    hits = keys
     if cpu:
         key = cpu.casefold()
-        hits = [m for m in roots if m.type_name.casefold() == key]
-        if not hits and "/" in key:
-            hits = [m for m in roots if m.type_name.casefold() == key.rsplit("/", 1)[1]]
-        if not hits:
-            hits = [m for m in roots if m.name.casefold() == key]
-    else:
-        hits = roots
+        short = key.rsplit("/", 1)[-1]
+        hits = [k for k in keys if k.casefold().rsplit("/", 1)[-1] == short]
+        if "/" in key:
+            exact = [k for k in hits if k.casefold() == key]
+            if exact or any("/" in k for k in hits):
+                hits = exact
     if len(hits) != 1:
-        raise CodecError(f"Select an unambiguous S7Plus PLC {cpu!r} from {[m.type_name for m in roots]!r}")
+        raise CodecError(f"Select an unambiguous S7Plus PLC {cpu!r} from {keys!r}")
     return hits[0]
+
+
+def select_root(tree, cpu=None):
+    roots = plc_roots(tree)
+    key = resolve_cpu_key((m.type_name for m in roots), cpu)
+    return next(m for m in roots if m.type_name == key)
+
+
+def manifest_cpu_selector(plc, requested=None):
+    """Translate a station selector using the chosen PLC's software identity."""
+    if not plc:
+        return requested
+    station = plc.get("device_name")
+    names = [plc[k] for k in ("qualified_name", "plc_name", "software_name", "name", "cpu_name", "selector")
+             if plc.get(k)]
+    if not names and plc.get("app_name"):
+        names.append(plc["app_name"])
+    if not names or any(not isinstance(k, str) or not k.strip() for k in names):
+        raise CodecError("Missing TIA manifest CPU identity")
+    qualified = next((k for k in names if "/" in k), None)
+    software = (qualified or names[0]).rsplit("/", 1)[-1]
+    if qualified:
+        owner = qualified.rsplit("/", 1)[0]
+        if station and station.casefold() != owner.casefold():
+            raise CodecError("TIA manifest CPU and station differ")
+        station = owner
+    elif station and station.casefold() != software.casefold():
+        qualified = station + "/" + software
+    aliases = {software.casefold(), (qualified or software).casefold()}
+    if station:
+        aliases.add(station.casefold())
+    if any(k.casefold() not in aliases for k in names):
+        raise CodecError("Inconsistent TIA manifest CPU identity")
+    if requested and requested.casefold() not in aliases:
+        if not qualified and "/" in requested and requested.rsplit("/", 1)[1].casefold() == software.casefold():
+            return requested
+        raise CodecError("TIA manifest CPU differs from native PLC")
+    return qualified or software
 
 
 def selection_cpu(selection, manifest=None, cpu=None, explicit_tags=None):
     tree = selection.tree
     plc = (manifest or {}).get("plc") or {}
-    names = {str(plc[k]).casefold() for k in ("device_name", "app_name", "name", "software_name") if plc.get(k)}
-    names.update(n.rsplit("/", 1)[1] for n in tuple(names) if "/" in n)
-    requested = cpu or selection.provenance.get("native_plc")
-    if not requested and names:
-        candidates = [m for m in plc_roots(tree) if m.type_name.casefold() in names]
-        if len(candidates) == 1:
-            requested = candidates[0].type_name
+    pinned = selection.provenance.get("native_plc")
+    requested = manifest_cpu_selector(plc, cpu or pinned)
+    # A single bare tree member could match two different station keys.
+    # Compare the independent keys before either is reduced to that member.
+    if pinned and "/" in pinned and requested and "/" in requested and pinned.casefold() != requested.casefold():
+        raise CodecError("TIA manifest CPU differs from pinned native station")
     if not requested and explicit_tags:
         catalog = _tree_paths(tree)[0]
         candidates = [m for m in plc_roots(tree) if all(t in catalog and catalog[t][0] == m.name for t in explicit_tags)]
         if len(candidates) == 1:
             requested = candidates[0].type_name
     member = select_root(tree, requested)
-    if names and member.type_name.casefold() not in names:
+    if pinned and select_root(tree, pinned).type_name != member.type_name:
         raise CodecError("TIA manifest CPU differs from native PLC")
     return member.type_name
 
 
-def project_list_for(driver, tree):
+@dataclass(frozen=True)
+class _CpuRename:
+    old_cpu: str
+    new_cpu: str
+
+
+def _cpu_shapes(tree):
+    """Hash each rooted declaration graph, excluding display aliases and comments."""
+    import json
+    table, digests, visiting = tree.by_name(), {}, set()
+
+    def node(name):
+        if not name:
+            return None
+        if name in visiting or name not in table:
+            raise CodecError("Invalid CPU rename type graph")
+        if name not in digests:
+            visiting.add(name)
+            t = table[name]
+            members = [(m.name, m.auxiliary, node(m.type_name)) for m in t.members]
+            shape = (t.kind, t.type_code, t.name if t.kind == 0 else None, t.byte_size,
+                     t.access, t.dimensions, node(t.element_type), members)
+            digests[name] = sha256(json.dumps(shape, separators=(",", ":")).encode()).hexdigest()
+            visiting.remove(name)
+        return digests[name]
+
+    return {m.type_name: node(m.type_name) for m in plc_roots(tree)}
+
+
+def _cpu_witness(cache, name, shape):
+    return sha256(sha256(cache).digest() + pack_utf8_len32(name) + bytes.fromhex(shape)).hexdigest()
+
+
+def cpu_identity(cache, tree, cpu):
+    """Approval token for one named CPU in one independently decoded cache."""
+    return _cpu_witness(cache, cpu, _cpu_shapes(tree)[cpu])
+
+
+def checked_cpu_rename(driver, cache, approval, tree=None):
+    """Authorize a named pair only when the two independent snapshots corroborate it."""
+    if approval is None:
+        return None
+    if (not isinstance(approval, dict) or tree is None or not all(
+            isinstance(approval.get(key), str) and approval[key].strip()
+            for key in ("old_cpu", "new_cpu", "old_identity", "new_identity"))
+            or not driver.cache.startswith(AGLINK_HEADER) or not cache.startswith(AGLINK_HEADER)
+            or cache == driver.cache
+            or approval.get("old_cache_sha256") != sha256(driver.cache).hexdigest()
+            or approval.get("new_cache_sha256") != sha256(cache).hexdigest()):
+        raise CodecError("S7Plus CPU rename lacks matching cache evidence")
+    old, new = approval["old_cpu"], approval["new_cpu"]
+    prior, next_roots = _cpu_shapes(driver.tree), _cpu_shapes(tree)
+    retained = {key.casefold() for key in prior}
+    candidates = [key for key, shape in next_roots.items()
+                  if key.casefold() not in retained and shape == prior.get(old)]
+    if (old not in prior or candidates != [new]
+            or old.casefold() in {key.casefold() for key in next_roots}
+            or not driver.tree.by_name()[old].members
+            or approval["old_identity"] != _cpu_witness(driver.cache, old, prior[old])
+            or approval["new_identity"] != _cpu_witness(cache, new, next_roots[new])):
+        raise CodecError("S7Plus CPU rename lacks unique matching root identity and structure")
+    return _CpuRename(old, new)
+
+
+def project_list_for(driver, tree, *, rename=None):
     """Preserve saved spelling, flags and order, including a valid blank singleton."""
     roots = plc_roots(tree)
     available = {r.type_name.casefold(): r for r in roots}
@@ -388,13 +509,26 @@ def project_list_for(driver, tree):
     # An explicitly renamed CPU inherits the original TLV position and flag bits.
     prior = {m.type_name.casefold(): m.name for m in plc_roots(driver.tree)}
     aliases = {r.name: r.type_name for r in roots}
+    for key in prior.keys() - available.keys():
+        replacement = aliases.get(prior[key])
+        if (not replacement or replacement.casefold() in prior or
+                (not isinstance(rename, _CpuRename) or rename.old_cpu.casefold() != key
+                 or rename.new_cpu != replacement)):
+            raise CodecError("Missing or unauthorized S7Plus project root")
     result = []
     for p in old:
+        if not p.name and len(old) == len(prior) == 1:
+            # The blank singleton still owns its flag bits on expansion.
+            p = SymbolProject(plc_roots(driver.tree)[0].type_name, p.flags)
         if p.name.casefold() in available:
             result.append(p)
         elif prior.get(p.name.casefold()) in aliases:
             result.append(SymbolProject(aliases[prior[p.name.casefold()]], p.flags))
+        elif p.name or prior:
+            raise CodecError("S7Plus project list contains an unmatched PLC root")
     retained = {p.name.casefold() for p in result}
+    if len(retained) != len(result):
+        raise CodecError("S7Plus project list contains duplicate PLC roots")
     result.extend(SymbolProject(r.type_name, 1) for key, r in available.items() if key not in retained)
     return tuple(result)
 
@@ -407,10 +541,14 @@ def apply_saved_aliases(driver, tree, cpu, *, allow_rename=False):
     missing = [m for m in prior if m.type_name.casefold() not in incoming]
     renamed = None
     if missing:
-        if len(missing) != 1 or not allow_rename or any(
+        # A CPU selector is never a migration grant, even for a singleton.
+        approved = allow_rename == _CpuRename(missing[0].type_name, target.type_name)
+        if len(missing) != 1 or not approved or any(
                 m.type_name.casefold() == target.type_name.casefold() for m in prior):
-            raise CodecError("S7Plus cache is missing an existing PLC root")
+            raise CodecError("S7Plus cache is missing an existing PLC root or authorized CPU rename")
         renamed = missing[0]
+    elif isinstance(allow_rename, _CpuRename):
+        raise CodecError("S7Plus CPU rename does not match the current roots")
     moves = {}
     for old in prior:
         new = target if old is renamed else incoming[old.type_name.casefold()]
@@ -421,11 +559,17 @@ def apply_saved_aliases(driver, tree, cpu, *, allow_rename=False):
     return moves
 
 
-def selected_catalog(selection, tree, cpu, moves):
-    from pro_s7plus_payload import project_path
+def root_catalog(tree, cpu):
+    """Use the same exact root and full-tree collision checks in both probe and plan."""
     root = select_root(tree, cpu)
     paths, placeholders = _tree_paths(tree)
     available = {path: parts for path, parts in paths.items() if parts[0] == root.name}
+    return available, placeholders, paths
+
+
+def selected_catalog(selection, tree, cpu, moves):
+    from pro_s7plus_payload import project_path
+    available, placeholders, paths = root_catalog(tree, cpu)
     rows = []
     for row in selection.channels:
         path = project_path(row.path, moves)
@@ -496,9 +640,19 @@ class WndDeviceArchive:
     root_count: int = 0
 
     def select(self, name=None, *, selector=None):
+        def matches(path, pos):
+            if selector is None:
+                return True
+            if not isinstance(selector, (list, tuple)) or not selector:
+                return False
+            if all(type(i) is int for i in selector):
+                return tuple(selector) == pos
+            return (all(isinstance(part, str) and part for part in selector)
+                    and tuple(part.casefold() for part in selector) == tuple(part.casefold() for part in path))
+
         candidates = [dev for _, _, path, pos, dev in self.spans if
                       (not name or name.casefold() in (path[-1].casefold(), "/".join(path).casefold()))
-                      and (selector is None or selector == pos or selector == path)]
+                      and matches(path, pos)]
         if len(candidates) != 1:
             raise CodecError("selected WndDevice row contains no S7Plus device" if not candidates
                              else "Select a unique S7Plus device by full path or sibling indices")
@@ -624,10 +778,12 @@ def checked_objdata(raw: bytes, *, project_family: str = "Stu"):
 def _unique_channels(device: S7PlusDevice) -> dict[str, DeviceChannel]:
     paths = {}
     indices = set()
+    folded = set()
     for record in device.channels:
         path = record.plc_tag.value
-        if not path or path in paths or record.ch_index < 0 or record.ch_index in indices:
+        if not path or path.casefold() in folded or record.ch_index < 0 or record.ch_index in indices:
             raise CodecError(f"duplicate or invalid existing S7Plus channel/index: {path!r}")
+        folded.add(path.casefold())
         paths[path] = record
         indices.add(record.ch_index)
     return paths
@@ -639,11 +795,13 @@ def _audit_bindings(device: S7PlusDevice, objects) -> int:
     for channel in device.channels:
         alias = channel.hmi_name.value
         if not alias:
+            if (channel.obj_id, channel.bound_flag) not in ((0, 0), (0xffffffff, -1)):
+                raise CodecError("S7Plus unnamed binding has an active object ID")
             continue
         target = names.get(alias.casefold())
         if target is None or target.kind != channel.obj_kind:
             raise CodecError(f"existing S7Plus channel binding {alias!r} missing or has a different kind")
-        if channel.bound_flag and channel.obj_id != target.id:
+        if (channel.obj_id, channel.bound_flag) not in ((0, 0), (target.id, -1)):
             raise CodecError(f"existing S7Plus channel binding {alias!r} has a different object ID")
         matched += 1
     return matched
@@ -766,6 +924,7 @@ def _index_manifest(manifest: dict | None) -> tuple[dict, dict]:
         return tables, blocks
     if manifest.get("schema") != "mcgs-plc-tags/v1" or manifest.get("driver_family") != "siemens-s7plus":
         raise CodecError("unsupported or wrong-driver PLC tag manifest")
+    spellings, containers, folder_keys = {}, {}, set()
     for row in manifest["tags"]:
         scope = str(row.get("container_kind", "")).casefold()
         parts = _symbol_parts(row.get("symbol_parts", ()), native=False)
@@ -776,12 +935,34 @@ def _index_manifest(manifest: dict | None) -> tuple[dict, dict]:
             key = (*_symbol_parts([table], native=False), *parts) if table else None
             index = tables
         elif scope in ("global_db", "instance_db", "array_db"):
+            if row.get("gvl") and row["gvl"] != parts[0]:
+                raise CodecError("S7Plus DB identity differs from the manifest symbol")
             key = parts
             index = blocks
         else:
             continue
         if key is not None:
+            # Only independently identified folders / software units may
+            # precede a container. A structure member is never such evidence.
+            folders = row.get("folder_path", ())
+            unit = row.get("unit_name")
+            if (not isinstance(folders, (list, tuple))
+                    or any(not isinstance(p, str) or not p for p in folders)
+                    or unit is not None and not isinstance(unit, str)):
+                raise CodecError("invalid manifest folder or software unit")
+            prefix = (*((unit,) if unit else ()), *folders)
+            key = (*prefix, *key)
+            folded = (index is blocks, *(p.casefold() if isinstance(p, str) else p for p in key))
+            if spellings.setdefault(folded, key) != key:
+                raise CodecError("ambiguous case-insensitive S7Plus manifest path")
+            boundary = len(prefix) + 2
+            identity = (key[:boundary - 1], scope, row.get("db_number"), unit)
+            if containers.setdefault(folded[:boundary], identity) != identity:
+                raise CodecError("ambiguous S7Plus PLC container identity")
+            folder_keys.update(folded[:i] for i in range(2, boundary))
             index.setdefault(key, []).append(row)
+    if not folder_keys.isdisjoint(containers):
+        raise CodecError("S7Plus manifest identifies a container as a folder")
     return tables, blocks
 
 
@@ -790,12 +971,54 @@ def _match_manifest(parts, tables: dict, blocks: dict):
     if group.casefold() not in ("tags", "blocks"):
         return []
     index = tables if group.casefold() == "tags" else blocks
-    # Folder names are not PLC symbol components. Resolve only a unique suffix
-    # that starts with the exact manifest table or DB identifier.
-    found = []
-    for start in range(len(rest) - 1):
-        found.extend(index.get(_symbol_parts(rest[start:], native=True), []))
-    return found
+    return index.get(_symbol_parts(rest, native=True), [])
+
+
+def _permissions(record):
+    flags = dict(record.get("external_flags") or {})
+    # A leaf-level True cannot override a denied or unknown ancestor.
+    for key, chain in (record.get("external_flag_evidence") or {}).items():
+        if not chain:
+            continue
+        values = [value for _, value in chain]
+        if any(value is False for value in values):
+            flags[key] = False
+        elif flags.get(key) is True and not all(value is True for value in values):
+            flags[key] = None
+    return flags
+
+
+def manifest_cache_bound(manifest, cache, provenance):
+    """A matching path alone cannot transfer TIA permissions to a different cache."""
+    if not cache or not cache.startswith(AGLINK_HEADER) or len(cache) == len(AGLINK_HEADER):
+        raise CodecError("Missing replacement cache for S7Plus manifest")
+    actual = sha256(cache).hexdigest()
+    proof = manifest.get("provenance") or {}
+    evidence = provenance or {}
+    if evidence.get("cache_sha256", actual) != actual or proof.get("aglink_cache_sha256", actual) != actual:
+        raise CodecError("S7Plus manifest and replacement cache hash differ")
+    if "aglink_cache_sha256" in proof:
+        return True
+    if not (proof.get("snapshot_files_sha256") or proof.get("tia_snapshot_files_sha256")):
+        return False
+    # prepare_selection validated the receipt. Recheck its entire staged
+    # snapshot and the selected bytes, including on replay of a projection.
+    from native_tool import s7plus_snapshot_matches
+    snapshot = evidence.get("staged_project_pre_post_sha256")
+    if (snapshot and evidence.get("cache_sha256") == actual
+            and all(re.fullmatch("[0-9a-f]{64}", evidence.get(key) or "")
+                    for key in ("cache_receipt_sha256", "cache_source_sha256"))
+            and s7plus_snapshot_matches(manifest, snapshot, source_sha256=evidence["cache_source_sha256"])):
+        return True
+    raise CodecError("S7Plus manifest needs a matching cache hash or verified snapshot")
+
+
+def _tia_writable(record, flags):
+    return (flags.get("ExternalAccessible") is True and flags.get("ExternalWritable") is True
+            and flags.get("ExternalVisible") is not False and record.get("is_input") is not True
+            and str(record.get("address_area") or "").upper() not in ("I", "E")
+            and not any(re.fullmatch(r"%?[IE][XBWDL]?\d*(?:\.\d+)?(?::P)?", (record.get(k) or "").strip(), re.I)
+                        for k in ("logical_address", "root_logical_address")))
 
 
 def manifest_selection(records, available):
@@ -805,11 +1028,14 @@ def manifest_selection(records, available):
                              "tags": records})
     resolved = {}
     for path, parts in available.items():
-        for item in _match_manifest(parts, *index):
+        matches = _match_manifest(parts, *index)
+        if len(matches) > 1:
+            raise CodecError(f"Missing or ambiguous native S7Plus symbol for {path!r}")
+        for item in matches:
             resolved.setdefault(id(item), []).append(path)
     seen = set()
     for item in records:
-        flags = item.get("external_flags") or {}
+        flags = _permissions(item)
         if flags.get("ExternalAccessible") is False or flags.get("ExternalVisible") is False:
             continue
         matches = resolved.get(id(item), [])
@@ -851,6 +1077,11 @@ def _select_channels(selection, trees, manifest, include_udts, explicit_tags, pr
                      direction_policy):
     available, placeholders = trees
     tables, blocks = _index_manifest(manifest)
+    bound = False
+    if manifest is not None:
+        from plc_export_tia_tags import require_writable_manifest
+        require_writable_manifest(manifest)
+        bound = manifest_cache_bound(manifest, selection.cache, selection.provenance)
     catalog = {}
     for row in selection.channels:
         if row.path in catalog or row.path not in available:
@@ -887,7 +1118,7 @@ def _select_channels(selection, trees, manifest, include_udts, explicit_tags, pr
             excluded[path] = "filter_not_selected"
             continue
         matching = _match_manifest(parts, tables, blocks)
-        permissions = [record.get("external_flags") or {} for record in matching]
+        permissions = [_permissions(record) for record in matching]
         if any(
             flags.get("ExternalAccessible") is False or flags.get("ExternalVisible") is False
             for flags in permissions
@@ -907,21 +1138,15 @@ def _select_channels(selection, trees, manifest, include_udts, explicit_tags, pr
                 io[path] = address
         else:
             inconclusive["without_manifest_match"] += 1
-        # Native DTO direction matches G2 cold open. The TIA policy further
-        # narrows writes independently of the accessibility checks above.
-        access = row.access if direction_policy == "native" or row.access == 1 else 0
-        if direction_policy == "tia" and len(matching) == 1:
-            source = matching[0]
-            flags = permissions[0]
-            address = source.get("logical_address")
-            is_input = source.get("is_input") is True or (
-                isinstance(address, str) and address.upper().startswith(("%I", "%E"))
-            )
-            if row.access == 1 and (flags.get("ExternalWritable") is False or is_input):
+        # Native direction can narrow a TIA grant, never override a missing one.
+        # A standalone DTO import without a TIA manifest has only the DTO as authority.
+        access = row.access
+        if (manifest is not None or direction_policy == "tia") and not (
+                bound and len(matching) == 1 and _tia_writable(matching[0], permissions[0])):
+            if row.access == 1:
                 excluded[path] = "manifest_access_denied"
                 continue
-            if flags.get("ExternalAccessible") is True and flags.get("ExternalWritable") is True and not is_input:
-                access = row.access
+            access = 0
         selected.append((row, group, access))
 
     if explicit_tags is not None:
@@ -935,6 +1160,9 @@ def _select_channels(selection, trees, manifest, include_udts, explicit_tags, pr
 def _tree_paths(tree: SymbolTree) -> tuple[dict, set]:
     available = {}
     placeholders = set()
+    for node in tree.types:
+        if len({m.name.casefold() for m in node.members}) != len(node.members):
+            raise CodecError(f"duplicate tree path or case collision in {node.name!r}")
     for parts, typ, _ in tree.iter_members():
         if len(parts) < 2:
             raise CodecError("unrecognized S7Plus root/group path")
@@ -962,6 +1190,7 @@ def plan_s7plus_sync(
     explicit_tags: list[str] | None = None, prefixes: list[str] | None = None,
     globs: list[str] | None = None, regexes: list[str] | None = None, direction_policy: str = "tia",
     project_family: str = "Stu", selector=None, cpu=None, reuse_existing_obj=False, var_prefix="",
+    approved_cpu_rename=None, rebindings=None, renamed_od=None,
 ) -> dict:
     """Build a reversible, additive WndDevice and System/ObjData update."""
     if direction_policy not in ("tia", "native"):
@@ -970,10 +1199,13 @@ def plan_s7plus_sync(
     if project_family == "Pro":
         before.select(selector=selector)
         return before.plan_sync(od_raw=od_raw, selection=selection, manifest=manifest,
+                                approved_cpu_rename=approved_cpu_rename,
                                 include_udts=include_udts, explicit_tags=explicit_tags,
                                 prefixes=prefixes, globs=globs, regexes=regexes,
                                 direction_policy=direction_policy, cpu=cpu, reuse_existing_obj=reuse_existing_obj,
-                                var_prefix=var_prefix)
+                                var_prefix=var_prefix, rebindings=rebindings, renamed_od=renamed_od)
+    if rebindings or renamed_od is not None:
+        raise CodecError("Stu ADD cannot rebind channels or replace existing ObjData")
     original = before.select(selector=selector).device
     if original is None:
         raise CodecError("selected WndDevice row contains no S7Plus device")
@@ -986,8 +1218,8 @@ def plan_s7plus_sync(
 
     # Reparse independently rather than trusting constructed model objects.
     replacement_tree = SymbolTree.parse(selection.tree.encode())
-    moves = apply_saved_aliases(original.driver, replacement_tree, requested,
-                                allow_rename=bool(cpu or manifest or selection.provenance.get("native_plc")))
+    rename = checked_cpu_rename(original.driver, selection.cache, approved_cpu_rename, replacement_tree)
+    moves = apply_saved_aliases(original.driver, replacement_tree, requested, allow_rename=rename)
     selection, (available, placeholders) = selected_catalog(selection, replacement_tree, requested, moves)
     if explicit_tags is not None and moves:
         from pro_s7plus_payload import project_path
@@ -998,26 +1230,31 @@ def plan_s7plus_sync(
     )
     channel_facts = {channel.path: channel for channel in selection.channels}
     alias = select_root(replacement_tree, requested).name
-    def signatures(tree):
-        return {".".join(parts): (parts[0], typ.name, typ.type_code, typ.byte_size, typ.access)
-                for parts, typ, _ in tree.iter_members() if typ is not None}
-    saved = signatures(original.driver.tree)
-    updated = signatures(replacement_tree)
-    retired = set()
+
+    saved = original.driver.tree.bound_signatures(previous_channels) if previous_channels else {}
+    updated = replacement_tree.bound_signatures(previous_channels) if previous_channels else {}
+    retired = sorted(previous_channels.keys() - updated.keys())
+    if retired:
+        raise CodecError(f"Stu ADD cannot remove existing channels; retired_channels={retired!r}")
+    # Explicit ADD filters must not hide revocations or an incompatible DTO.
+    existing_exclusions = excluded
+    if previous_channels and manifest:
+        _, existing_exclusions, _, _, _ = _select_channels(
+            selection, (available, placeholders), manifest, True, None, [], [], [], direction_policy,
+        )
     for path, channel in previous_channels.items():
         if path not in saved:
             raise CodecError(f"existing S7Plus channel is absent from saved tree: {path!r}")
-        if saved[path][0] != alias:
-            if updated.get(path) != saved[path]:
-                raise CodecError(f"replacement would invalidate a peer PLC binding: {path!r}")
-            continue
-        if path not in available:
-            retired.add(path)
+        if updated[path] != saved[path]:
+            raise CodecError(f"replacement would invalidate an existing PLC binding: {path!r}")
+        if saved[path][0][0] != alias:
             continue
         native = channel_facts.get(path)
-        if native is None or native.kind != channel.obj_kind:
+        if (native is None or native.kind != channel.obj_kind
+                or native.is_array_element != channel.is_array_elem
+                or native.access not in (2, channel.rw_dir)):
             raise CodecError(f"replacement S7Plus cache would break existing channel {path!r}")
-        if path in excluded and excluded[path] == "manifest_access_denied":
+        if existing_exclusions.get(path) in ("manifest_access_denied", "manifest_kind_conflict"):
             raise CodecError(f"replacement S7Plus manifest denies existing channel {path!r}; edit authorization required")
 
     proposed = checked_archive(wd_raw).select(selector=selector)
@@ -1062,31 +1299,36 @@ def plan_s7plus_sync(
         next_index += 1
         next_id += int(prior is None)
 
-    kept = tuple(ch for ch in original.channels if ch.plc_tag.value not in retired)
+    kept = original.channels
     device.channels = (*kept, *new_channels)
-    device.driver.project_list = project_list_for(original.driver, replacement_tree)
+    device.driver.project_list = project_list_for(original.driver, replacement_tree, rename=rename)
     device.driver.cache = selection.cache
     device.driver.tree = replacement_tree
     new_wd_raw = proposed.encode()
     new_od_raw = serialize_objdata_blob(od_raw, version, [*old_objects, *new_objects])
     after = checked_archive(new_wd_raw).select(selector=selector)
     after_version, after_objects = checked_objdata(new_od_raw)
+    _unique_channels(after.device)
     _audit_bindings(after.device, after_objects)
     after_stats = after.statistics()
-    if _protected(after) != protected:
+    if _protected(after) != protected or before._identity() != after._identity():
         raise CodecError("S7Plus non-target device/network/archive metadata changed")
-    if after.device.driver.project_list != device.driver.project_list:
-        raise CodecError("S7Plus project list changed during reassembly")
+    if (after.device.driver.project_list != device.driver.project_list
+            or after.device.driver.cache != selection.cache
+            or after.device.driver.tree.encode() != replacement_tree.encode()):
+        raise CodecError("S7Plus project list, cache or tree changed during reassembly")
     channel_prefix = after.device.channels[:len(kept)]
     if [item.encode() for item in channel_prefix] != [item.encode() for item in kept]:
         raise CodecError("existing S7Plus channels or bindings changed")
-    if [item.encode() for item in after_objects[:len(old_objects)]] != [item.encode() for item in old_objects]:
+    if (after_version != version or len(after_objects) != len(old_objects) + len(new_objects)
+            or [item.encode() for item in after_objects[:len(old_objects)]] != [item.encode() for item in old_objects]):
         raise CodecError("existing ObjData records changed")
     records = {item.id: item for item in after_objects}
     for report, channel in zip(added, after.device.channels[len(kept):], strict=True):
         record = records[report["id"]]
         if (channel.plc_tag.value != report["path"] or channel.hmi_name.value != record.name.value
-                or channel.obj_kind != record.kind or channel.rw_dir != report['access']
+                or channel.ch_index != report["ch_index"] or record.name.value != report["name"]
+                or channel.obj_kind != record.kind or record.kind != report["kind"] or channel.rw_dir != report['access']
                 or channel.obj_id or channel.bound_flag
                 or record.id != report["id"] or (not report["reused"] and record.suffix[4] != 1)):
             raise CodecError(f"S7Plus new channel/object readback differs: {report['path']!r}")
@@ -1104,13 +1346,14 @@ def plan_s7plus_sync(
         "new_wd_raw": new_wd_raw,
         "new_od_raw": new_od_raw,
         "driver_name": device.driver_name.value,
+        "device_path": list(before._identity()[0]), "ui_path": device.ui_path.value,
         "device_name": device.name.value, "device_indices": list(before._identity()[1]),
         "bind_mode": "native-import",
         "before_stats": before.statistics(),
         "after_stats": after_stats,
         "before_obj_count": len(old_objects),
         "after_obj_count": len(after_objects),
-        "added_channel_count": len(new_channels), "retired_channels": sorted(retired),
+        "added_channel_count": len(new_channels), "retired_channels": retired,
         "reused_object_count": len(added) - len(new_objects),
         "allocated_object_count": len(new_objects),
         "skipped_existing_count": sum(row.path in previous_channels for row, _, _ in selected),

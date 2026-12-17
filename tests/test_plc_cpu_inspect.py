@@ -81,7 +81,8 @@ class CpuInspectionTests(unittest.TestCase):
         data = dict(ok=True, schema=SCHEMA, command="export", access_mode="attach", raw_root=str(dest),
                     cpu_name="机组 A", exported_count=len(index), reused_count=0,
                     project={"path": str(self.project), "is_modified": False},
-                    capture=dict(saved_revision_stable=True, db_inventory=["DB_工艺"],
+                    capture=dict(saved_revision_stable=True, complete=True, save_state_known=True,
+                                 preview_only=False, db_inventory=["DB_工艺"],
                                  tag_table_inventory=["默认变量表"], udt_inventory=["UDT_温区"]),
                     cache_index=index)
         (dest / "collector_receipt.json").write_text(json.dumps(data), encoding="utf-8")

@@ -10,7 +10,7 @@ import atexit
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from time import perf_counter
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -207,23 +207,40 @@ def _snapshot_names(project):
     return (project.name, *components)
 
 
+def _archive_members(package):
+    files = [(PurePosixPath(item.filename.replace("\\", "/")), item)
+             for item in package.infolist() if not item.is_dir()]
+    projects = [(path, item) for path, item in files if path.suffix in TIA_VERSIONS
+                and not path.suffix.casefold().startswith(".zap")]
+    _check(len(projects) == 1, "归档内未找到唯一的博图工程，请选择已还原的工程。")
+    marker, metadata = projects[0]
+    selected = [(marker.name, metadata)]
+    for path, item in files:
+        if (path.parent.parent == marker.parent and path.parent.name.casefold() == "system"
+                and re.fullmatch(r"PEData[^/:]*\.(?:idx|plf)", path.name, re.I)):
+            selected.append(("System/" + path.name, item))
+    _check(len({name.casefold() for name, _ in selected}) == len(selected), "归档内的博图快照文件重名")
+    return selected
+
+
+def _archive_fingerprints(archive):
+    hashes = {}
+    with zipfile.ZipFile(archive) as package:
+        for name, item in _archive_members(package):
+            with package.open(item) as stream:
+                hashes[name] = file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
 def _archive_project(archive, tracked):
     """Stage only the one project marker and sibling storage files from a ZIP-based ZAP."""
     with zipfile.ZipFile(archive) as package:
-        files = [(PurePosixPath(item.filename.replace("\\", "/")), item)
-                 for item in package.infolist() if not item.is_dir()]
-        projects = [(path, item) for path, item in files if path.suffix in TIA_VERSIONS
-                    and not path.suffix.casefold().startswith(".zap")]
-        _check(len(projects) == 1, "归档内未找到唯一的博图工程，请选择已还原的工程。")
-        marker, metadata = projects[0]
-        staged = archive.with_suffix(marker.suffix.casefold())
-        selected = [(metadata, staged)]
-        for path, item in files:
-            if (path.parent.parent == marker.parent and path.parent.name.casefold() == "system"
-                    and re.fullmatch(r"PEData[\w.-]*\.(?:idx|plf)", path.name, re.I)):
-                selected.append((item, archive.parent / "System" / path.name))
+        selected = _archive_members(package)
+        marker = selected[0][0]
+        staged = archive.with_suffix(Path(marker).suffix.casefold())
         # No member's path or link target controls the extraction directory.
-        for item, target in selected:
+        for name, item in selected:
+            target = staged if name == marker else archive.parent / name
             with package.open(item) as source, target.open("xb") as out:
                 shutil.copyfileobj(source, out)
             tracked[target] = _sha(target)
@@ -297,9 +314,8 @@ def _manifest_key(raw, capture, collections):
     for collection in collections:
         folder = raw / collection
         files[collection + "/"] = folder.is_dir()
-    for path in raw.rglob("*"):
-        if path.suffix.casefold() == ".xml" and path.is_file():
-            files[path.relative_to(raw).as_posix()] = _sha(_local(path))
+    for relative, path in _skill()[0].xml_inputs(raw):
+        files[relative] = _sha(_local(path))
     for name in ("tag_attributes.json", "technology/typed_inventory.json"):
         if os.path.lexists(raw / name):
             files[name] = _sha(_local(raw / name))
@@ -307,29 +323,41 @@ def _manifest_key(raw, capture, collections):
         rel = rel.replace("\\", "/")
         if rel.casefold().endswith(".xml"):
             _check(files.get(rel) == entry["sha256"].lower(), "采集回执与 XML 指纹不一致，请重新扫描")
-    semantic = {k: capture[k] for k in ("cpu_name", "project", "capture", "cache_index")}
+    semantic = {k: capture.get(k) for k in ("cpu_name", "device_name", "plc_name", "qualified_name",
+                                            "access_mode", "project", "capture", "cache_index")}
     return str(raw), sha256(_encoded([semantic, files])).digest()
 
 
 def scan_manifest(raw, capture, *, allow_unsaved=False):
     """Memoize the normalized skill manifest without trusting stale receipts."""
-    from engine.adapters.plc.tia_portal import _validate
+    from engine.adapters.plc.tia_portal import _check_cpu, _validate
 
     _validate(capture, "export", allow_unsaved=allow_unsaved)
+    _check_cpu(capture, None)
     model, rules = _skill()
+    preview = rules.collector_preview(capture)
+    _check(not preview or allow_unsaved, "TIA 采集仅供预览或目录不完整，禁止生成正式清单")
     raw = _local(Path(raw), folder=True)
     key = _manifest_key(raw, capture, model.COLLECTIONS)
     with _MEMORY_LOCK:
-        encoded = _MANIFESTS.get(key)
+        encoded = None if preview else _MANIFESTS.get(key)
     if encoded is not None:
         return json.loads(encoded)
     cpu = capture["cpu_name"]
-    project = dict(capture["project"], device_name=cpu, app_name=cpu)
-    data = model.build_manifest(raw, project=project, capture=capture["capture"])
+    identity = {k: capture[k] for k in ("device_name", "plc_name", "qualified_name") if capture.get(k)}
+    project = dict(capture["project"], app_name=cpu, cpu_name=cpu, **identity)
+    if "device_name" not in capture:
+        project.setdefault("device_name", cpu)
+    status = dict(capture["capture"], access_mode=capture.get("access_mode"), preview_only=preview)
+    if rules.catalog_incomplete(capture, collector=True):
+        status["complete"] = False
+    data = model.build_manifest(raw, project=project, capture=status, index=capture["cache_index"])
+    data["plc"] = dict(name=cpu, **identity)
     result = rules.normalize_manifest(data, tia_plc=cpu)
     _check(key == _manifest_key(raw, capture, model.COLLECTIONS), "解析期间 TIA 导出已变化，请重新扫描")
     encoded = _encoded(result)
-    _remember(_MANIFESTS, key, encoded, 2)
+    if not preview:
+        _remember(_MANIFESTS, key, encoded, 2)
     # Use the same JSON data model on the first call and on cache hits.
     return json.loads(encoded)
 
@@ -469,8 +497,12 @@ def _generate(project, fingerprints, platform, output, *, probe_root=None, job=N
 
     def invoke(source):
         if job is None:
-            return _invoke(exe, digest, vendor, source, cache, work)
-        return _G2_WORKER.request(exe, digest, vendor, staged=source, output=cache)
+            report = _invoke(exe, digest, vendor, source, cache, work)
+        else:
+            report = _G2_WORKER.request(exe, digest, vendor, staged=source, output=cache)
+        code = report.get("returncode", 0)
+        _check("error" not in report and type(code) is int and code == 0, "AGLink 符号生成失败。")
+        return report
 
     with tempfile.TemporaryDirectory(prefix="s7-") as temp:
         work = _local(Path(temp), folder=True)
@@ -488,39 +520,53 @@ def _generate(project, fingerprints, platform, output, *, probe_root=None, job=N
             suffix = staged.suffix
         cache = work / "symbols.aglink"
         mode = "direct_" + suffix[1:]
-        # Reuse the fallback only for identical metadata and the same driver build.
+        # Bind the preference to all input bytes, including ZAP and extracted components.
         supports_alias = int(re.search(r"[0-9]+", suffix).group()) >= 21
-        alias_key = project, tracked[staged], vendor, digest
+        snapshot = tuple(sorted((p.relative_to(folder).as_posix(), h) for p, h in tracked.items()))
+        alias_key = project, snapshot, vendor, digest, tuple(sorted(components.items()))
+
+        def staged_unchanged():
+            return (all(folder / key in tracked for key in _snapshot_names(staged))
+                    and all(_sha(_local(path)) == expected for path, expected in tracked.items()))
+
         with _MEMORY_LOCK:
             use_alias = supports_alias and alias_key in _AP20_ALIASES
         try:
             if not use_alias:
                 report = invoke(staged)
                 use_alias = (supports_alias and report.get("load") == "0xFFFA0075"
-                             and not os.path.lexists(cache))
+                             and report.get("root_nonnull") is False
+                             and report.get("output_exists", False) is False
+                             and not any(key in report for key in ("children", "save", "free",
+                                                                   "cache_sha256", "tree_sha256"))
+                             and not os.path.lexists(cache) and not os.path.lexists(str(cache) + ".tree"))
             if use_alias:
                 alias = staged.with_suffix(".ap20")
-                shutil.copyfile(_local(staged), alias)
+                _check(not os.path.lexists(alias), "隔离 AP20 别名已存在，拒绝覆盖")
+                with _local(staged).open("rb") as source, alias.open("xb") as destination:
+                    shutil.copyfileobj(source, destination)
                 tracked[alias] = tracked[staged]
-                _check(all(_sha(_local(p)) == v for p, v in tracked.items()), "隔离 AP20 别名与工程快照不符")
+                _check(staged_unchanged(), "隔离 AP20 别名与工程快照不符")
                 report = invoke(alias)
                 mode = "alias_ap20"
-            _check(report.get("load") == "0x00000000" and type(report.get("children")) is int
-                   and report["children"] > 0 and all(type(report.get(k)) is int and report[k] == 0
-                                                      for k in ("save", "free")),
+            _check(report.get("load") == "0x00000000" and report.get("root_nonnull") is True
+                   and type(report.get("children")) is int and 0 < report["children"] <= 0xFFFFFFFF
+                   and all(type(report.get(k)) is int and report[k] == 0 for k in ("save", "free")),
                    "AGLink 加载、保存或释放符号的原厂回执校验失败。")
         finally:
-            _check(all(_sha(_local(p)) == v for p, v in tracked.items()) and _fingerprints(project) == fingerprints,
+            _check(staged_unchanged() and _fingerprints(project) == fingerprints,
                    "生成 AGLink 期间工程或隔离副本摘要已变化，请重新扫描。")
         with _local(cache).open("rb") as stream:
             _check(stream.read(len(_AGLINK)) == _AGLINK and stream.read(1), "AGLink 缓存格式无效")
-        with cache.open("rb") as source, output.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
-        _check(_sha(output) == _sha(cache), "AGLink 暂存摘要不一致")
+        cache_hash = _sha(cache)
         if job is not None:
             tree = _local(Path(str(cache) + ".tree")).read_bytes()
-            _check(sha256(tree).hexdigest() == report["tree_sha256"] and _sha(output) == report["cache_sha256"],
+            _check(sha256(tree).hexdigest() == report.get("tree_sha256") and cache_hash == report.get("cache_sha256"),
                    "原生树与 AGLink 输出指纹不符")
+        with cache.open("rb") as source, output.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+        _check(_sha(output) == cache_hash, "AGLink 暂存摘要不一致")
+        if job is not None:
             job.update(report=report, tree=tree)
         if use_alias:
             _remember(_AP20_ALIASES, alias_key, True, 16)
@@ -592,8 +638,9 @@ def _decode_mapping(manifest_bytes, payload, paths):
     if payload is None:
         result = _match_catalog(codec, json.loads(paths), manifest)
     else:
-        tree = _decode_tree(codec, payload, manifest["plc"]["name"])
-        result = {symbol: path for path, symbol in _native_paths(codec, tree, manifest).items()}
+        cpu = codec.manifest_cpu_selector(manifest["plc"])
+        tree = _decode_tree(codec, payload, cpu)
+        result = {symbol: path for path, symbol in _native_paths(codec, tree, manifest, cpu).items()}
     return json.dumps(result, ensure_ascii=False).encode("utf-8")
 
 
@@ -689,6 +736,9 @@ def _attest(current, fingerprints, cache, mode, components=None):
                           digest for name, digest in components.items() if name.casefold() == "aglink40.dll"),
                       driver_files_sha256=components, aglink_mode=mode)
     provenance[snapshot_key(project)] = fingerprints
+    if project.suffix.casefold().startswith(".zap") and zipfile.is_zipfile(project):
+        provenance["zap_project_files_sha256"] = _archive_fingerprints(project)
+        _check(_sha(project) == fingerprints[project.name], "核对归档内容期间工程已变化，请重新扫描")
     result = dict(current, provenance=provenance)
     result.pop("manifest_sha256")
     return rules.normalize_manifest(result, tia_plc=current["plc"]["name"])
@@ -723,7 +773,7 @@ def _cached_paths(platform, manifest, cache, *, reuse_only=False, tree=None):
     digest = manifest["provenance"]["aglink_cache_sha256"]
     _check(_sha(_local(cache)) == digest, "原生路径所用 AGLink 缓存指纹已变化")
     key = dict(manifest_sha256=manifest["manifest_sha256"], aglink_cache_sha256=digest,
-               hmi_platform=platform)
+               hmi_platform=platform, cpu_key_version=2)
     folder = _private(cache.parent.resolve(), sha256(_encoded(key)).hexdigest(), folder=True)
     target = folder / "native_paths.json"
     if not folder.exists():
@@ -799,13 +849,27 @@ def prefetch_s7(binding, work_root, fingerprints):
     return result
 
 
+def pin_capture_cpu(binding, raw_root):
+    """Pin the controller even when explicit evidence bypasses cache generation."""
+    from engine.adapters.plc.tia_portal import _check_cpu
+    cpu = binding.plc_cpu
+    if raw_root and (receipt := Path(raw_root) / "collector_receipt.json").is_file():
+        cpu = _check_cpu(json.loads(receipt.read_bytes()), cpu)
+    return binding if cpu == binding.plc_cpu else replace(binding, plc_cpu=cpu)
+
+
 def prepare_s7(binding: BindingConfig, raw_root, work_root, *, reuse_only=False, prefetched=None) -> BindingConfig:
     """Pin one exact saved TIA scan for either Stu or Pro. Preserve detached evidence."""
     if binding.plc_platform != "tia_portal" or binding.hmi_driver not in ("auto", "siemens_s7plus"):
         return binding
     opts = dict(binding.hmi_options)
     if opts.get("tia_tags_manifest") and (opts.get("cache_receipt") or opts.get("aglink_cache")):
-        return binding
+        if not raw_root:
+            return binding
+        from .stu_bindings import scoped_cpu
+        binding = pin_capture_cpu(binding, raw_root)
+        declared = _skill()[1].load_manifest(opts["tia_tags_manifest"], tia_plc=binding.plc_cpu)
+        return replace(binding, plc_cpu=scoped_cpu(binding.plc_cpu, declared["plc"]))
     _check(not any(opts.get(k) for k in ("tia_tags_manifest", "cache_receipt", "aglink_cache")),
            "S7Plus 手工证据不完整，请清空后自动生成或提供同源清单与缓存")
     project = _local(Path(binding.plc_project_path)).resolve(strict=True)
@@ -813,6 +877,9 @@ def prepare_s7(binding: BindingConfig, raw_root, work_root, *, reuse_only=False,
     raw = _local(Path(raw_root), folder=True)
     _local(raw / "collector_receipt.json")
     current = _manifest(binding, raw)
+    from engine.adapters.plc.tia_portal import _check_cpu
+    _skill()[1].require_writable_manifest(current)
+    selector = _check_cpu(dict(current["plc"], cpu_name=current["plc"]["name"]), binding.plc_cpu)
     origin = current["project"]
     check_tia_version(project, origin, require_major=True)
     _check(_local(Path(origin["path"])) == project, "TIA 清单与绑定工程不符，请重新扫描")
@@ -860,4 +927,6 @@ def prepare_s7(binding: BindingConfig, raw_root, work_root, *, reuse_only=False,
         paths, path_file = _cached_paths(binding.hmi_platform, data, cache, reuse_only=reuse_only, tree=tree)
     opts.update(tia_tags_manifest=str(manifest), aglink_cache=str(cache),
                 native_paths=paths, native_paths_file=str(path_file))
-    return replace(binding, plc_cpu=current["plc"]["name"], hmi_options=opts)
+    if "/" in (binding.plc_cpu or ""):
+        selector = binding.plc_cpu
+    return replace(binding, plc_cpu=selector, hmi_options=opts)

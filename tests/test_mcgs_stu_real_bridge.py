@@ -246,7 +246,8 @@ class StuPlanningTests(unittest.TestCase):
                               for s in self.symbols])
         items = [DiffItem(canonical_key="tia::" + s, symbolic_path=s, hmi_var_name="设备0_PLC_Blocks_" + s.replace(".", "_"),
                           new_tag=CanonicalTagIR(canonical_key="tia::" + s, symbolic_path=s,
-                                                 access="RW", mcgs_kind=1, container_kind="global_db"))
+                                                 access="RW", mcgs_kind=1, container_kind="global_db",
+                                                 external_accessible=True, external_writable=True))
                  for s in self.symbols]
         with patch.object(StuBridge, "from_binding", return_value=bridge), \
                 patch.object(real, "_manifest", return_value=manifest), patch.object(real, "_verify_stu_project"):
@@ -266,13 +267,20 @@ class StuPlanningTests(unittest.TestCase):
         issue = dict(reason="new_tree_would_orphan_channel", tag=path, var_name="已撤销")
         conflict.plan = dict(status="plan_conflicts", naming_conflicts=[issue], unsupported_types=[],
             write_attempted=False, aglink_loaded=True, channels_before_count=1, selected_count=2,
+            read_only=True, saved=False, tree_published=False, native_result_may_be_partial=False,
+            operation_phase="build_channel_plan", apply_available=False, replacement_apply_available=True,
+            publish_disposition="prepared", publish_detached_released=True,
+            persisted_project_key="G2_PLC_1", live_project_key="G2_PLC_1", selected_project_keys=["G2_PLC_1"],
             root_aliases={"G2_PLC_1": "PLC"}, cache_sha256=real._sha(self.cache),
             planned_channels_added=2, planned_variables_created=2,
-            channels=[dict(t, native_type=1, existing_channel=False, create_variable=True) for t in self.tags])
+            channels=[dict(t, native_type=1, project_key="G2_PLC_1", existing_channel=False, create_variable=True)
+                      for t in self.tags])
         bridge.online.side_effect = conflict
         retiring = [(path, "已撤销", 17, 1, 2)]
         with patch("engine.adapters.hmi.s7_cache.match_catalog", return_value=dict(zip((r["tag"] for r in self.tags), self.symbols))):
             self.assertTrue(self._execute(bridge, retiring=retiring)[2]["requires_replan"])
+            with patch.dict(conflict.plan, persisted_project_key=None), self.assertRaisesRegex(ValueError, "工程键"):
+                self._execute(bridge, retiring=retiring)
             for wrong in ([], [(path, "已撤销", 18, 1, 2)]):
                 with self.assertRaises(real.StuPlanConflict):
                     self._execute(bridge, retiring=wrong)
@@ -471,7 +479,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
             self.assertEqual(real._sha(backups[0]["backup_path"]), self.sha)
             self.assertEqual(real._sha(backups[0]["bak_path"]), real._sha(self.bak))
             candidate.write_bytes(b"controlled after")
-        info = dict(direction_policy=binding.s7plus_direction_policy, preflight_passed=True,
+        info = dict(direction_policy=binding.s7plus_direction_policy, preflight_passed=True, retired_channels=[],
                     committed=not dry_run, table_count=11, proofs=dict.fromkeys(real.PROOFS, True),
                     allocations=[dict(path=self.native, name="设备0_PLC1_Tags_表_T", id=42, kind=1, access=2)],
                     source_sha256=sha, independent_readback=not dry_run, changes=list(self.delta),
@@ -683,12 +691,44 @@ class StuOfflineBridgeTests(unittest.TestCase):
         self.assertEqual(execution.receipt["project_sha256"], real._sha(self.target))
         bridge.project_save.assert_not_called()
 
+    @staticmethod
+    def saved_empty_catalog(binding, *, device_dirty=0, data_dirty=0, **kwargs):
+        from engine.core.sync_trace import current_scan
+        device = dict(name=binding.hmi_device, full_path=[binding.hmi_device], channels=[], channel_count=0)
+        catalog = dict(device_doc_dirty=device_dirty, devices=[device], device_count=1, total_device_count=1)
+        current_scan().preimage = (binding, (catalog, dict(data_module_dirty=data_dirty)))
+        return []
+
+    def test_dirty_or_unproved_online_hmi_cannot_publish_even_with_clean_plc(self):
+        (self.root / "mock-connection.json").write_text("{}")
+        self.engine.save_binding(replace(self.binding, hmi_mode="online_stu"))
+        plc = Mock(last_receipt={"raw_root": str(self.root)})
+        plc.collect.return_value = [self.tag]
+        for device, data in ((1, 0), (0, 1), (None, 0), (0, None)):
+            def snapshot(binding, **kwargs):
+                return self.saved_empty_catalog(binding, device_dirty=device, data_dirty=data, **kwargs)
+            with self.subTest(device=device, data=data), patch.object(self.engine, "_plc", return_value=plc), \
+                    patch.object(real, "read_online", side_effect=snapshot), \
+                    patch.object(self.engine.hmi, "wait_until_ready"), \
+                    patch.object(self.engine, "_executor", side_effect=AssertionError("write")), \
+                    patch.object(self.engine, "_refresh_matches", side_effect=AssertionError("adopt")), \
+                    patch.object(self.db, "archive_retired_mappings", side_effect=AssertionError("retire")), \
+                    patch.object(self.db, "save_mappings", side_effect=AssertionError("refresh")):
+                scan = self.engine.scan(self.bid, raw_root=self.root, auto_execute_safe=True)
+                self.assertTrue(scan["collection"]["preview_only"])
+                self.assertEqual(scan["execution_mode"], "read_only")
+                self.assertFalse(scan["real_write_supported"])
+                for operation in (self.engine.apply, self.engine.adopt_baseline):
+                    with self.assertRaisesRegex(ValueError, "预览"):
+                        operation(self.bid, run_id=scan["run_id"])
+        self.assertEqual(real._sha(self.target), self.sha)
+
     def test_first_import_authorization_is_explicit_and_preflight_failure_is_recorded(self):
         (self.root / "mock-connection.json").write_text("{}")
         self.engine.save_binding(replace(self.binding, hmi_mode="online_stu", s7plus_direction_policy="native"))
         plc = Mock(last_receipt={"raw_root": str(self.root)})
         plc.collect.return_value = [self.tag]
-        with patch.object(self.engine, "_plc", return_value=plc), patch.object(real, "read_online", return_value=[]), \
+        with patch.object(self.engine, "_plc", return_value=plc), patch.object(real, "read_online", side_effect=self.saved_empty_catalog), \
                 patch.object(self.engine.hmi, "wait_until_ready"):
             run = self.engine.scan(self.bid, raw_root=self.root)["run_id"]
         item = self.db.get_run(self.bid, run)["plan"].items[0].item_id
@@ -729,7 +769,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
         self.engine.save_binding(replace(self.binding, hmi_mode="online_stu"))
         plc = Mock(last_receipt={"raw_root": str(self.root)})
         plc.collect.return_value = [self.tag]
-        with patch.object(self.engine, "_plc", return_value=plc), patch.object(real, "read_online", return_value=[]), \
+        with patch.object(self.engine, "_plc", return_value=plc), patch.object(real, "read_online", side_effect=self.saved_empty_catalog), \
                 patch.object(self.engine.hmi, "wait_until_ready"):
             run = self.engine.scan(self.bid, raw_root=self.root)["run_id"]
         reason = "Stu 只读预检未通过，未写入工程。PLC.Tags.表.T 符号树中找不到标签（tag_not_found）"
@@ -748,7 +788,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
         self.engine.save_binding(replace(self.binding, hmi_mode="online_stu"))
         plc = Mock(last_receipt={"raw_root": str(self.root)})
         plc.collect.return_value = [self.tag]
-        with patch.object(self.engine, "_plc", return_value=plc), patch.object(real, "read_online", return_value=[]), \
+        with patch.object(self.engine, "_plc", return_value=plc), patch.object(real, "read_online", side_effect=self.saved_empty_catalog), \
                 patch.object(self.engine.hmi, "wait_until_ready") as ready:
             run = self.engine.scan(self.bid, raw_root=self.root)["run_id"]
             ready.assert_called_once()

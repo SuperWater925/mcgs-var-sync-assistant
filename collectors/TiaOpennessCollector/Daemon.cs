@@ -22,6 +22,11 @@ namespace TiaOpennessCollector
 
         public void Dispose() => pool.Dispose();
 
+        internal static string Ready(int pid, List<AssemblyLoader> installed) =>
+            Json.Codec.Serialize(new { ok = true, schema = Json.Schema, command = "daemon",
+                @event = "ready", pid, installed_versions = installed.Select(a => a.Major).Distinct().ToArray(),
+                installed_version_keys = installed.Select(a => a.Release.Key).Distinct().ToArray() });
+
         internal static int Run()
         {
             // Reserve the original writer for the protocol, even if a loaded library
@@ -36,9 +41,7 @@ namespace TiaOpennessCollector
             using (var input = new StreamReader(Console.OpenStandardInput(), Json.Utf8, false))
             using (var daemon = new Daemon())
             {
-                Send(Json.Codec.Serialize(new { ok = true, schema = Json.Schema, command = "daemon",
-                    @event = "ready", pid = daemon.pid, installed_versions = daemon.installed.Select(a => a.Major).Distinct().ToArray(),
-                    installed_version_keys = daemon.installed.Select(a => a.Release.Key).ToArray() }));
+                Send(Ready(daemon.pid, daemon.installed));
                 string line;
                 while ((line = input.ReadLine()) != null)
                 {
@@ -174,15 +177,8 @@ namespace TiaOpennessCollector
             }
             catch (Exception ex)
             {
-                return WithFields(Failure(ex, command), new { id });
+                return WithFields(Program.Failure(ex, command, out _), new { id });
             }
-        }
-
-        private static string Failure(Exception ex, string command)
-        {
-            string code = Program.Report(ex, out string message);
-            return Json.Codec.Serialize(new { ok = false, schema = Json.Schema, command, error_code = code, error = message,
-                open_projects = (ex as CollectorException)?.OpenProjects });
         }
 
         private string Capture(object id, string command, Dictionary<string, object> fields)
@@ -213,11 +209,14 @@ namespace TiaOpennessCollector
             catch (Exception ex)
             {
                 connected = watch.ElapsedMilliseconds - work.ElapsedMilliseconds;
-                result = Failure(ex, command);
+                result = Program.Failure(ex, command, out _);
             }
-            return command == "inspect"
-                ? WithFields(result, new { id, reused_connection = reused, connect_ms = connected, inventory_ms = work.ElapsedMilliseconds })
-                : WithFields(result, new { id, reused_connection = reused, connect_ms = connected, collection_ms = work.ElapsedMilliseconds });
+            return CaptureResponse(result, command, id, reused, connected, work.ElapsedMilliseconds);
         }
+
+        internal static string CaptureResponse(string result, string command, object id, bool reused, long connected, long elapsed) =>
+            command == "inspect"
+                ? WithFields(result, new { id, reused_connection = reused, connect_ms = connected, inventory_ms = elapsed })
+                : WithFields(result, new { id, reused_connection = reused, connect_ms = connected, collection_ms = elapsed });
     }
 }

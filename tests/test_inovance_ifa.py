@@ -301,10 +301,11 @@ class SourceTests(Isolated):
         rows.clear()
         with self.assertRaisesRegex(ValueError, "数量"):
             collect()
-        self.assertFalse(self.adapter.last_receipt)
+        self.assertEqual(self.adapter.last_receipt, {"ok": False, "complete": False})
         payload["summary"]["flat_tag_count"] = 0
         self.assertEqual(collect(), [])
-        self.assertTrue(self.adapter.last_receipt["complete"])
+        self.assertIs(self.adapter.last_receipt["complete"], False)
+        self.assertIn("empty_source", self.adapter.last_receipt["incomplete_reasons"])
 
     def test_symbol_xml_replay_and_cache_tamper(self):
         tags = self.adapter.collect(self.binding, raw_root=XML)
@@ -371,10 +372,12 @@ class SourceTests(Isolated):
         self.assertEqual(runner.call_count, 4)
 
     def test_openapi_read_only_no_compiled_fallback_and_no_cache(self):
+        from tests.test_ifa_sources import synthetic_ifa_tool
+        tool = synthetic_ifa_tool(self, self.work)
         runner = Mock(side_effect=self.fake_export)
         adapter = InovanceIfaAdapter(cache_root=self.work / "cache", runner=runner)
         b = replace(self.binding, plc_filter={"ifa_mode": "openapi", "ifa_device_id": "PLC-1"})
-        with patch.dict(os.environ, {"MCGS_IFA_TOOL": str(self.work / "接口工具.exe")}):
+        with patch.dict(os.environ, {"MCGS_IFA_TOOL": str(tool)}):
             self.assertEqual(len(adapter.collect(b)), 6)
             cmd = runner.call_args.args[0]
             self.assertEqual(cmd[cmd.index("--addr") + 1], "http://127.0.0.1:9000")
@@ -399,7 +402,8 @@ class SourceTests(Isolated):
 
     @unittest.skipUnless((SKILL / "scripts/plc_export_tags.py").is_file(), "需要只读汇川导出器")
     def test_live_cli_signature_no_dispatch(self):
-        adapter = InovanceIfaAdapter(cache_root=self.work, ifa_tool=self.work / "接口工具.exe")
+        from tests.test_ifa_sources import synthetic_ifa_tool
+        adapter = InovanceIfaAdapter(cache_root=self.work, ifa_tool=synthetic_ifa_tool(self, self.work))
         b = replace(self.binding, plc_filter={"ifa_mode": "openapi", "ifa_device_id": "PLC-1"})
         args = adapter.build_command(b, self.work)
         self.check_parser("plc_export_tags", "build_arg_parser", args[args.index("--driver"):])
@@ -420,7 +424,7 @@ class SourceTests(Isolated):
         self.adapter.runner = race
         with self.assertRaisesRegex(ValueError, "采集期间"):
             self.adapter.collect(b)
-        self.assertFalse(self.adapter.last_receipt)
+        self.assertEqual(self.adapter.last_receipt, {"ok": False, "complete": False})
 
 
     def test_missing_documentation_cannot_clear_old_comments_and_skips_block_diff(self):
@@ -605,7 +609,11 @@ class PlanningAndOfflineTests(BridgeCase):
     def test_offline_read_maps_direction_id_and_array_paths(self):
         rows = [dict(path="Application.G.数组[1][2]", name="温度", var_id=31, kind=2, tcode=9,
                      type_name="T_REAL", rw_dir=0, comment="实测值")]
-        receipt = dict(device_name="设备0", driver=DRIVER, table_count=12, source_sha256=sha(self.project),
+        device = dict(window="7", name="设备0", full_path=["Bus", "设备0"], ui_path=DRIVER + ".ui", count=1)
+        self.enterContext(patch("engine.adapters.hmi.driver_registry._worker",
+                                return_value=dict(family="Stu", rows=[device])))
+        receipt = dict(device_name="设备0", device_row="7", full_path=device["full_path"],
+                       driver=DRIVER, table_count=12, source_sha256=sha(self.project),
                        channel_count=1, roundtrip_equal=True)
         self.bridge._worker.return_value = dict(rows=rows, receipt=receipt)
         ch, = self.bridge.read_offline(self.binding)

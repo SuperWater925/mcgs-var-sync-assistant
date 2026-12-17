@@ -81,8 +81,10 @@ def verify_plan(before, target, *, require_available=True):
                 or before["channel_count"] != len(before["channels"])):
             raise ValueError("Expected a read-only driver probe")
         return
+    empty_preview = target.get("tags") == [] and not target.get("path_prefixes")
     if (before.get("status") != "planned"
-            or not s7plus_plan_counts_match(before, require_available=require_available)
+            or (empty_preview and (before.get("channels") != [] or before.get("changed", False) is not False))
+            or not s7plus_plan_counts_match(before, require_available=require_available and not empty_preview)
             or before.get("naming_conflicts") != [] or before.get("unsupported_types") != []):
         reason = before.get("apply_unavailable_reason")
         raise ValueError("Incomplete or conflicting Pro S7Plus plan" + (f" ({reason})" if reason else ""))
@@ -103,7 +105,7 @@ def verify_apply(executed, options):
         raise ValueError("The S7Plus import did not verify the requested target, bindings and save state")
     counts = ("channels_before_count", "channels_after_count", "channels_added", "variables_created",
               "bound_channels_after_count", "batch_size")
-    if (not s7plus_plan_counts_match(applied)
+    if (not s7plus_plan_counts_match(applied) or not applied["channels"] or options.get("tags") == []
             or any(type(applied.get(key)) is not int or applied[key] < 0 for key in counts)
             or applied["planned_channels_added"] != applied["channels_added"]
             or applied["planned_variables_created"] != applied["variables_created"]
@@ -140,7 +142,7 @@ def _verify_source_result(result, options, cache_sha):
         raise ValueError("Missing requested S7Plus tag")
 
 
-def _verify_receipt(action, project, receipt, cache_sha):
+def _verify_receipt(action, project, receipt, cache_sha, project_sha):
     """Do not accept the queue envelope alone, especially on a partial inspection."""
     from engineering_session import editor_identity
 
@@ -195,15 +197,20 @@ def _verify_receipt(action, project, receipt, cache_sha):
         if before.get("uid"):
             options["uid"] = before["uid"]
         applied = verify_apply(results[0]["result"], options)
+        windows = applied.get("verified_status_windows")
+        if (type(windows) is not int or windows <= 0 or not sha256_text(project_sha)
+                or before.get("storage_sha256") != project_sha or applied.get("storage_sha256") != project_sha):
+            raise ValueError("Missing native Pro status window evidence for the original MCP")
         _verify_source_result(applied, options, cache_sha)
 
 
 def submit_s7plus(command, project, options, *, request_id=None, timeout=30, target=None):
     """Submit exactly once. Preserve native diagnostics and queue identity on failure."""
+    # Validate before importing the delivery client or staging a queue request.
+    action = s7plus_action(command, options, target=target)
     import edit_batch_client as batch
     from native_service import dispatch
 
-    action = s7plus_action(command, options, target=target)
     project = batch.input_file(project)
     if project.suffix.casefold() != ".mcp" or not project.stat().st_size:
         raise ValueError("A Pro S7Plus command requires a non-empty .MCP project")
@@ -220,7 +227,12 @@ def submit_s7plus(command, project, options, *, request_id=None, timeout=30, tar
     message = {"method": "inspect" if command == PLAN else "execute",
                "project": str(project), "specification": specification,
                "id": request_id or "s7plus_" + uuid.uuid4().hex, "timeout": timeout}
-    cache_sha = None
+    # This local digest is only a receipt cross-check. The native write gate
+    # reads and verifies the actual editor-bound project independently.
+    project_sha = cache_sha = None
+    if command == IMPORT:
+        with project.open("rb") as stream:
+            project_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     normalized = action["target"]
     if "cache_file" in normalized:
         with Path(normalized["cache_file"]).open("rb") as stream:
@@ -232,7 +244,7 @@ def submit_s7plus(command, project, options, *, request_id=None, timeout=30, tar
                 "error": str(error), "transport_state": error.state}
     if receipt.get("ok") is True:
         try:
-            _verify_receipt(action, project, receipt, cache_sha)
+            _verify_receipt(action, project, receipt, cache_sha, project_sha)
         except ValueError as error:
             return {"ok": False, "automatic_retry": False, "error_type": "IncompleteS7PlusReceipt",
                     "error": str(error), "request_id": receipt.get("request_id"),

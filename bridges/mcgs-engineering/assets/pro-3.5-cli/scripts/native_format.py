@@ -226,9 +226,11 @@ def page_properties(trailer, *, ident=None, name=None, width=None, height=None, 
 class VariableRecords(list):
     """Retain the source document header while parsing its actual record layout."""
     def __init__(self, values=(), document_header=struct.pack('<f', 12.0), alarm_spans=None,
-                 group_member_spans=None, empty_group_spans=None, group_id_member_spans=None):
+                 group_member_spans=None, empty_group_spans=None, group_id_member_spans=None,
+                 record_tail=None):
         super().__init__(values)
         self.document_header = document_header
+        self.record_tail = record_tail
         self.alarm_spans = alarm_spans
         self.group_member_spans = group_member_spans if group_member_spans is not None else {}
         self.empty_group_spans = empty_group_spans if empty_group_spans is not None else {}
@@ -296,7 +298,8 @@ def _variables(blob,group_strings=False,alarm_bytes=40,alarm_tail=0,record_tail=
     if pos!=len(blob) or len({r['name'] for r in rows})!=count:
         raise ValueError('Variable extent or duplicate name')
     if len({r['id'] for r in rows})!=count:raise ValueError('Duplicate native variable ID')
-    return VariableRecords(rows, blob[:4], alarm_spans, group_member_spans, empty_group_spans, group_id_member_spans)
+    return VariableRecords(rows, blob[:4], alarm_spans, group_member_spans, empty_group_spans,
+                           group_id_member_spans, record_tail)
 
 
 def _variables_preserving_alarm_layout(blob, group_strings=False, record_tail=0, *, reverse_strings=False):
@@ -365,7 +368,7 @@ def _variables_preserving_alarm_layout(blob, group_strings=False, record_tail=0,
         except (ValueError,UnicodeError,struct.error,IndexError):return []
     matches=parse_from(12,count)
     if len(matches)!=1:raise ValueError('Alarm extension has no unique complete variable framing')
-    return VariableRecords(matches[0],blob[:4])
+    return VariableRecords(matches[0],blob[:4],record_tail=record_tail)
 
 
 def variables(blob):
@@ -384,6 +387,7 @@ def variables(blob):
                     equivalent=next((other for other in candidates if rows==other),None)
                     if equivalent is None:candidates.append(rows)
                     else:
+                        if rows.record_tail!=equivalent.record_tail:equivalent.record_tail=None
                         if rows.alarm_spans!=equivalent.alarm_spans:equivalent.alarm_spans=None
                         for field in ('group_member_spans','empty_group_spans','group_id_member_spans'):
                             matched = getattr(rows,field)
@@ -397,7 +401,9 @@ def variables(blob):
             for record_tail in (0,12):
                 try:
                     rows=_variables_preserving_alarm_layout(blob,strings,record_tail,reverse_strings=reverse)
-                    if not any(rows==other for other in candidates):candidates.append(rows)
+                    equivalent=next((other for other in candidates if rows==other),None)
+                    if equivalent is None:candidates.append(rows)
+                    elif rows.record_tail!=equivalent.record_tail:equivalent.record_tail=None
                 except (ValueError,UnicodeError,struct.error,IndexError) as exc:errors.append(str(exc))
     if len(candidates)!=1:
         raise ValueError('Ambiguous variable record layout' if candidates else 'Unsupported variable record layout: '+'; '.join(dict.fromkeys(errors)))

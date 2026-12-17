@@ -234,20 +234,44 @@ def apply_public_proofs(stage, manifest):
         row['sha256'] = public
 
 
+def _component_fields(record, required):
+    """A case-folded key is not a substitute for the field used by the loader."""
+    if (not isinstance(record, dict) or not set(required).issubset(record)
+            or any(key != key.lower() and key.casefold() in required for key in record)):
+        raise ValueError('Missing or noncanonical component manifest field')
+    for key in required:
+        if key.endswith('sha256') and (not isinstance(record[key], str)
+                                        or not re.fullmatch('[0-9a-f]{64}', record[key])):
+            raise ValueError('Expected lowercase SHA-256 for ' + key)
+
+
 def _transport(root, info):
     folder = _inside(root, info['bridge_artifacts'])
     inventory = _read(_inside(folder, 'portable-bridge-manifest.json'))
+    _component_fields(inventory, ('contract', 'identity', 'artifacts'))
     identity = inventory['identity']
+    _component_fields(identity, ('release', 'client_file', 'bridge_file', 'hook_file'))
+    if not isinstance(inventory['artifacts'], list):
+        raise ValueError('Invalid transport inventory')
     if not inventory.get('contract') or identity['release'] != inventory['contract']:
         raise ValueError('Inconsistent transport contract')
     components = {}
     for row in inventory['artifacts']:
+        _component_fields(row, ('file', 'sha256'))
         name = row['file']
-        if name.casefold() in components or _sha(_inside(folder, name)) != row['sha256'].lower():
+        if not isinstance(name, str):
+            raise ValueError('Invalid transport artifact name')
+        # Legacy external descriptors omit schema and lengths. Every v1
+        # artifact must pass the exact checks used by materialize().
+        if 'schema' in inventory or any(key.casefold() == 'bytes' for key in row):
+            _component_fields(row, ('bytes',))
+            if type(row['bytes']) is not int or row['bytes'] != _inside(folder, name).stat().st_size:
+                raise ValueError('Transport byte count mismatch: ' + name)
+        if name.casefold() in components or _sha(_inside(folder, name)) != row['sha256']:
             raise ValueError('Duplicate or damaged bridge artifact: ' + name)
         components[name.casefold()] = name
     for role in ('client_file', 'bridge_file', 'hook_file'):
-        if identity[role].casefold() not in components:
+        if identity[role] not in components.values():
             raise ValueError('Missing transport role: ' + role)
     return components.values()
 
@@ -256,6 +280,9 @@ def _verify_portable(root, info, skill=None):
     skill = skill_directory(root, info) if skill is None else _plain(skill, directory=True)
     pointer = _inside(skill, 'turnkey-location.json')
     location = _read(pointer)
+    _component_fields(location, ('bundle_root', 'release', 'packaged_engine_sha256', 'stu_engine_sha256',
+                                 'stu_engine_source_sha256', 'source_contract'))
+    _component_fields(location['source_contract'], _PRO_INPUTS)
     if (pointer_root(pointer, location['bundle_root']) != root
             or location.get('receiver_compilation_required', False) is not False
             or not info.get('release') or location['release'] != info['release']):
@@ -264,23 +291,21 @@ def _verify_portable(root, info, skill=None):
     pro = _inside(root, info['business_engine'])
     manifest = _read(_inside(pro.parent, 'portable-engine-manifest.json'))
     engine = _sha(pro)
-    if (manifest['file'].casefold() != pro.name.casefold() or manifest['sha256'].lower() != engine
-            or location['packaged_engine_sha256'].lower() != engine):
+    _component_fields(manifest, ('file', 'sha256', *_PRO_INPUTS))
+    if (manifest['file'] != pro.name or manifest['sha256'] != engine
+            or location['packaged_engine_sha256'] != engine):
         raise ValueError('Pro portable engine checksum mismatch')
     assets = _inside(skill, 'assets/pro-native-bridge')
     for key, relative in _PRO_INPUTS.items():
         digest = _sha(_inside(assets, relative))
-        if location['source_contract'][key].lower() != digest or manifest[key].lower() != digest:
+        if location['source_contract'][key] != digest or manifest[key] != digest:
             raise ValueError('Pro source contract mismatch: ' + key)
-    stu = verify_stu_engine(root, info, skill_root=skill)
-    if not stu or _sha(stu) != location['stu_engine_sha256'].lower():
+    if not isinstance(location.get('stu_engine_source_sha256'), str):
+        raise ValueError('Missing Stu source fingerprint')
+    stu = verify_stu_engine(root, info, skill_root=skill,
+                            source_sha256=location['stu_engine_source_sha256'])
+    if not stu or _sha(stu) != location['stu_engine_sha256']:
         raise ValueError('Stu portable engine checksum mismatch')
-    release = _read(_inside(stu.parent, 'stu-engine-manifest.json'))
-    inputs = sorted((row['file'], row['sha256']) for row in release['sources'])
-    encoded = json.dumps(inputs, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if (len({name.casefold() for name, _ in inputs}) != len(inputs)
-            or hashlib.sha256(encoded).hexdigest() != location['stu_engine_source_sha256'].lower()):
-        raise ValueError('Stu source manifest mismatch')
     _verified_pro_pack(_inside(assets, 'delivery/source'))
 
 
@@ -312,37 +337,149 @@ def _bundle_metadata(root, *, skill_root=None):
     return root, metadata
 
 
-def verify_stu_engine(root, metadata, *, skill_root=None):
+def verify_stu_engine(root, metadata, *, skill_root=None, source_sha256=None):
     engines = metadata.get('business_engines', {})
     if not isinstance(engines, dict) or 'stu' not in engines:
         return None
     engine = _inside(root, engines['stu'])
     manifest = _read(_inside(engine.parent, 'stu-engine-manifest.json'))
+    if is_portable(metadata):
+        _component_fields(manifest, ('file', 'sha256', 'family', 'sources'))
+        for entry in manifest['sources']:
+            _component_fields(entry, ('file', 'sha256'))
     if (manifest.get('family') != 'stu' or manifest.get('file') != engine.name
             or _sha(engine) != str(manifest.get('sha256')).lower()):
         raise ValueError('Stu engine differs from its own publisher manifest')
     skill = Path(skill_root) if skill_root is not None else skill_directory(root, metadata)
-    sources = manifest.get('sources')
-    if not isinstance(sources, list) or not sources:
-        raise ValueError('Stu engine source evidence is missing')
-    for row in sources:
-        path = _inside(skill, row['file'])
-        if _sha(path) != row['sha256'].lower():
-            raise ValueError('The bundled Stu engine was built from different source: ' + row['file'])
+    actual = verify_stu_sources(skill, manifest, allow_flat=not is_portable(metadata))
+    if source_sha256 is not None and actual != source_sha256.lower():
+        raise ValueError('Stu source manifest mismatch')
     return engine
 
 
-def stu_engine_source_sha256(skill_root):
-    """Fingerprint the inputs of the optional own Stu engine, independent of Windows versions."""
-    root = Path(skill_root)
-    native = root / 'assets/stu-native'
-    build = native / 'src/build-engine.py'
-    if not build.is_file():
-        return None
-    inputs = [build, *native.glob('src/*.cs'), *native.glob('profile/*.py'), native / 'profile/reference.json']
-    rows = [(path.relative_to(root).as_posix(), _sha(path)) for path in inputs]
-    content = json.dumps(sorted(rows), ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+# Mirror assets/stu-native/src/build-engine.py. The engine manifest must never
+# select the files to hash. The repository index also catches a file and its
+# engine row being dropped together during staging.
+_STU_INPUT = re.compile(r'assets/stu-native/(?:src/(?:build-engine\.py|[^/]+\.cs)'
+                        r'|profile/(?:reference\.json|[^/]+\.py))', re.I)
+_PACKAGE_INDEX = 'references/package-files.sha256.json'
+
+
+def _stu_records(rows, *, package=False):
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('Stu engine source evidence is missing')
+    result, seen = {}, set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get('file'), str):
+            raise ValueError('Invalid Stu source record')
+        name = row['file']
+        if package and not _STU_INPUT.fullmatch(name):
+            continue
+        if '/'.join(_relative(name)) != name or name.casefold() in seen:
+            raise ValueError('Invalid or duplicate Stu source path: ' + name)
+        seen.add(name.casefold())
+        digest = row.get('sha256')
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-fA-F]{64}', digest):
+            raise ValueError('Invalid Stu source SHA-256: ' + name)
+        result[name] = digest.lower()
+    return result
+
+
+def _stu_build_inputs(root, *, allow_flat=False):
+    if allow_flat and not os.path.lexists(root / 'assets/stu-native'):
+        # Older non-portable bundles can carry a flat C# source directory.
+        names = [p.name for p in root.iterdir() if p.suffix.lower() == '.cs']
+    else:
+        names = []
+        for folder in ('assets/stu-native/src', 'assets/stu-native/profile'):
+            directory = _inside(root, folder)
+            if not directory.is_dir() or directory != root / folder:
+                raise ValueError('Missing or redirected Stu source directory: ' + folder)
+            for path in directory.iterdir():
+                name = path.relative_to(root).as_posix()
+                if _STU_INPUT.fullmatch(name):
+                    names.append(name)
+        for required in ('assets/stu-native/src/build-engine.py', 'assets/stu-native/profile/reference.json'):
+            if required not in names:
+                raise ValueError('Missing Stu build input: ' + required)
+    rows = []
+    for name in names:
+        path = _inside(root, name)
+        if path != root / name or not path.is_file():
+            raise ValueError('Missing or redirected Stu source file: ' + name)
+        rows.append({'file': name, 'sha256': _sha(path)})
+    return _stu_records(rows)
+
+
+def _release_index(document):
+    """Validate the descriptor independently of the list in the DLL manifest."""
+    rows = document.get('files')
+    if (document.get('schema') != 1 or document.get('self_excluded') is not True
+            or not isinstance(rows, list) or not rows or document.get('file_count') != len(rows)):
+        raise ValueError('Incomplete release package index')
+    descriptor, result, seen = hashlib.sha256(), {}, set()
+    for row in rows:
+        name = row.get('file') if isinstance(row, dict) else None
+        if (not isinstance(name, str) or '/'.join(_relative(name)) != name or name.casefold() in seen
+                or type(row.get('bytes')) is not int or row['bytes'] < 0
+                or not re.fullmatch('[0-9a-f]{64}', str(row.get('sha256')))):
+            raise ValueError('Invalid release package index entry')
+        seen.add(name.casefold())
+        descriptor.update(f"{name}\0{row['sha256']}\n".encode('utf-8'))
+        result[name] = row
+    if document.get('descriptor_sha256') != descriptor.hexdigest():
+        raise ValueError('Release package index descriptor mismatch')
+    return result
+
+
+def _stu_fingerprint(inputs):
+    content = json.dumps(sorted(inputs.items()), ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(content).hexdigest()
+
+
+def verify_stu_sources(skill_root, manifest, *, require_index=False, allow_flat=False):
+    """Publishers require an indexed, nonempty build. External legacy readers can omit the index."""
+    root = Path(skill_root).resolve(strict=True)
+    recorded = _stu_records(manifest.get('sources'))
+    actual = _stu_build_inputs(root, allow_flat=allow_flat)
+    checks = [('engine manifest', recorded)]
+    # A standalone source tree can be inspected without a packaged skill.
+    # Publishers and the installed verifier's own tree always need its index.
+    if require_index or root == Path(__file__).resolve().parents[1] or os.path.lexists(root / _PACKAGE_INDEX):
+        index = _inside(root, _PACKAGE_INDEX)
+        if index != root / _PACKAGE_INDEX or not index.is_file():
+            raise ValueError('Missing or redirected Stu package index')
+        document = _read(index)
+        checks.append(('package index', _stu_records(document.get('files'), package=True)))
+        if require_index:
+            _release_index(document)
+    if require_index and (allow_flat or not any(name.lower().endswith('.cs') for name in actual)):
+        raise ValueError('Release requires indexed Stu C# sources')
+    for label, expected in checks:
+        missing = sorted(actual.keys() - expected.keys())
+        extra = sorted(expected.keys() - actual.keys())
+        if missing or extra:
+            raise ValueError(f'Stu {label} differs from the complete current source contract: '
+                             f'missing={missing}, extra={extra}')
+        for name, digest in actual.items():
+            if expected[name] != digest:
+                raise ValueError(f'Stu {label} was built from different source: {name}')
+    if require_index:
+        lengths = {row['file']: row['bytes'] for row in document['files']}
+        for name in actual:
+            path = _inside(root, name)
+            if lengths[name] != path.stat().st_size or (name.lower().endswith('.cs')
+                                                        and not path.read_text('utf-8-sig').strip()):
+                raise ValueError('Empty or inconsistent Stu release source: ' + name)
+    return _stu_fingerprint(actual)
+
+
+def stu_engine_source_sha256(skill_root):
+    """Fingerprint the current source tree even when it has unpublished edits."""
+    root = Path(skill_root).resolve()
+    if not _inside(root, 'assets/stu-native/src/build-engine.py').is_file():
+        return None
+    return _stu_fingerprint(_stu_build_inputs(root))
 
 
 def verify_portable_inventory(root, metadata):
@@ -363,9 +500,44 @@ def verify_portable_inventory(root, metadata):
         raise ValueError('Portable bundle contains unexpected files')
 
 
-def verify_complete(root):
-    """Full file verification after extraction; never executes a packaged EXE."""
+def _release_sources(root, metadata):
+    skill = skill_directory(root, metadata)
+    engine = _inside(root, metadata['business_engines']['stu'])
+    verify_stu_sources(skill, _read(_inside(engine.parent, 'stu-engine-manifest.json')), require_index=True)
+    index = _release_index(_read(_inside(skill, _PACKAGE_INDEX)))
+    for name in ('scripts/native/s7plus_aglink.py', 'scripts/native/s7plus_native_source.py',
+                 'scripts/native/mcs_device_s7plus.py', 'scripts/native_tool.py',
+                 'scripts/sync_plc_to_hmi_offline.py', 'scripts/sync_plc_to_hmi_online.py',
+                 'scripts/sync_plc_to_hmi_pro_s7plus.py', 'scripts/turnkey_bundle.py'):
+        record = index.get(name)
+        path = _inside(skill, name)
+        if (not record or not path.is_file() or not path.read_text('utf-8-sig').strip()
+                or path.stat().st_size != record['bytes'] or _sha(path) != record['sha256']):
+            raise ValueError('Missing, empty or unindexed release module: ' + name)
+    if is_portable(metadata):
+        assets = _inside(skill, 'assets/pro-native-bridge')
+        packed = _verified_pro_pack(_inside(assets, 'delivery/source'))
+        if not packed or not any(name.startswith('sources/') and name.lower().endswith('.cs') for name in packed):
+            raise ValueError('Missing portable Pro C# release sources')
+        bridge = _inside(root, metadata['bridge_artifacts'])
+        transport = _read(_inside(bridge, 'portable-bridge-manifest.json'))
+        _component_fields(transport, ('schema', 'contract', 'identity', 'artifacts'))
+        for group in ('source_inputs', 'sources'):
+            for item in transport.get(group, ()):
+                _component_fields(item, ('file', 'sha256'))
+        if (type(transport['schema']) is not int or transport['schema'] != 1 or
+                transport['identity'] != _read(_inside(assets, 'portable-bridge/contract.json'))):
+            raise ValueError('Transport identity differs from the release contract')
+        for row in transport['artifacts']:
+            if type(row.get('bytes')) is not int or row['bytes'] != _inside(bridge, row['file']).stat().st_size:
+                raise ValueError('Transport byte count mismatch: ' + row['file'])
+
+
+def verify_complete(root, *, strict_release=False):
+    """Verify delivery without executing it. Explicit release certification requires the full source index."""
     root, metadata = _bundle_metadata(root)
+    if strict_release:
+        _release_sources(root, metadata)
     if is_portable(metadata):
         verify_portable_inventory(root, metadata)
         return root, metadata

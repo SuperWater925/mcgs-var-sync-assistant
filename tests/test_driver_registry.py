@@ -113,6 +113,17 @@ def r8_dual_fixture(folder):
 
 
 class DriverMatrix(unittest.TestCase):
+    def test_f3_t_physical_window_pin_is_required_after_logical_selection(self):
+        options = dict(device_row="2", logical_device_row="2", full_path=["Bus-B", "PLC"])
+        live = BindingConfig(hmi_mode="online_stu", hmi_device="PLC", hmi_options=options)
+        with self.assertRaisesRegex(ValueError, "物理窗口"):
+            drivers.stu_disk_binding(live)
+        live = replace(live, hmi_options=dict(options, window_key="0"))
+        disk = drivers.stu_disk_binding(live)
+        self.assertEqual(disk.hmi_options, dict(options, window_key="0", device_row="0"))
+        self.assertEqual(drivers.stu_disk_binding(disk), disk)
+        self.assertEqual(live.hmi_options["device_row"], "2")
+
     def test_classification_uses_leaf_and_not_vendor_folder(self):
         examples = {
             "siemens_s7plus": [S7_UI, "S7Plus", "Family_S7+.Tag.9.ui", "Family_S7-Plus.V2.ui", "Siemens_S7Plus_backup.ui", "西门子_S7plus_1500_1200_以太网_自由标签"],
@@ -233,6 +244,27 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(code, 0, output.getvalue())
         return json.loads(output.getvalue())
 
+    def test_saved_directory_is_explicitly_a_snapshot_not_live_write_evidence(self):
+        from datetime import datetime, timezone
+        target = self.root / "panel.MCP"
+        target.write_bytes(b"saved")
+        target.with_suffix(".ldb").write_bytes(b"busy")
+        snapshot = dict(family="Pro", rows=[dict(name="saved", ui_path=S7_UI, window="1", count=2)])
+        start = datetime.now(timezone.utc)
+        with patch.object(drivers, "_read_copy", return_value=(target, "mcgs_pro", "a" * 64, snapshot)), \
+                patch.object(drivers, "_pro_device_report") as live:
+            report = drivers.inspect_hmi_devices(target)
+            live.assert_not_called()
+        self.assertEqual(report["catalog_source"], "saved_snapshot")
+        self.assertTrue(report["catalog_only"] and report["fingerprint_verified"])
+        self.assertGreaterEqual(datetime.fromisoformat(report["snapshot_at"]), start)
+        self.assertEqual(report["devices"][0]["device_name"], "saved")
+        binding = ProBindingConfig(hmi_mode="online_pro", hmi_project_path=str(target), hmi_device="saved",
+                                   hmi_options=dict(scope_config="scope"))
+        with patch.object(drivers, "_pro_device_report", return_value=(dict(report, project_sha256=None), {})):
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                drivers.verify_project_driver(binding)
+
     def test_locked_mcp_prefers_fast_copy_and_does_not_mask_corruption(self):
         target = self.root / "panel.MCP"
         target.write_bytes(b"sample")
@@ -297,9 +329,13 @@ class DriverTests(unittest.TestCase):
                 pro._device_rows(dict(tree, **bad))
 
         def worker(folder, request):
-            self.assertEqual(request, dict(op="device-catalog", project=str(target), scope=str(scope), pin=pin))
+            isolated = request["catalog_only"]
+            self.assertEqual(request, dict(op="device-catalog", project=str(target), scope=str(scope), pin=pin,
+                                          catalog_only=isolated))
+            fingerprint = None if isolated else digest
             return dict(ok=True, project=str(target), scope_sha256=pin, editor=editor, rows=pro._device_rows(tree),
-                        project_sha256_before=digest, project_sha256_after=digest)
+                        project_sha256_before=fingerprint, project_sha256_after=fingerprint,
+                        catalog_only=isolated, write_attempted=False)
 
         locked = PermissionError(13, "locked", str(target))
         locked.winerror = 32
@@ -308,7 +344,24 @@ class DriverTests(unittest.TestCase):
               patch.object(pro, "_worker", side_effect=worker),
               patch.object(pro.tempfile, "tempdir", str(self.root)),
               patch.object(drivers, "_read_copy", side_effect=locked)):
-            report = self.request("hmi/inspect-devices", dict(hmi_project_path=str(target), plc_platform="tia_portal"))
+            original_open = Path.open
+            def deny_source(path, *args, **kwargs):
+                if path == target:
+                    raise locked
+                return original_open(path, *args, **kwargs)
+            with patch.object(Path, "open", deny_source):
+                report = self.request("hmi/inspect-devices", dict(hmi_project_path=str(target), plc_platform="tia_portal"))
+                self.assertEqual(report["catalog_source"], "online_read_only")
+                self.assertFalse(report["fingerprint_verified"])
+                self.assertTrue(report["catalog_only"])
+                from datetime import datetime
+                self.assertIsNotNone(datetime.fromisoformat(report["snapshot_at"]).tzinfo)
+                locked_binding = ProBindingConfig(hmi_mode="online_pro", hmi_project_path=str(target),
+                                                   hmi_options=dict(scope_config=str(scope), scope_sha256=pin))
+                with self.assertRaises(PermissionError):
+                    pro.ProBridge.from_binding(locked_binding)
+                with self.assertRaisesRegex(ValueError, "仅支持只读"):
+                    pro.ProBridge.from_binding(locked_binding, catalog_only=True).catalog()
             binding = ProBindingConfig(hmi_mode="online_pro", hmi_project_path=str(target), hmi_device="控制器",
                                        hmi_options=dict(scope_config=str(scope), scope_sha256=pin))
             self.assertEqual(drivers.verify_project_driver(binding, expected_sha256=digest).hmi_options["device_row"], "1")
@@ -316,7 +369,7 @@ class DriverTests(unittest.TestCase):
                 drivers.verify_project_driver(replace(binding, hmi_device="其他设备"))
             prepare.assert_called_once_with(self.engine.root.resolve() / "connections", "turnkey", "prepare-online",
                                             "--family", "pro", "--pid", "51", "--no-download")
-        self.assertEqual((report["device_count"], report["project_sha256"], report["project_family"]), (1, digest, "Pro"))
+        self.assertEqual((report["device_count"], report["project_sha256"], report["project_family"]), (1, None, "Pro"))
         row, = report["devices"]
         self.assertEqual((row["device_row"], row["device_name"], row["channel_count"], row["driver_id"]),
                          ("1", "控制器", 2, "siemens_s7plus"))
@@ -425,6 +478,16 @@ class DriverTests(unittest.TestCase):
         with patch.object(drivers, "_worker", return_value=dict(family="Stu", rows=devices)):
             pinned = drivers.verify_project_driver(b, expected_sha256=digest(self.project))
             self.assertEqual(pinned.hmi_options["device_row"], "7")
+            from engine.adapters.hmi.mcgs_stu_bridge import _verify_stu_project
+            from engine.core.orchestrator import _source_evidence
+            self.assertEqual(pinned.hmi_options["window_key"], "7")
+            self.assertEqual(pinned.hmi_options["logical_device_row"], "2")
+            for verified in (self.local._verify(pinned), _verify_stu_project(pinned, digest(self.project)),
+                             self.local._verify(b, digest(self.project))):
+                self.assertEqual(verified, pinned)
+                self.assertEqual(_source_evidence(verified)["device"][:3], ["2", "7", "主站"])
+            with self.assertRaisesRegex(ValueError, "物理窗口"):
+                _verify_stu_project(replace(pinned, hmi_options=dict(pinned.hmi_options, window_key="1")))
             self.assertEqual(b.hmi_options["device_row"], 2)
             for other in (replace(b, hmi_options={"device_row": 1}), replace(b, hmi_device="旁路"),
                           replace(b, hmi_options={"device_row": 3})):

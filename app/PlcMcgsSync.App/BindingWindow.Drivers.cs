@@ -313,11 +313,11 @@ public partial class BindingWindow
     private void ShowSelection()
     {
         if (_inspection == null) return;
-        if (SelectedDevice is { } device)
-            DeviceNote($"第 {device.DeviceRow} 行   ·   {device.ChannelCount} 个通道");
-        else if (_inspection.DeviceCount == 0)
-            DeviceNote("没有找到设备，可手动填写名称，留空时自动匹配唯一设备。", true);
-        else
-            DeviceNote($"找到 {_inspection.DeviceCount} 台设备。选中后会自动填入设备名称、驱动和行号。");
+        bool empty = _inspection.DeviceCount == 0;
+        var summary = SelectedDevice is { } device
+            ? $"第 {device.DeviceRow} 行   ·   {device.ChannelCount} 个通道"
+            : empty ? "没有找到设备，可手动填写名称，留空时自动匹配唯一设备。"
+            : $"找到 {_inspection.DeviceCount} 台设备。选中后会自动填入设备名称、驱动和行号。";
+        DeviceNote(_inspection.CatalogDescription + Environment.NewLine + summary, warning: empty);
     }
 }

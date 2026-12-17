@@ -15,12 +15,12 @@ from typing import Callable
 from engine.bridge_paths import bridge_root, powershell_executable
 from engine.core.errors import user_message
 from engine.core.mapping_rules import apply_naming_rules
-from engine.core.naming import native_driver, native_path, planned_name
+from engine.core.naming import native_driver, native_path, native_root, native_roots, planned_name
 from .stu_bindings import device_candidates, device_selector, root_alias, valid_channel_index, valid_vector_indices
 from engine.ir.models import BindingConfig, CanonicalTagIR, DiffAction, DiffItem, HmiChannelSnapshot, encode
 from .base import Execution, HmiCapabilities, IHmiTargetAdapter
 from .stu_catalog_guard import REFRESH, dirty_modules, require_saved, verify_data_catalog
-from .stu_python import SESSION_KEYS, digest, direct_argv, file_sha
+from .stu_python import SESSION_KEYS, digest, direct_argv, file_sha, publication_released
 from .tool_runner import bridge_command
 
 
@@ -152,6 +152,43 @@ class StuBridge:
             bridge._connection_sha = None
         return bridge
 
+    def _device_candidates(self, devices):
+        options = self.binding.hmi_options
+        path = getattr(self, "_target_path", None)
+        if path:
+            options = dict(options, full_path=path)
+        return device_candidates(devices, self.device, options)
+
+    def _pin_device_path(self, target):
+        """Keep the native parent chain across scans, unsaved edits and rereads."""
+        path = target.get("full_path")
+        previous = getattr(self, "_target_path", None)
+        requested = self.binding.hmi_options.get("full_path")
+        if path is None and not requested and previous is None:
+            return
+        if (not isinstance(path, (tuple, list)) or not path
+                or any(not isinstance(p, str) or not p.strip() or "\0" in p for p in path)
+                or path[-1] != target.get("name")
+                or target.get("parent_name", path[-2] if len(path) > 1 else "") != (path[-2] if len(path) > 1 else "")
+                or type(target.get("depth", 0)) is not int or target.get("depth", len(path) - 1) != len(path) - 1
+                or previous is not None and tuple(path) != previous):
+            raise ValueError("Stu 设备完整路径缺失或父链已变化，禁止继续操作")
+        if requested and not device_candidates([target], self.device, self.binding.hmi_options):
+            raise ValueError("Stu 设备完整路径与绑定不一致")
+        self._target_path = tuple(path)
+
+    def _native_target(self):
+        path = getattr(self, "_target_path", None)
+        if path:
+            return dict(device="/".join(path), full_path=list(path))
+        options = self.binding.hmi_options
+        target = dict(device=device_selector(self.device, options))
+        requested = options.get("full_path")
+        if requested:
+            target["full_path"] = (requested.replace("\\", "/").split("/") if isinstance(requested, str)
+                                   else list(requested))
+        return target
+
     def build_command(self, command, directory, *, spec=None, dry_run=True):
         """Build a fixed argument vector only. No shell, arbitrary flags or editor startup."""
         folder = Path(directory)
@@ -163,10 +200,13 @@ class StuBridge:
                     self.CLOSE, self.connection, self.project]
         argv = bridge_command(self.SCRIPT.parent)
         if command == self.SYNC:
-            target = device_selector(self.device, self.binding.hmi_options)
+            selector = self._native_target()
+            target = selector["device"]
             argv += ["sync-plc-online", "sync", "--driver", self.DRIVER, "--connection", self.connection,
                      "--project", self.project, "--device=" + target, "--aglink-cache", self.cache,
                      "--tags-file", str(folder / "tags.json"), "--out-dir", str(folder), "--timeout", "180"]
+            if "full_path" in selector:
+                argv.append("--stu-device-path=" + json.dumps(selector["full_path"], ensure_ascii=False, separators=(",", ":")))
             if self.policy == "native":
                 argv.extend(["--s7plus-direction-policy", "native"])
             if dry_run:
@@ -316,7 +356,7 @@ class StuBridge:
                     return None
                 if op == "device-catalog":
                     devices = row.get("devices", [])
-                    matches = device_candidates(row.get("devices", []), self.device, self.binding.hmi_options)
+                    matches = self._device_candidates(row.get("devices", []))
                     device = matches[0] if len(matches) == 1 else None
                     clean = row.get("device_doc_dirty") == 0
                 if op == "data-catalog":
@@ -328,7 +368,8 @@ class StuBridge:
                         clean = clean and row["next_offset"] == (None if len(records) == pin["count"] else len(records))
                 if op == "device-s7plus-plan":
                     plan = row
-            if not plan or plan["write_attempted"] is not False or plan["device"] != self.device:
+            if (not plan or plan["write_attempted"] is not False or plan["device"] != self.device
+                    or getattr(self, "_target_path", None) and plan.get("full_path") != list(self._target_path)):
                 return None
             if (plan["status"] in ("plan_conflicts", "no_selected_channels")
                     and plan["operation_phase"] == "build_channel_plan"):
@@ -593,11 +634,12 @@ $code = if ($exited) { $p.ExitCode } else { $null }
                        for key in ("device_count", "total_device_count"))
                 or not all(isinstance(d, dict) for d in devices)):
             raise RuntimeError("Stu 设备目录不完整")
-        matches = device_candidates(devices, self.device, self.binding.hmi_options)
+        matches = self._device_candidates(devices)
         if (len(matches) != 1 or matches[0].get("is_tag_device") is not True
                 or not isinstance(matches[0].get("ui_path"), str)):
             raise RuntimeError("Stu S7Plus 设备或驱动不匹配")
         selected = matches[0]
+        self._pin_device_path(selected)
         self._verify_ui(selected["ui_path"], module=selected.get("ui_module"))
         self.device = selected["name"]
         rows = selected.get("channels")
@@ -691,7 +733,7 @@ $code = if ($exited) { $p.ExitCode } else { $null }
                 trace.preimage = (trace.preimage[0], fresh)
                 # The old 03 page signatures belong to the dirty snapshot.
                 trace.prefetched_catalogs = None
-        target, = device_candidates(device["devices"], self.device, self.binding.hmi_options)
+        target, = self._device_candidates(device["devices"])
         connection_sha = bytes.fromhex(file_sha(self.connection))
         if self._connection_sha is not None and connection_sha != self._connection_sha:
             raise RuntimeError("Stu 连接已变化，禁止继续当前操作")
@@ -704,6 +746,8 @@ $code = if ($exited) { $p.ExitCode } else { $null }
             channel_count=target["channel_count"], project_sha=project_sha256, cache=self.cache,
             cache_sha=file_sha(self.cache), connection=self.connection, connection_sha=connection_sha.hex(),
             kinds={item.hmi_var_name: item.new_tag.mcgs_kind for item in items})
+        if getattr(self, "_target_path", None):
+            self._pin["device_options"]["full_path"] = list(self._target_path)
         if (trace and trace.fast and trace.auto_route and trace.pins and trace.preimage
                 and catalogs is trace.preimage[1] and trace.prefetched_catalogs):
             # Keep original page boundaries and request IDs. A collapsed data
@@ -826,6 +870,8 @@ $code = if ($exited) { $p.ExitCode } else { $null }
         if (not isinstance(plan, dict) or plan.get("ok") is not True or plan.get("status") != "planned"
                 or plan.get("write_attempted") is not False or plan.get("read_only") is not True):
             raise RuntimeError("Stu 未返回已核验的选点计划")
+        if not publication_released(plan):
+            raise RuntimeError("Stu 预检发布资源未确认释放，禁止继续或重放")
         if plan.get("apply_available") is not True:
             raise RuntimeError("Stu 原厂计划未确认可写，须核对设备工程键")
         policy = stages.get("direction_policy", {})
@@ -834,6 +880,8 @@ $code = if ($exited) { $p.ExitCode } else { $null }
         for stage in (plan, stages.get("05_device_s7plus_import")):
             if not isinstance(stage, dict):
                 continue
+            if getattr(self, "_target_path", None) and stage.get("full_path") != list(self._target_path):
+                raise RuntimeError("Stu 同步回执的设备父路径不符，禁止重放")
             if "ui_path" in stage:
                 self._verify_ui(stage["ui_path"], module=stage.get("ui_module"))
             location = stage.get("driver_location")
@@ -960,7 +1008,7 @@ $code = if ($exited) { $p.ExitCode } else { $null }
 
 def _add_name(binding: BindingConfig, item: DiffItem, tag: CanonicalTagIR) -> str:
     """Recheck the channel independently of the reviewed alias or naming rule."""
-    from engine.core.naming import alias_error, native_root, reviewed_channel
+    from engine.core.naming import alias_error, reviewed_channel
 
     if item.cleanup_mode == "name_conflict":
         raise ValueError(item.reason or "实时库变量名冲突，请核对 PLC 名称")
@@ -977,7 +1025,7 @@ def _add_name(binding: BindingConfig, item: DiffItem, tag: CanonicalTagIR) -> st
     driver = native_driver(binding)
     path = None
     if driver:
-        root = native_root(item.native_channel_path) if driver == "siemens_s7plus" else None
+        root = native_root(item.native_channel_path, tag=item.new_tag) if driver == "siemens_s7plus" else None
         path = reviewed_channel(binding, tag, native_path(binding, tag, root), item.native_channel_path)
     try:
         if driver or pending:
@@ -1035,15 +1083,17 @@ class McgsStuAdapter(IHmiTargetAdapter):
                 if name and (var.get("native_type") not in (1, 2) or var.get("native_type") != ch.get("var_type")):
                     raise ValueError("通讯状态槽或原生变量身份不一致")
                 continue
-            rooted = re.split(r"\.(?=(?:tags|blocks)\.)", path, maxsplit=1, flags=re.I)
-            symbolic = rooted[1] if len(rooted) > 1 else path
-            if len(rooted) == 1 and cpu and path.casefold().startswith(cpu.casefold() + "."):
+            # Display labels are not ownership evidence. Keep ambiguous paths intact.
+            root = native_root(path)
+            symbolic = path[len(root) + 1:] if root else path
+            if not root and not native_roots(path) and cpu and path.casefold().startswith(cpu.casefold() + "."):
                 symbolic = path[len(cpu) + 1:]
             result.append(HmiChannelSnapshot(
                 canonical_key="tia::" + symbolic, symbolic_path=symbolic, hmi_channel_path=path,
                 hmi_var_name=var.get("name", name), hmi_var_id=var.get("native_id"),
                 mcgs_kind=var.get("native_type", ch.get("var_type")),
-                rw_dir=ch["rw_dir"], comment=var.get("comment"), references=var.get("references")))
+                rw_dir=ch["rw_dir"], comment=var.get("comment"), references=var.get("references"),
+                native_scope="unknown" if cpu else ""))
         return result
 
     def snapshot(self, binding, *, raw_root=None):
@@ -1070,7 +1120,11 @@ class McgsStuAdapter(IHmiTargetAdapter):
             return read_inventory(binding, plc_tags=tags)
         from .stu_inventory import snapshot_full
         binding = self._native_binding(binding)
-        return snapshot_full(binding, raw_root, tags, self.fingerprint(binding), self.state_dir)
+        sha = self.fingerprint(binding)
+        if binding.hmi_mode == "offline_mcs" and native_driver(binding) == "inovance_freetag":
+            from .driver_registry import verify_project_driver
+            binding = verify_project_driver(binding, expected_sha256=sha)
+        return snapshot_full(binding, raw_root, tags, sha, self.state_dir)
 
     def read_references(self, channel):
         if channel.references is None:

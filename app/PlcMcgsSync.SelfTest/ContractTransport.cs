@@ -6,13 +6,13 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
-using PlcMcgsSync.App;
 
 namespace PlcMcgsSync.SelfTest;
 
 // An independent wire fixture. No sockets, Python process or real project files.
-internal sealed class ContractTransport(string authority = EngineApiClient.DefaultUrl) : HttpMessageHandler
+internal sealed class ContractTransport(string authority = "https://fixture.invalid") : HttpMessageHandler
 {
+    public HttpClient CreateClient() => new(this) { BaseAddress = new Uri(authority) };
     private sealed record Exchange(string Route, string Response, string? Body, HttpStatusCode Code);
     private readonly Queue<Exchange> _expected = new();
     public int Count { get; private set; }

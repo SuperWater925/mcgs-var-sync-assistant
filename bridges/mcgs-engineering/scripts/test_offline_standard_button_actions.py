@@ -1,5 +1,6 @@
 """Checks for the OEM-observed standard-button data object actions."""
 
+from test_factory_data import requires_templates
 import copy
 import sys
 import unittest
@@ -103,6 +104,7 @@ class StandardButtonActionReadback(unittest.TestCase):
                 result, = inspect_controls([(kind, payload)])
                 self.assert_semantics(result, mode, 'Probe', 17, 'unverified')
 
+    @requires_templates('Stu')
     def test_stu_project_factory_and_existing_edit_use_current_boolean_ids(self):
         modes = list(MODES)
         names = [f'Action{index}' for index in range(len(modes))]

@@ -71,10 +71,10 @@ class DeleteProofTests(unittest.TestCase):
         self.assertFalse(standalone["device_module_dirty"])
         validate_delete(standalone, orphan, [], self.device, **self.proof)
 
-    def test_member_edge_requires_verified_device_and_complete_target_boundary(self):
+    def test_scalar_edge_requires_verified_device_and_exact_target(self):
         source, root = "MCGS.设备窗口.设备0", "MCGS.数据对象.旧温度"
         state = dict(target_linker=root, first_reference_linker=source, status=1)
-        for owner, suffix, valid in ((source, ".PV.Value", True), (source, "", True),
+        for owner, suffix, valid in ((source, ".PV.Value", False), (source, "", True),
                                      (source, "设定.PV", False), (source, ".", False),
                                      (source, "..PV", False), ("MCGS.设备窗口.设备1", ".PV", False),
                                      ("MCGS.用户窗口.设备0", ".PV", False)):
@@ -93,6 +93,19 @@ class DeleteProofTests(unittest.TestCase):
         graph = dict(before_reference=state, registered_incoming_edges=[
             dict(source=source, target=root + ".PV"), dict(source="画面1", target=root)])
         self.assertIn("画面1", business_edges(graph, self.device, "旧温度", verified_binding=True))
+
+    def test_independent_dotted_scalar_is_neither_parent_nor_suffix(self):
+        rows = [("Tag" + str(i), name, i, 2, 2) for i, name in enumerate(("A", "B", "A.B"), 1)]
+        inventory = (rows, {r[2]: (r[1], 2, "") for r in rows}, [])
+        for row in rows:
+            targets = [dict(name=row[1], native_id=row[2])]
+            result = delete_receipt(targets, [row], self.device, inventory=inventory)
+            result["registered_incoming_edges"][0]["target"] = "Data.A.B"
+            if row[1] == "A.B":
+                validate_delete(result, targets, [row], self.device, inventory=inventory)
+            else:
+                with self.assertRaisesRegex(ValueError, "未授权"):
+                    validate_delete(result, targets, [row], self.device, inventory=inventory)
 
     def test_only_original_selected_channels_can_be_removed(self):
         for table, field, bad in (

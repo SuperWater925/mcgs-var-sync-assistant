@@ -142,9 +142,17 @@ class CanonicalTagIR(JsonModel):
     alias_locked: bool = False
     rw_dir: int | None = None
     comment_available: bool = True
+    unit_name: str | None = None
+    folder_path: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         from engine.core.comments import normalize_comment
+        if (self.unit_name is not None and not isinstance(self.unit_name, str)
+                or not isinstance(self.folder_path, (tuple, list))
+                or any(not isinstance(p, str) or not p for p in self.folder_path)):
+            raise ValueError("无效的软件单元或分组路径")
+        self.unit_name = self.unit_name or None
+        self.folder_path = list(self.folder_path)
         self.comment = normalize_comment(self.comment)
         self.normalized_key = self.canonical_key.casefold()
         if self.addressing_mode not in ("symbolic", "absolute", "hybrid"):
@@ -152,6 +160,7 @@ class CanonicalTagIR(JsonModel):
         if not self.content_hash:
             payload = {k: v for k, v in vars(self).items()
                        if not k.startswith(("source_", "hmi_"))
+                       and (k not in ("unit_name", "folder_path") or v)
                        and k not in ("content_hash", "alias_locked", "rw_dir")}
             raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
             self.content_hash = hashlib.sha256(raw).hexdigest()
@@ -172,6 +181,17 @@ class HmiChannelSnapshot(JsonModel):
     rw_dir: int | None = None
     references: list[str] | None = field(default_factory=list)
     string_length: int | None = None
+    # The owner and alias come from the decoded root member, never a path prefix.
+    native_cpu: str = ""
+    native_root: str = ""
+    native_scope: Literal["", "selected", "foreign", "unknown", "unresolved"] = ""
+    unresolved_parts: list[str | int] = field(default_factory=list)
+
+    @property
+    def occupancy_only(self) -> bool:
+        if not self.native_scope:
+            return bool(self.native_cpu or self.native_root)
+        return self.native_scope != "selected" or not self.native_cpu or not self.native_root
 
 
 class DiffAction(StrEnum):
@@ -213,9 +233,20 @@ class DiffItem(JsonModel):
     blocked_by_references: bool = False
     cleanup_mode: str = ""
     native_channel_path: str = ""
+    approved_channel_paths: tuple[str, ...] = ()
+    bound_channels: tuple[str, ...] = ()
 
     def __post_init__(self):
         self.action = DiffAction(self.action)
+        paths = self.approved_channel_paths
+        if (not isinstance(paths, (tuple, list)) or any(not isinstance(p, str) or not p for p in paths)
+                or len({p.casefold() for p in paths}) != len(paths)):
+            raise ValueError("获准退役的通道路径无效或重复")
+        self.approved_channel_paths = tuple(paths)
+        if not isinstance(self.bound_channels, (tuple, list)) or any(
+                not isinstance(path, str) or not path.strip() for path in self.bound_channels):
+            raise ValueError("绑定通道列表无效")
+        self.bound_channels = tuple(self.bound_channels)
         for name in ("old_tag", "new_tag"):
             tag = getattr(self, name)
             if isinstance(tag, dict):
@@ -231,6 +262,10 @@ class DiffItem(JsonModel):
             del row["cleanup_mode"]
         if not self.native_channel_path:
             del row["native_channel_path"]
+        if not self.approved_channel_paths:
+            row.pop("approved_channel_paths", None)
+        if not self.bound_channels:
+            row.pop("bound_channels", None)
         return row
 
     def to_dict(self) -> dict:

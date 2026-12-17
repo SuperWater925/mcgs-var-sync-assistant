@@ -17,12 +17,15 @@ public partial class BindingWindow : Window
     private string _plc = "";
     private string _hmi = "";
     private readonly IEngineApi? _api;
+    private readonly EngineSession? _openingSession;
     private bool _saving;
+    private bool _restoringSource;
 
     public BindingWindow(BindingInfo? original, IEngineApi? api = null)
     {
         InitializeComponent();
         _api = api;
+        _openingSession = (api as EngineApiClient)?.CurrentSession;
         var area = SystemParameters.WorkArea;
         double height = Math.Max(1, area.Height - 24);
         double width = Math.Max(1, area.Width - 24);
@@ -31,7 +34,11 @@ public partial class BindingWindow : Window
         Height = Math.Min(Height, height);
         Width = Math.Min(Width, width);
         Title = original is null ? "＋ 添加工程" : "修改设置";
-        Result = original ?? new BindingInfo();
+        Result = original == null ? new BindingInfo() : original with
+        {
+            PlcFilter = PlatformOptions.PublicFilter(original),
+            HmiOptions = BindingOptions.PublicCopy(original.HmiOptions)
+        };
         BindingName.Text = Result.Name;
         PlcPlatform.SelectedValue = Result.PlcPlatform;
         HmiPlatform.SelectedValue = Result.HmiPlatform;
@@ -57,18 +64,33 @@ public partial class BindingWindow : Window
         InitializeDrivers();
         InitializeCpuInspection();
         Closing += (_, e) => e.Cancel = _saving;
-        if (PlatformOptions.HasRawRoot(Result))
-        {
-            OfflineXml.Visibility = Visibility.Visible;
-            OfflineXml.Text = $"更换 PLC 工程或 CPU 后，将不再读取此离线文件夹　{Result.PlcFilter["raw_root"]}";
-            OfflineXml.ToolTip = OfflineXml.Text;
-        }
+    }
+
+    private void RefreshSourceHint()
+    {
+        SourceHint.Text = PlcPath.Text.Length == 0 && CurrentOptions().CanKeepEmptyPath(Result, _plc)
+            ? "此工程通过 iFA 在线读取。查找 CPU 或保存设置时，工程路径可继续留空。"
+            : PlatformOptions.PathHint(_plc, PlcPath.Text);
+        bool offline = _plc == Result.PlcPlatform && PlatformOptions.HasRawRoot(Result);
+        OfflineXml.Visibility = offline ? Visibility.Visible : Visibility.Collapsed;
+        OfflineXml.Text = offline ? $"更换工程、CPU、读取方式或接口地址后将停用此离线文件夹　{Result.PlcFilter["raw_root"]}" : "";
+        OfflineXml.ToolTip = offline ? OfflineXml.Text : null;
+    }
+
+    private void IfaSourceChanged(object sender, RoutedEventArgs e)
+    {
+        if (_restoringSource || _plc != PlatformOptions.Ifa) return;
+        ResetCpuInspection();
+        // Drop the draft's export even if the user toggles back before saving.
+        if (Result.PlcPlatform == PlatformOptions.Ifa)
+            Result = Result with { PlcFilter = PlatformOptions.PublicFilter(Result, dropRawRoot: true) };
+        RefreshSourceHint();
     }
 
     private PlatformOptions CurrentOptions() =>
         new(GvlNames.Text, UseOpenApi.IsChecked == true, IfaAddress.Text,
             Vendor.SelectedItem is ComboBoxItem item && item.Content?.ToString() == Vendor.Text
-                ? item.Tag?.ToString() ?? "" : Vendor.Text.Trim(), Prefixes.Text, IfaTool.Text);
+                ? item.Tag?.ToString() ?? "" : Vendor.Text.Trim(), Prefixes.Text);
 
     private void UpdateSource()
     {
@@ -82,9 +104,13 @@ public partial class BindingWindow : Window
         var (path, cpu, options) = _sources.GetValueOrDefault(_plc, ("", "", new PlatformOptions()));
         PlcPath.Text = path;
         GvlNames.Text = options.Gvls;
-        UseOpenApi.IsChecked = options.UseOpenApi;
-        IfaAddress.Text = options.IfaAddress;
-        IfaTool.Text = options.IfaTool;
+        _restoringSource = true;
+        try
+        {
+            UseOpenApi.IsChecked = options.UseOpenApi;
+            IfaAddress.Text = options.IfaAddress;
+        }
+        finally { _restoringSource = false; }
         if (_legacyVendor is not null) Vendor.Items.Remove(_legacyVendor);
         _legacyVendor = null;
         CodesysVendor.Visibility = _plc is PlatformOptions.Xml or PlatformOptions.Table
@@ -111,7 +137,7 @@ public partial class BindingWindow : Window
             PlatformOptions.Xml => "PLC 变量文件",
             _ => "PLC 工程"
         };
-        SourceHint.Text = PlatformOptions.PathHint(_plc, path);
+        RefreshSourceHint();
         ValidationError.Text = "";
     }
 
@@ -138,9 +164,6 @@ public partial class BindingWindow : Window
         if (string.IsNullOrWhiteSpace(BindingName.Text))
             BindingName.Text = Path.GetFileName(Path.TrimEndingDirectorySeparator(picker.FolderName));
     }
-
-    private void BrowseIfaTool(object sender, RoutedEventArgs e) =>
-        Browse(IfaTool, "选择 iFA 接口工具", "应用程序 (*.exe)|*.exe|所有文件 (*.*)|*.*");
 
     private void BrowseHmi(object sender, RoutedEventArgs e)
     {
@@ -209,13 +232,19 @@ public partial class BindingWindow : Window
         try
         {
             using var request = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            Result = _api == null ? saved : await _api.SaveBindingAsync(saved, request.Token);
+            Result = _api switch
+            {
+                null => saved,
+                EngineApiClient client => await client.SaveFromEditorAsync(saved, _openingSession!, request.Token),
+                _ => await _api.SaveBindingAsync(saved, request.Token)
+            };
         }
         catch (Exception ex)
         {
             (Owner as MainWindow)?.RecordDiagnostic(ex.Message);
             ValidationError.Text = ex switch
             {
+                EngineIdentityException => ex.Message,
                 System.Net.Http.HttpRequestException { StatusCode: null } => "本地服务已断开。设置仍在此窗口，重新连接后再保存。",
                 OperationCanceledException => "保存超时，请刷新工程列表确认是否已保存。",
                 _ => Display.FriendlyError(ex.Message)

@@ -60,10 +60,7 @@ def stu_engine_payload(skill, read):
     name = manifest.get('file')
     if manifest.get('family') != 'stu' or len(bundle._relative(name)) != 1 or not name.lower().endswith('.dll'):
         raise ValueError('The Stu publisher manifest must identify one own DLL')
-    sources = source_rows(manifest, 'sources')
-    manifest_inputs = json.dumps(sorted(sources.items()), ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if sha256(manifest_inputs) != bundle.stu_engine_source_sha256(skill):
-        raise ValueError('The precompiled Stu engine does not match the complete current source contract')
+    bundle.verify_stu_sources(skill, manifest, require_index=True)
     engine = read(name)
     if not engine or sha256(engine) != manifest.get('sha256'):
         raise ValueError('The precompiled Stu DLL differs from its publisher manifest')

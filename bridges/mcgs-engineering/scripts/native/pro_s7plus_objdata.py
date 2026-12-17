@@ -10,7 +10,7 @@ import struct
 
 import mcs_device_freetag as shared
 import mcgs_native_zip as envelope
-from 对象归档 import validate_objects
+from 对象归档 import validate_objects, 对象
 
 
 def _load_format():
@@ -93,10 +93,11 @@ def make_device_objdata_record(name, kind, obj_id, comment="", unit=""):
         raise ValueError("Invalid Pro scalar kind or CString")
     record = shared.make_device_objdata_record(name=name, kind=kind, obj_id=obj_id,
                                              comment=comment, unit=unit)
+    # Keep new scalars editable until the destination framing is known.
+    # Existing ProRecord instances always retain their complete original bytes.
+    record.suffix = tuple(record.suffix)
     record.tail = []
-    data = record.encode()
-    return ProRecord(shared.BinaryCursor(data).read_mfc_string(), obj_id, kind,
-                     tuple(record.suffix[:7]), (), data)
+    return record
 
 
 def serialize_objdata_blob(original_raw, version, objects):
@@ -104,9 +105,21 @@ def serialize_objdata_blob(original_raw, version, objects):
     if original[:4] != version:
         raise ValueError("Pro ObjData version preimage mismatch")
     validate_objects(objects)
+    additions = [obj for obj in objects if isinstance(obj, 对象)]
+    if additions:
+        source = _format.variables(original)
+        if source.record_tail not in (0, 12):
+            raise ValueError("Cannot append to ambiguous Pro ObjData record tail layout")
+        # Use the scalar factory defaults for the extended layout. Never clone
+        # opaque per-object values (alarm state, group links or other flags).
+        for obj in additions:
+            obj.tail = [0, 2, 0] if source.record_tail else []
     body = struct.pack("<I", len(objects)) + b"".join(obj.encode() for obj in objects)
     plain = version + struct.pack("<I", len(body)) + body
     if plain != original:
-        if _format.pack_variables(_format.variables(plain)) != plain:
+        candidate = _format.variables(plain)
+        if additions and candidate.record_tail != source.record_tail:
+            raise ValueError("Pro ObjData record tail layout changed during append")
+        if _format.pack_variables(candidate) != plain:
             raise ValueError("Pro ObjData candidate failed format roundtrip")
     return envelope.pack_like(original_raw, plain)

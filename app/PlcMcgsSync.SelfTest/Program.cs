@@ -22,14 +22,32 @@ async Task Reject<T>(Func<Task> operation, string expected) where T : Exception
     throw new Exception("未拦截异常响应 " + expected);
 }
 
-using var wire = new ContractTransport();
+using var wire = new ContractTransport(EngineApiClient.DefaultUrl);
 using var http = new HttpClient(wire);
-IEngineApi api = new EngineApiClient(http);
-
+var direct = new EngineApiClient(http);
+await Reject<EngineIdentityException>(() => direct.GetBindingsAsync(), "尚未确认");
 wire.Expect("GET /api/health",
     """{"ok":true,"service":"PlcMcgsSync.Engine","version":"0.1.0","active_watchers":["b1"]}""");
+await Reject<EngineIdentityException>(() => direct.HealthAsync(), "code_root");
+await Reject<EngineIdentityException>(() => direct.SaveBindingAsync(new BindingInfo()), "尚未确认");
+IEngineApi api = new EngineApiClient(http, new StartupOptions(EngineRoot: AppContext.BaseDirectory));
+wire.Expect("GET /api/health", JsonSerializer.Serialize(new
+{
+    ok = true, service = "PlcMcgsSync.Engine", version = "0.1.0", active_watchers = new[] { "b1" },
+    code_root = AppContext.BaseDirectory, db_path = @"D:\Mock\main.sqlite3", pid = 21,
+    instance_id = "engine-21", python_executable = @"D:\Mock\python.exe", process_started_at = "2026-12-15T01:00:01Z"
+}));
 var health = await api.HealthAsync();
 Check(health.Version == "0.1.0" && health.ActiveWatchers is ["b1"], "health");
+Check(Display.VersionSummary("0.1.3", health) == "桌面发行版 v0.1.3    ·    引擎接口版本 0.1.0" &&
+    Display.VersionSummary("0.1.3", health with { Version = "" }).EndsWith("未获取"), "N29 发行版与接口版本独立");
+Check(EngineIdentity.SameInstance(health, health with { ActiveWatchers = [] }) &&
+    !EngineIdentity.SameInstance(health, health with { InstanceId = "replacement" }) &&
+    !EngineIdentity.SameInstance(health, health with { Pid = 22 }) &&
+    !EngineIdentity.SameInstance(health, health with { ProcessStartedAt = "2026-12-15T02:00:01Z" }) &&
+    !EngineIdentity.SameInstance(health, health with { DbPath = @"D:\Mock\other.sqlite3" }) &&
+    !EngineIdentity.SameInstance(health, health with { PythonExecutable = @"D:\Mock\other.exe" }),
+    "相同端口、相同进程号仍需核对实例、启动时间、台账和解释器");
 
 const string fields = """
     "name":"试验台","plc_platform":"tia_portal","plc_project_path":"D:\\测试.ap21","plc_cpu":"PLC_1",
@@ -100,6 +118,10 @@ wire.Expect("POST /api/bindings/b1/apply",
 var dry = await api.ApplyAsync("b1", ReviewRow.Request("r1", [new ReviewRow(diff[1], true, false) { Selected = true }], true));
 Check(dry.Status == "dry_run" && dry.BackupId is null, "dry_run");
 wire.Expect("POST /api/bindings/b1/apply",
+    """{"ok":true,"binding_id":"other","run_id":"r1","status":"dry_run","applied_count":0,"skipped_count":0}""",
+    """{"run_id":"r1","item_ids":["i1"],"rename_modes":{},"dry_run":true}""");
+await Reject<JsonException>(() => api.ApplyAsync("b1", new("r1", ["i1"], new(), true)), "不匹配");
+wire.Expect("POST /api/bindings/b1/apply",
     """{"ok":true,"run_id":"r1","status":"applied","applied_count":2,"skipped_count":0,"backup_id":"s1","details":[{"item_id":"i2"}]}""",
     """{"run_id":"r1","item_ids":["i1","i2"],"rename_modes":{"i2":"keep_hmi_alias"},"dry_run":false}""");
 var apply = await api.ApplyAsync("b1", new("r1", ["i1", "i2"], new() { ["i2"] = "keep_hmi_alias" }, false));
@@ -121,6 +143,37 @@ foreach (var payload in new[]
     var runs = await api.GetRunsAsync("b1");
     Check(runs is [{ RunId: "r1", Status: "pending_confirmation", Summary.TotalItems: 3, Plan.Items.Length: 3, AppliedIds: ["i1"] }],
         "runs / plan_json");
+}
+
+// Exercise both plan readers. Only the first object unambiguously identifies this device.
+const string devicePlan = """
+    {"run_id":"r1","binding_id":"b1","policy":"option_a","summary":{"total_items":2},
+     "items":[{"item_id":"first","action":"ADD","hmi_references":[]},
+       {"item_id":"second","action":"DELETE","execution_tier":"auto_apply","blocked_by_references":true,
+        "hmi_references":[
+          {"window":"设备窗口","full_path":["TCP","Dev","2"],"device_name":"2"},
+          "MCGS.设备窗口.TCP.Dev.2",
+          {"window":"设备窗口","full_path":["TCP.Dev","2"]},
+          {"window":"设备窗口","full_path":["TCP","Dev.2"]},
+          {"window":"画面","full_path":["TCP","Dev","2"]},
+          {"window":"设备窗口","full_path":["TCP","Dev","2"],"device_name":"3"},
+          {"window":"设备窗口","full_path":["TCP","Dev",2]},
+          {"window":"设备窗口","full_path":["TCP","Dev","2"],"script":"运行"}]}]}
+    """;
+wire.Expect("POST /api/bindings/b1/scan", """{"ok":true,"run_id":"r1","plan":""" + devicePlan + "}", manual);
+wire.Expect("GET /api/bindings/b1/runs", history + "\"plan_json\":" + JsonSerializer.Serialize(devicePlan) + "}]}");
+foreach (var received in new[] { (await api.ScanAsync("b1", new())).Plan, (await api.GetRunsAsync("b1"))[0].Plan! })
+{
+    var resolved = ReviewRow.ForDevice(received, "2", ["TCP", "Dev", "2"]);
+    var reviewed = new ReviewRow(resolved.Items[1], true, false);
+    Check(reviewed is { OwnDeviceBinding: true, ReferenceCount: 7, Safe: false, Selected: false } &&
+        reviewed.Item.HmiReferences![0] == "MCGS.设备窗口.TCP.Dev.2" && reviewed.ReferenceLines.Length == 8,
+        "扫描与历史只扣除完整匹配的结构化设备，保留扁平、异父、画面、脚本和无效身份");
+    var switched = ReviewRow.ForDevice(resolved, "2", ["TCP.Dev", "2"]);
+    Check(switched.Items[1].HmiReferences is { Length: 7 } refs &&
+        refs[0] == received.Items[1].HmiReferences![0] && refs[1] == "MCGS.设备窗口.TCP.Dev.2" &&
+        ReviewRow.ForDevice(switched, null).Items[1].HmiReferences is { Length: 8 },
+        "切换设备时恢复原始分段及顺序，始终保留同文扁平引用");
 }
 
 wire.Expect("GET /api/events?since_id=4200000000", """
@@ -166,14 +219,6 @@ wire.Expect("POST /api/bindings/b1/rollback/s%231",
     """{"ok":true,"backup_id":"s#1","restored_path":"D:\\测试.MCS","sha256":"ff01"}""", "{}");
 Check(await api.RollbackAsync("b1", "s#1") == new RollbackResult("s#1", @"D:\测试.MCS", "ff01"), "rollback");
 
-wire.Expect("GET /api/health", """{"ok":false,"error":"暂不可用"}""");
-await Reject<InvalidOperationException>(() => api.HealthAsync(), "暂不可用");
-wire.Expect("GET /api/health", """{"ok":false,"error":"引擎忙"}""", code: HttpStatusCode.ServiceUnavailable);
-await Reject<HttpRequestException>(() => api.HealthAsync(), "引擎忙");
-wire.Expect("GET /api/health", "unavailable", code: HttpStatusCode.BadGateway);
-await Reject<HttpRequestException>(() => api.HealthAsync(), "502");
-wire.Expect("GET /api/health", "{}");
-await Reject<JsonException>(() => api.HealthAsync(), "操作是否成功");
 wire.Expect("POST /api/bindings/b1/scan", scan.Replace("b1", "other"), manual);
 await Reject<JsonException>(() => api.ScanAsync("b1", new()), "不匹配");
 wire.Expect("POST /api/bindings/b1/scan", scan.Replace("i2", "i1"), manual);
@@ -183,6 +228,15 @@ await Reject<JsonException>(() => api.GetBackupsAsync("b1"), "不匹配");
 wire.Expect("POST /api/bindings/b1/rollback/s1", """{"ok":true,"backup_id":"s2"}""", "{}");
 await Reject<JsonException>(() => api.RollbackAsync("b1", "s1"), "恢复结果不完整");
 await Reject<ArgumentException>(() => api.ApplyAsync("b1", new("r1", [], new(), false)), "勾选要同步的变量");
+wire.Expect("GET /api/health", """{"ok":false,"error":"暂不可用"}""");
+await Reject<InvalidOperationException>(() => api.HealthAsync(), "暂不可用");
+await Reject<EngineIdentityException>(() => api.GetBindingsAsync(), "尚未确认");
+wire.Expect("GET /api/health", """{"ok":false,"error":"引擎忙"}""", code: HttpStatusCode.ServiceUnavailable);
+await Reject<HttpRequestException>(() => api.HealthAsync(), "引擎忙");
+wire.Expect("GET /api/health", "unavailable", code: HttpStatusCode.BadGateway);
+await Reject<HttpRequestException>(() => api.HealthAsync(), "502");
+wire.Expect("GET /api/health", "{}");
+await Reject<JsonException>(() => api.HealthAsync(), "操作是否成功");
 wire.AssertComplete();
 Console.WriteLine($"PASS  §6.2  12/12 routes  |  {wire.Count} mock HTTP exchanges  |  no network");
 var notifications = NotificationTests.Run();
@@ -199,12 +253,18 @@ var modes = await ModeTests.RunAsync();
 var execution = ExecutionModeTests.Run();
 var reports = ReportTests.Run();
 var product = await UpgradeTests.RunAsync();
+var races = await SessionRaceTests.RunAsync(Check);
+Console.WriteLine($"PASS  N13 delayed probes, conflicts and stale forms  |  {races} mock HTTP exchanges");
 var tray = await TrayBaselineTests.RunAsync();
 var driverApi = await DriverApiTests.RunAsync();
 var cpus = await PlcCpuTests.RunAsync();
 var reviewPolicy = await ReviewPolicyTests.RunAsync();
 var workflow = await ScanWorkflowTests.RunAsync();
 var reviewSelection = ReviewSelectionTests.Run();
+var views = await ViewIdentityTests.RunAsync();
+var restores = await RestoreHistoryTests.RunAsync();
+Console.WriteLine($"PASS  N22 restore history  |  {restores.Checks} checks  |  {restores.Exchanges} mock HTTP exchanges");
+Console.WriteLine($"PASS  P2-17 + N22 delayed review, selection and page changes  |  {views.Checks} checks  |  {views.Exchanges} mock HTTP exchanges");
 var matrix = DriverMatrixTests.Run();
 var selection = DriverSelectionTests.Run();
 Console.WriteLine($"PASS  v1 {legacy} | platforms {platforms} | reports {reports} | modes + port + 8 bindings {product.Checks}");
@@ -216,4 +276,4 @@ Console.WriteLine($"PASS  §6.6  execution modes + driver capability + native F4
 Console.WriteLine($"PASS  §6.6  execution evidence  |  {execution} checks");
 Console.WriteLine($"PASS  §6.8  preview and one-click sync  |  {workflow.Checks} checks  |  {workflow.Exchanges} mock HTTP exchanges");
 Console.WriteLine($"PASS  review selection and filtered header states  |  {reviewSelection} checks");
-Console.WriteLine($"PASS  offline {legacy + flexible.Checks + platforms + modes.Checks + execution + reports + product.Checks + tray.Checks + driverApi.Checks + matrix + selection + cpus.Checks + reviewPolicy.Checks + workflow.Checks + reviewSelection + wording + notifications + alwaysOnTop + launcher} checks  |  {wire.Count + flexible.Exchanges + product.Exchanges + tray.Exchanges + driverApi.Exchanges + cpus.Exchanges + reviewPolicy.Exchanges + modes.Exchanges + workflow.Exchanges} mock HTTP exchanges");
+Console.WriteLine($"PASS  offline {legacy + flexible.Checks + platforms + modes.Checks + execution + reports + product.Checks + tray.Checks + driverApi.Checks + matrix + selection + cpus.Checks + reviewPolicy.Checks + workflow.Checks + reviewSelection + wording + notifications + alwaysOnTop + launcher + views.Checks + restores.Checks} checks  |  {wire.Count + flexible.Exchanges + product.Exchanges + tray.Exchanges + driverApi.Exchanges + cpus.Exchanges + reviewPolicy.Exchanges + modes.Exchanges + workflow.Exchanges + views.Exchanges + restores.Exchanges + races} mock HTTP exchanges");

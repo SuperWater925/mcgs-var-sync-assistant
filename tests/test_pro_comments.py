@@ -36,7 +36,10 @@ class ProComments(unittest.TestCase):
     def test_native_length_and_normalization(self):
         self.assertEqual(notes.comment("  中文\r\n\" / 英文 \t"), "中文\n\" / 英文")
         self.assertEqual(notes.comment("🧪" * 2048), "🧪" * 2048)
-        self.assertEqual(notes.comment("🧪" * 2048 + "a"), "🧪" * 2048)
+        with self.assertRaisesRegex(ValueError, "4096"):
+            notes.comment("🧪" * 2048 + "a")
+        with self.assertRaisesRegex(ValueError, "4096"):
+            notes.comment("x" * 4095 + "🧪")
         self.assertEqual(notes.comment("x\0y"), "xy")
 
     @unittest.skipUnless(native_enabled() and sys.platform == "win32" and all(

@@ -68,6 +68,46 @@ namespace McgsInternalBridge {
                 return dev.IsTagDevice && dev.DataTagPointer != IntPtr.Zero && dev.HelperPointer != IntPtr.Zero;
             }
 
+            private static HashSet<string> ScalarReleases(DeviceRecord device, List<ChannelRecord> selected,
+                Dictionary<string, VariableRecord> variables, HashSet<int> ambiguousIds,
+                IEnumerable<ReferenceEdge> ownerEdges, Func<IntPtr, string> readPath) {
+                var deleting = new HashSet<ChannelRecord>(selected);
+                var cleared = new Dictionary<int, VariableRecord>();
+                var names = new HashSet<string>(StuNameComparer.Instance);
+                foreach (var ch in selected) {
+                    if (String.IsNullOrEmpty(ch.VarName)) {
+                        Require(ch.ObjId <= 0, "Unresolved Stu object ID on an unnamed channel.");
+                        continue;
+                    }
+                    VariableRecord v;
+                    Require(variables.TryGetValue(ch.VarName, out v) && !v.Ambiguous && !ambiguousIds.Contains(v.Id) &&
+                        v.Kind >= 1 && v.Kind <= 3 && ch.VarType == v.Kind && (ch.ObjId == 0 || ch.ObjId == v.Id),
+                        "Unproven Stu scalar channel identity: " + ch.TagName);
+                    cleared[v.Id] = v;
+                    names.Add(v.Name);
+                }
+                foreach (var ch in device.Channels) {
+                    if (deleting.Contains(ch)) continue;
+                    VariableRecord v;
+                    if (names.Contains(ch.VarName)) {
+                        v = variables[ch.VarName];
+                        Require(ch.ObjId == 0 || ch.ObjId == v.Id, "Conflicting surviving Stu channel ID.");
+                        cleared.Remove(v.Id);
+                    } else if (ch.ObjId != 0 && cleared.ContainsKey(ch.ObjId)) {
+                        throw new InvalidOperationException("Conflicting surviving Stu channel name.");
+                    }
+                }
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var v in cleared.Values) {
+                    string path = readPath(v.Object);
+                    Require(!String.IsNullOrEmpty(path) &&
+                        (ScalarPath(path, v.Name) || path.EndsWith("." + v.Name, StringComparison.OrdinalIgnoreCase))
+                        && paths.Add(path), "Missing or ambiguous Stu scalar path.");
+                }
+                return new HashSet<string>(ownerEdges.Where(edge => paths.Contains(edge.Target))
+                    .Select(edge => edge.Key), StringComparer.OrdinalIgnoreCase);
+            }
+
             private static void VerifyVariableSurvivor(VariableSnapshot before, VariableRecord actual) {
                 Require(actual.Object == before.Object && actual.Id == before.Id && actual.Kind == before.Kind &&
                     actual.Name == before.Name && actual.Comment == before.Comment && actual.Unit == before.Unit &&
@@ -135,6 +175,29 @@ namespace McgsInternalBridge {
                 result["error"] = message;
             }
 
+            private static string ReadDeleteRequest(string action, IDictionary<string, object> options,
+                out StuDeletion.Request req, out DeviceSelector selector) {
+                // The shared delete contract validates the operation and leaf. Keep the
+                // optional path separate and require every segment on the same native row.
+                selector = null;
+                object path = null;
+                if (action == DeviceChannelDeleteAction && options != null && options.TryGetValue("full_path", out path)) {
+                    if (!(path is System.Collections.IList)) {
+                        req = null;
+                        return "bad_fields";
+                    }
+                    options = new Dictionary<string, object>(options);
+                    options.Remove("full_path");
+                }
+                string error = StuDeletion.DeleteContract.Parse(action, options, out req);
+                if (error == null && req != null && action == DeviceChannelDeleteAction) {
+                    var target = new Dictionary<string, object> { {"device", req.Device} };
+                    if (path != null) target.Add("full_path", path);
+                    selector = DeviceSelector.Read(target);
+                }
+                return error;
+            }
+
             internal void ApplyOnlineDelete(string action, object rawOptions, Dictionary<string, object> result) {
                 var timer = Stopwatch.StartNew();
                 bool isChannelOnly = action == DeviceChannelDeleteAction;
@@ -162,7 +225,8 @@ namespace McgsInternalBridge {
                     VerifyFeature(Abi, action);
                     var options = rawOptions as IDictionary<string, object>;
                     StuDeletion.Request req;
-                    string parseError = StuDeletion.DeleteContract.Parse(action, options, out req);
+                    DeviceSelector selector;
+                    string parseError = ReadDeleteRequest(action, options, out req, out selector);
                     if (parseError != null || req == null) {
                         RejectDelete(result, parseError ?? "bad_fields",
                             "Stu online delete request failed schema validation: " + (parseError ?? "bad_fields"));
@@ -228,7 +292,6 @@ namespace McgsInternalBridge {
                     var externalRefs = new List<object>();
 
                     if (isChannelOnly) {
-                        var selector = DeviceSelector.Read(new Dictionary<string, object> { {"device", req.Device} });
                         var candidates = allDevices.Where(dev => dev.IsTagDevice && selector.Matches(dev)).ToArray();
                         if (candidates.Length > 1) {
                             RejectDelete(result, "ambiguous_device", "Specify the parent path for Stu device " + req.Device);
@@ -240,6 +303,7 @@ namespace McgsInternalBridge {
                             return;
                         }
                         DeviceRecord targetDev = candidates[0];
+                        WriteDeviceIdentity(result, targetDev);
                         var byTag = new Dictionary<string, List<ChannelRecord>>(StuNameComparer.Instance);
                         foreach (var ch in targetDev.Channels) {
                             List<ChannelRecord> list;
@@ -320,7 +384,7 @@ namespace McgsInternalBridge {
                             string varPath = ReferencePath(rec.Object);
                             targetVarPaths[rec.Id] = varPath;
                             var refState = ReadReference(varPath);
-                            var incoming = IncomingEdges(refGraph, varPath);
+                            var incoming = ScalarIncomingEdges(refGraph, varPath);
                             foreach (var edge in incoming) {
                                 incomingReceipt.Add(new Dictionary<string, object> {
                                     {"source", edge.Source},
@@ -430,20 +494,8 @@ namespace McgsInternalBridge {
                         // Determine which registered owner links may disappear before
                         // any native write. Other devices, remaining bindings on this
                         // device and business consumers must retain their references.
-                        var deleting = new HashSet<ChannelRecord>(pair.Value);
-                        var remaining = new HashSet<string>(dev.Channels.Where(ch => !deleting.Contains(ch))
-                            .Select(ch => ch.VarName), StuNameComparer.Instance);
-                        var release = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        var cleared = pair.Value.Select(ch => ch.VarName).Where(name => !String.IsNullOrEmpty(name) &&
-                            !remaining.Contains(name)).Distinct(StuNameComparer.Instance);
-                        var ownerEdges = refGraph.Where(edge => ownsEdge(edge.Source, dev)).ToArray();
-                        foreach (var name in cleared) {
-                            VariableRecord variable;
-                            if (!varByName.TryGetValue(name, out variable)) continue;
-                            string path = ReferencePath(variable.Object);
-                            foreach (var edge in ownerEdges)
-                                if (UnderReferencePath(edge.Target, path)) release.Add(edge.Key);
-                        }
+                        var release = ScalarReleases(dev, pair.Value, varByName, ambiguousIds,
+                            refGraph.Where(edge => ownsEdge(edge.Source, dev)), ReferencePath);
                         releases.Add(dev, release);
                         allowedRemovals.UnionWith(release);
                         string key = leaves[dev.Name].Count() == 1 ? dev.Name : String.Join("/", dev.FullPath);
@@ -572,7 +624,7 @@ namespace McgsInternalBridge {
                         var remainingEdges = new List<object>();
                         foreach (var rec in targetVariables) {
                             string varPath = targetVarPaths[rec.Id];
-                            var midIncoming = IncomingEdges(midGraph, varPath);
+                            var midIncoming = ScalarIncomingEdges(midGraph, varPath);
                             foreach (var edge in midIncoming) {
                                 remainingEdges.Add(new Dictionary<string, object> {
                                     {"name", rec.Name},
@@ -680,6 +732,12 @@ namespace McgsInternalBridge {
                         result["remaining_device_edges"] = 0;
                     }
 
+                    // Data deletion can update the graph again after channel release.
+                    // An independent dotted scalar must survive both operations.
+                    if (!isChannelOnly)
+                        Require(StuDeletion.Guard.PreservesReferences(refGraph.Select(edge => edge.Key), allowedRemovals,
+                            ReadReferenceGraph().Select(edge => edge.Key)),
+                            "Stu scalar deletion changed references outside the requested bindings.");
                     result["device_module_dirty"] = isModified(devDoc) != 0;
                     result["data_module_dirty"] = DataDirty(dataMgr) != 0;
                     result["root_module_dirty"] = isModified(context.Root) != 0 || context.Word(context.Root, "document_dirty") != 0;

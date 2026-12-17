@@ -9,11 +9,14 @@ import ntpath
 import re
 import os
 import socket
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from engine import __version__
-from engine.core.errors import report_error, user_message
+from engine.core.errors import TiaCollectorError, report_error, user_message
 from engine.core.execution import evidence, public_evidence
 from engine.core.orchestrator import Orchestrator
 from engine.core.registry_db import RegistryDB
@@ -21,7 +24,35 @@ from engine.ir.models import BindingConfig, HMI_PLATFORMS, PLC_PLATFORMS, encode
 
 DEFAULT_DB = Path(__file__).resolve().parent / "state" / "registry.sqlite3"
 DEFAULT_PORT = 18765
-_LOCAL_PLC_KEYS = {"tool", "tool_path", "collector_path", "skill_root"}
+_OBSOLETE_IFA = {"ifa_tool", "ifa_tool_path", "ifa_tool_sha256", "mcgs_ifa_tool", "mcgs_ifa_tool_sha256"}
+_LOCAL_PLC_KEYS = _OBSOLETE_IFA | {"tool", "tool_path", "collector_path", "skill_root"}
+
+
+def _process_started_at():
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if kernel.GetProcessTimes(kernel.GetCurrentProcess(), *map(ctypes.byref, times)):
+            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            return datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ticks // 10)
+    elif sys.platform == "linux":
+        try:
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                        if line.startswith("btime "))
+            ticks = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+            return datetime.fromtimestamp(boot + ticks / os.sysconf("SC_CLK_TCK"), timezone.utc)
+        except (OSError, StopIteration, IndexError, ValueError):
+            pass
+    return datetime.now(timezone.utc)
+
+
+_CODE_ROOT = str(Path(__file__).resolve().parent.parent)
+_INSTANCE_ID = uuid.uuid4().hex
+_STARTED_AT = _process_started_at().isoformat()
 
 
 def _check_keys(body, *allowed):
@@ -31,7 +62,7 @@ def _check_keys(body, *allowed):
 
 
 def _local_plc_key(key):
-    return key.casefold().lstrip("-").replace("-", "_") in _LOCAL_PLC_KEYS
+    return key.strip().casefold().lstrip("-").replace("-", "_") in _LOCAL_PLC_KEYS
 
 
 def _ipc_local_path(source):
@@ -49,11 +80,6 @@ def _ipc_local_path(source):
 def _ipc_filters(filters):
     if any(_local_plc_key(k) for k in filters):
         raise ValueError("HTTP 不可替换引擎的采集器或桥接程序")
-    for key in ("ifa_tool", "ifa_tool_path"):
-        if filters.get(key):
-            tool = _ipc_local_path(filters[key])
-            if tool.name.casefold() != "ifa接口工具.exe" or not tool.is_file():
-                raise ValueError("请指定已安装的 iFA 接口工具")
 
 
 def _ipc_binding(binding, *, stored=False):
@@ -149,7 +175,10 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
                                                    work_root=engine.root)
     db = engine.db
     if path == "/api/health" and method == "GET":
-        return dict(service="PlcMcgsSync.Engine", version=__version__, active_watchers=engine.active_watchers)
+        return dict(service="PlcMcgsSync.Engine", version=__version__, active_watchers=engine.active_watchers,
+                    code_root=_CODE_ROOT, db_path=str(db.path.resolve()),
+                    pid=os.getpid(), instance_id=_INSTANCE_ID, python_executable=str(Path(sys.executable).resolve()),
+                    process_started_at=_STARTED_AT)
     if path == "/api/events" and method == "GET":
         cursor = int(parse_qs(parsed.query).get("since_id", ["0"])[0])
         if not 0 <= cursor < 2 ** 63:
@@ -180,6 +209,15 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
                     binding.hmi_options.update(private)
                 if (previous.plc_platform, previous.plc_project_path and _ipc_local_path(previous.plc_project_path)) == (binding.plc_platform, binding.plc_project_path and _ipc_local_path(binding.plc_project_path)):
                     for key, value in previous.plc_filter.items():
+                        if key.strip().casefold().lstrip("-").replace("-", "_") in _OBSOLETE_IFA:
+                            continue
+                        if key == "raw_root" and binding.plc_platform == "inovance_ifa":
+                            new = binding.plc_filter
+                            old = previous.plc_filter
+                            if (new.get("ifa_mode", "offline") == "openapi"
+                                    or new.get("ifa_mode", "offline") != old.get("ifa_mode", "offline")
+                                    or new.get("ifa_addr") != old.get("ifa_addr")):
+                                continue
                         if _local_plc_key(key) or key == "raw_root":
                             binding.plc_filter.setdefault(key, value)
             return dict(binding=_public_binding(engine.save_binding(binding)))
@@ -238,7 +276,7 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
             case "GET", ["backups"]:
                 return dict(backups=db.list_backups(bid))
             case "POST", ["rollback", backup_id]:
-                _check_keys(body, "published_copy", "force")
+                _check_keys(body, "published_copy", "force", "confirm_backup_id")
                 if body.get("published_copy") is not None:
                     _ipc_local_path(body["published_copy"])
                 return _public_result(engine.rollback(bid, backup_id, **body))
@@ -311,6 +349,29 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("JSON 顶层须为对象")
         return value
 
+    def _matches_instance(self):
+        # Compare only to the server's own canonical path. Never open a path
+        # supplied in a header, including UNC names and reparse points.
+        ids = self.headers.get_all("X-PlcMcgsSync-Instance-Id", [])
+        roots = self.headers.get_all("X-PlcMcgsSync-Code-Root", [])
+        if ids and ids != [_INSTANCE_ID]:
+            return False
+        if not roots:
+            return True
+        if len(roots) != 1 or not roots[0].strip():
+            return False
+        raw = roots[0]
+        try:
+            decoded = raw.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            decoded = raw
+        try:
+            # A desktop client can use Uri.EscapeDataString for Unicode paths.
+            candidates = (decoded, unquote(decoded, errors="strict"))
+        except UnicodeError:
+            candidates = (decoded,)
+        return any(os.path.normcase(path) == os.path.normcase(_CODE_ROOT) for path in candidates)
+
     def _route(self):
         hosts = {"127.0.0.1", "localhost", "[::1]"}
         hosts |= {f"{h}:{self.server.server_port}" for h in hosts}
@@ -319,6 +380,14 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(403, dict(ok=False, error="仅允许本机调用"))
             return
         try:
+            health = self.command == "GET" and urlsplit(self.path).path.rstrip("/") == "/api/health"
+            if not health and not self._matches_instance():
+                self.close_connection = True
+                self._reply(409, dict(ok=False, error_code="ENGINE_INSTANCE_MISMATCH",
+                                      error="本地服务实例已变更，请重新核验连接后再执行操作",
+                                      expected_instance_id=self.headers.get("X-PlcMcgsSync-Instance-Id"),
+                                      actual_instance_id=_INSTANCE_ID, actual_code_root=_CODE_ROOT))
+                return
             result = dispatch(self.server.engine, self.command, self.path, self._body())
         except KeyError as exc:
             self._reply(404, dict(ok=False, error=report_error(exc)))
@@ -326,6 +395,8 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(400, dict(ok=False, error=report_error(exc)))
         except NotImplementedError as exc:
             self._reply(501, dict(ok=False, error=report_error(exc)))
+        except TiaCollectorError as exc:
+            self._reply(409, dict(ok=False, error=report_error(exc), error_code=exc.error_code))
         except (OSError, RuntimeError) as exc:
             self._reply(409, dict(ok=False, error=report_error(exc)))
         except Exception as exc:

@@ -70,7 +70,8 @@ class ProjectedStuPlan(TestCase):
         for value, kind in self.extra:
             symbol = "数据块_1." + value
             tag = CanonicalTagIR(canonical_key="tia::" + symbol, symbolic_path=symbol,
-                container_kind="global_db", access="RW", canonical_type=kind, mcgs_kind=1 if kind == "Bool" else 2)
+                container_kind="global_db", access="RW", canonical_type=kind,
+                external_accessible=True, external_writable=True, mcgs_kind=1 if kind == "Bool" else 2)
             self.items.append(DiffItem(canonical_key=tag.canonical_key, symbolic_path=symbol,
                 native_channel_path=self.path(value), hmi_var_name=self.alias(value), new_tag=tag))
         stu = StuBridge.from_binding(self.binding, work_dir=self.root)
@@ -88,11 +89,14 @@ class ProjectedStuPlan(TestCase):
             spec = json.loads((cwd / "spec.json").read_bytes())
             self.assertFalse(spec["bind_variables"] or spec["auto_create_variables"])
             self.assertTrue(spec["skip_existing_channels"])
+            self.assertEqual(spec["tags"], [dict(tag=i.native_channel_path, rw_dir=2) for i in self.items])
+            self.assertEqual(spec["cpu"], self.binding.plc_cpu)
         else:
             self.assertIn("--dry-run", args)
         old = {p: n for p, n, *_ in self.edges}
         rows = [dict(tag=i.native_channel_path, var_name=old.get(i.native_channel_path, "") if unbound
                      else i.hmi_var_name, native_type=i.new_tag.mcgs_kind, data_type=1, rw_dir=2,
+                     project_key=self.binding.plc_cpu, native_rw_dir=2,
                      existing_channel=i.native_channel_path in old, create_variable=not unbound)
                 for i in self.items]
         selected = {r["tag"] for r in rows}
@@ -101,6 +105,8 @@ class ProjectedStuPlan(TestCase):
         plan = dict(self.session, op="device-s7plus-plan", request_id=cwd.name, status="plan_conflicts",
             operation_phase="build_channel_plan", write_attempted=False, tree_published=False, saved=False,
             native_result_may_be_partial=False, apply_available=False, automatic_retry=False,
+            persisted_project_key=self.binding.plc_cpu, live_project_key=self.binding.plc_cpu,
+            replacement_apply_available=True, publish_disposition="prepared", publish_detached_released=True,
             queue_automatic_retry=False, queue_request_sha256="c"*64, driver_path=self.ui,
             root_aliases={"G2_PLC_1":"PLC"}, aglink_loaded=True, cache_sha256=s7._sha(self.cache),
             device=self.binding.hmi_device, channels_before_count=len(old), existing_channels_preserved=len(old),
@@ -160,6 +166,11 @@ class ProjectedStuPlan(TestCase):
             self.preview(())
         self.assertIn("bbbb", str(error.exception))
         self.assertNotIn("new_tree_would_orphan_channel", str(error.exception))
+
+    def test_f3_l_disjoint_projection_requires_native_publication_proof(self):
+        self.change = lambda plan, data: plan.pop("replacement_apply_available")
+        with self.assertRaisesRegex(ValueError, "发布"):
+            self.preview(self.retiring)
 
     def test_stale_approval_or_changed_catalog_cannot_be_projected(self):
         path, name, ident, _, direction = self.retiring[-1]

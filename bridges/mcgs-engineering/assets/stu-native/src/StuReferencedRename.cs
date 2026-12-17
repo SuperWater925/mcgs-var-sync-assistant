@@ -142,6 +142,16 @@ namespace McgsInternalBridge {
                 return graph.Where(edge => UnderReferencePath(edge.Target, target)).ToList();
             }
 
+            // Dots in scalar names are literal. Only hierarchical objects such
+            // as pages can use the subtree matching above.
+            private static bool ScalarPath(string linker, string path) {
+                return !String.IsNullOrEmpty(path) && String.Equals(linker, path, StringComparison.OrdinalIgnoreCase);
+            }
+
+            private static List<ReferenceEdge> ScalarIncomingEdges(List<ReferenceEdge> graph, string path) {
+                return graph.Where(edge => ScalarPath(edge.Target, path)).ToList();
+            }
+
             private static void RequireExactConsumers(ReferenceRecord before, List<ReferenceEdge> incoming) {
                 Require((before.Status == 0 && incoming.Count == 0) ||
                     (before.Status != 0 && incoming.Any(e => e.Source == before.First) &&
@@ -149,10 +159,16 @@ namespace McgsInternalBridge {
                     "The Stu reference summary does not match the registered Prog edges.");
             }
 
-            private void VerifyReferenceGraph(List<ReferenceEdge> before, string oldPath, string replacement) {
-                Func<string, string> rename = linker => UnderReferencePath(linker, oldPath)
+            private static IEnumerable<string> RenamedReferenceKeys(List<ReferenceEdge> before, string oldPath,
+                string replacement, bool scalar) {
+                Func<string, string> rename = linker => (scalar ? ScalarPath(linker, oldPath) : UnderReferencePath(linker, oldPath))
                     ? replacement + linker.Substring(oldPath.Length) : linker;
-                var expected = before.Select(edge => rename(edge.Source) + "\0" + rename(edge.Target)).OrderBy(key => key, StringComparer.Ordinal);
+                return before.Select(edge => rename(edge.Source) + "\0" + rename(edge.Target));
+            }
+
+            private void VerifyReferenceGraph(List<ReferenceEdge> before, string oldPath, string replacement,
+                bool scalar = false) {
+                var expected = RenamedReferenceKeys(before, oldPath, replacement, scalar).OrderBy(key => key, StringComparer.Ordinal);
                 var actual = ReadReferenceGraph().Select(edge => edge.Key).OrderBy(key => key, StringComparer.Ordinal);
                 Require(expected.SequenceEqual(actual, StringComparer.Ordinal),
                     "The original Stu reference graph changed beyond the exact renamed linker paths.");
@@ -424,7 +440,8 @@ namespace McgsInternalBridge {
                     receipt["record"] = variable.Value();
                     ReferenceRecord before = ReadReference(ReferencePath(variable.Object));
                     var graph = ReadReferenceGraph();
-                    var incoming = IncomingEdges(graph, before.Path);
+                    var incoming = kind >= 1 && kind <= 3
+                        ? ScalarIncomingEdges(graph, before.Path) : IncomingEdges(graph, before.Path);
                     NamedReferenceReadback(before, incoming, receipt);
                     if (!editing) return;
 
@@ -435,7 +452,7 @@ namespace McgsInternalBridge {
                     RequireExactConsumers(before, incoming);
                     string newPath = ReplacementPath(before, prior, replacement);
                     Require(ReadReference(newPath).Status == 0 &&
-                        !graph.Any(edge => UnderReferencePath(edge.Source, newPath) || UnderReferencePath(edge.Target, newPath)),
+                        !graph.Any(edge => ScalarPath(edge.Source, newPath) || ScalarPath(edge.Target, newPath)),
                         "The replacement Stu variable path is already registered.");
                     var baseline = new List<VariableRecord>(objects.Count);
                     for (int i = 0; i < objects.Count; i++) {
@@ -463,7 +480,7 @@ namespace McgsInternalBridge {
                     RequireVariableSelection(manager, variable);
                     VerifyVariableRecord(variable, ReadVariableRecord(variable.Object, index), null);
                     ReadReference(before.Path).RequireExpected(before.Readback());
-                    VerifyReferenceGraph(graph, before.Path, before.Path);
+                    VerifyReferenceGraph(graph, before.Path, before.Path, true);
                     workbench.RequireTargetActive();
                     Require(ApplyRegisteredRename(variable.Object, replacement, receipt), "The original Stu object model rejected the variable name.");
                     VerifyRenamedReference(variable.Object, before, newPath, receipt);
@@ -473,12 +490,13 @@ namespace McgsInternalBridge {
                     Abi.Bind<SetNativeFlag>("set_data_module_dirty")(service, 1);
                     Abi.Bind<NativeVoid>("data_refresh_after_rename")(service);
                     VerifyRenamedData(manager, baseline, index, replacement);
+                    VerifyReferenceGraph(graph, before.Path, newPath, true);
                     SaveVariableChanges(manager, service, receipt);
                     receipt["root_save_verified"] = true;
                     VerifyRenamedData(manager, baseline, index, replacement);
                     VerifyRenameWindows(pages, documents, -1, String.Empty, true);
                     VerifyRenamedReference(variable.Object, before, newPath, receipt);
-                    VerifyReferenceGraph(graph, before.Path, newPath);
+                    VerifyReferenceGraph(graph, before.Path, newPath, true);
                     VerifyRenameStrategy(strategyScope, receipt);
                     receipt["complete_registered_graph_preserved"] = true;
                     receipt["record"] = ReadVariableRecord(variable.Object, index).Value();

@@ -133,14 +133,20 @@ def main():
                  native_result_may_be_partial=False, write_attempted=False, unsupported_types=[],
                  naming_conflicts=[], root_aliases={"G2": "PLC"}, cache_sha256=cli.file_sha(project),
                  selected_count=1, planned_channels_added=1, planned_variables_created=1,
-                 channels=[dict(tag="X", var_name="N", native_type=1, rw_dir=2,
+                 selected_project_keys=["G2"],
+                 channels=[dict(tag="PLC.Blocks.DB.X", project_key="G2", var_name="N", native_type=1, rw_dir=2,
                                 create_variable=True, existing_channel=False)])]
         review = dict(fast=True, device="D", cpu="G2", session=list("verified" for _ in cli.SESSION_KEYS),
                       count=0, records=cli.digest([]), devices=cli.digest(devices), aliases={"G2": "PLC"},
-                      channel_count=0, selected={"X": ["N", 1, 2]}, connection=project, cache=project,
+                      channel_count=0, selected={"PLC.Blocks.DB.X": ["N", 1, 2]}, connection=project, cache=project,
                       project_sha=cli.file_sha(project), connection_sha=cli.file_sha(project),
                       cache_sha=cli.file_sha(project), pins=[dict(path=str(bak), sha256=None)])
         cli._pre_write(review, receipts, project)
+        for invalid in (dict(project_key="Other"), dict(project_key=None), dict(tag="X"),
+                        dict(tag="Other.Blocks.DB.X")):
+            bad = dict(receipts[-1], channels=[dict(receipts[-1]["channels"][0], **invalid)])
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "CPU"):
+                cli._pre_write(review, [*receipts[:-1], bad], project)
         for field, value in (("status", "plan_conflicts"), ("naming_conflicts", ["X"]),
                              ("unsupported_types", ["X"]), ("write_attempted", None),
                              ("existing_channels_preserved", 2), ("selected_existing_bindings_preserved", 1)):

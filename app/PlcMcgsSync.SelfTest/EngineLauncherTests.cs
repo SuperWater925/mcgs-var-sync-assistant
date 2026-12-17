@@ -1,15 +1,40 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
 using PlcMcgsSync.App;
 
 namespace PlcMcgsSync.SelfTest;
 
 internal static class EngineLauncherTests
 {
+    // Pump only our own continuations on the calling thread. No WPF or window.
+    private sealed class ProbeContext(BlockingCollection<Action> queue) : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback callback, object? state) => queue.Add(() => callback(state));
+    }
+
+    internal static void RunOnSingleThread(Func<Task> scenario)
+    {
+        var previous = SynchronizationContext.Current;
+        using var queue = new BlockingCollection<Action>();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(new ProbeContext(queue));
+            var task = scenario();
+            task.GetAwaiter().OnCompleted(queue.CompleteAdding);
+            foreach (var next in queue.GetConsumingEnumerable(deadline.Token)) next();
+            task.GetAwaiter().GetResult();
+        }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+    }
+
     public static int Run()
     {
         int checks = 0;
@@ -93,6 +118,25 @@ internal static class EngineLauncherTests
             Check(EngineLauncher.ResolvePython(root, "") == bundled, "无系统 Python 也可使用绿色包");
             var start = EngineLauncher.CreateStartInfo(root, 20438, path);
             Check(start.FileName == bundled && start.WorkingDirectory == root, "内置 Python 和服务目录");
+            foreach (var invalid in new[] { root, Path.Combine(root, "missing") + Path.DirectorySeparatorChar })
+            {
+                bool rejected = false;
+                try { EngineLauncher.CreateStartInfo(root, launch with { Db = invalid }, path); }
+                catch (ArgumentException ex) { rejected = ex.Message.Contains("--db"); }
+                Check(rejected, "现有目录或以分隔符结尾的路径不能启动为台账文件");
+            }
+            const string relativeDb = @"state\..\shared records\site.sqlite3";
+            foreach (var configured in new[]
+            {
+                StartupOptions.Parse(["--engine-root", package, "--db", relativeDb], _ => null),
+                StartupOptions.Parse(["--engine-root", package], key => key == "PLCMCGSSYNC_DB" ? relativeDb : null)
+            })
+            {
+                var command = EngineLauncher.CreateStartInfo(configured.FindEngineRoot()!, configured, path);
+                Check(configured.Db == Path.GetFullPath(relativeDb) && command.WorkingDirectory == root &&
+                    command.ArgumentList.TakeLast(2).SequenceEqual(["--db", configured.Db!]),
+                    "命令行和环境配置的相对台账在切换服务工作目录前转为相同的绝对路径");
+            }
             Check(!start.UseShellExecute && start.CreateNoWindow, "后台启动");
             Check(start.RedirectStandardError, "收集启动错误");
             Check(start.ArgumentList.SequenceEqual(new[] { "-B", "-X", "utf8", "-m", "engine.cli", "serve", "--port", "20438" }),

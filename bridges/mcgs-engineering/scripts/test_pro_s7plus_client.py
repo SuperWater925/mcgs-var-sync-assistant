@@ -172,8 +172,10 @@ class ProS7PlusClientTests(unittest.TestCase):
                            all_requested_features_available=True, partial_inspection=False, unsupported_actions=[])
         else:
             preimage["before"] = dict(ok=True, device="Line-A", status="device_preimage", read_only=True,
-                                      write_attempted=False, channels_before_count=0, apply_available=False)
+                                      storage_sha256=digest(self.mcp), write_attempted=False,
+                                      channels_before_count=0, apply_available=False)
             applied = dict(before, status="imported_unsaved", batch_size=2000, saved=False, read_only=False,
+                           storage_sha256=digest(self.mcp), verified_status_windows=2,
                            changed=True, write_attempted=True, tree_published=True, channels_after_count=1,
                            bound_channels_after_count=1, variables_created=1, channels_added=1, bindings_verified=True)
             applied.update(overrides.pop("applied", {}))
@@ -213,6 +215,40 @@ class ProS7PlusClientTests(unittest.TestCase):
         code, receipt = self.round_trip(IMPORT, applied={"device": "Cell-B"})
         self.assertEqual(code, 2)
         self.assertIn("target", receipt["error"])
+
+    def test_empty_direct_import_rejected_before_queue_or_cache_export(self):
+        self.configure()
+        original = (self.mcp.read_bytes(), self.cache.read_bytes())
+        output = self.root / "not-created.aglink"
+        for extra in ({}, {"import_all": True}, {"import_all": False}, {"path_prefixes": ["PLC"]},
+                      {"cache_out": str(output)}):
+            spec = dict(self.source, tags=[], **extra)
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "empty tags"):
+                s7plus_action(IMPORT, spec)
+        self.spec.write_text(json.dumps(dict(self.source, tags=[])), encoding="utf-8")
+        result = self.cli(IMPORT, "--project", self.mcp, "--spec", self.spec, "--id", "empty", "--timeout", "0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("empty tags", result.stderr)
+        for path in (self.inbox, self.runtime / "persistent-input", self.runtime / "client-submissions", output):
+            self.assertFalse(path.exists(), path)
+        self.assertEqual((self.mcp.read_bytes(), self.cache.read_bytes()), original)
+
+    def test_empty_preview_accepts_read_only_native_block_but_never_a_changed_cache(self):
+        self.source.update(tags=[])
+        before = dict(selected_count=0, channels=[], planned_channels_added=0,
+                      planned_variables_created=0, apply_available=False, changed=False)
+        code, receipt = self.round_trip(PLAN, before=before)
+        self.assertEqual(code, 0, receipt)
+        from s7plus_engineering_client import verify_plan
+        action = s7plus_action(PLAN, self.source)
+        evidence = receipt["action_preimages"][0]["before"]
+        with self.assertRaises(ValueError):
+            verify_plan(dict(evidence, changed=True), action["target"])
+
+    def test_caller_cannot_assert_a_disk_status_inventory(self):
+        for evidence in ({"verified_status_windows": 1}, {"status_complete": True}, {"status_slots": []}):
+            with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                s7plus_action(IMPORT, dict(self.source, **evidence))
 
     def test_plan_explicit_empty_selection_cannot_import_everything(self):
         self.source.update(tags=[])
@@ -311,6 +347,18 @@ class ProS7PlusClientTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertFalse(receipt["ok"])
         self.assertEqual(receipt["native_receipt"]["unsupported_actions"], [{"kind": PLAN}])
+
+    def test_import_requires_native_window_proof_bound_to_the_same_mcp(self):
+        code, receipt = self.round_trip(IMPORT, applied={"storage_sha256": "0" * 64})
+        self.assertEqual(code, 2)
+        self.assertIn("status window evidence", receipt["error"])
+        self.assertFalse(receipt["automatic_retry"])
+
+    def test_direct_import_never_accepts_boolean_as_disk_window_count(self):
+        code, receipt = self.round_trip(IMPORT, applied={"verified_status_windows": True})
+        self.assertEqual(code, 2)
+        self.assertIn("status window evidence", receipt["error"])
+        self.assertFalse(receipt["automatic_retry"])
 
     def test_import_requires_complete_direct_result(self):
         code, receipt = self.round_trip(IMPORT, completed_action_count=0)

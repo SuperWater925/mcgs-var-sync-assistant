@@ -259,7 +259,7 @@ def apply_naming_rules(tags: Iterable[Tag], rules: NamingRuleSet | dict | None =
 
 def name_plan_additions(plan: SyncPlan, rules: NamingRuleSet | dict, *, existing: Iterable[Tag] = (),
                         hmi_channels=(), allow_hash_fallback: bool = False,
-                        preserve_source: bool = False, binding=None) -> SyncPlan:
+                        preserve_source: bool = False, binding=None, verified_root=None) -> SyncPlan:
     """Apply naming after build_plan, preserving prior review decisions and non-ADD aliases."""
     if binding and not rules:
         rules = binding.hmi_options.get("naming_rules", binding.plc_filter.get("naming_rules"))
@@ -270,7 +270,11 @@ def name_plan_additions(plan: SyncPlan, rules: NamingRuleSet | dict, *, existing
     # Existing channels may intentionally share a variable. They reserve
     # that spelling once and need not have distinct aliases themselves.
     driver = native_driver(binding)
-    root = channel_root(channels) if driver == "siemens_s7plus" else None
+    root = None
+    if driver == "siemens_s7plus":
+        if binding.hmi_platform == "mcgs_pro":
+            root = verified_root or getattr(hmi_channels, "root_alias", None)
+        root = root or channel_root(channels)
     options = binding.hmi_options if binding else {}
     pending = getattr(existing, "pending_aliases", options.get("pending_aliases", {}))
     channels.extend(existing)

@@ -40,6 +40,138 @@ class IPCTests(unittest.TestCase):
         self.bid = self.post(BASE, self.config)["binding"]["binding_id"]
         self.path = BASE + "/" + self.bid
 
+    def test_process_identity_and_forbidden_local_ifa_overrides(self):
+        import os
+        import sys
+        import uuid
+        from datetime import datetime, timezone
+        health = self.get("/api/health")
+        self.assertEqual(health["pid"], os.getpid())
+        self.assertEqual(health["code_root"], str(HERE.parent.resolve()))
+        self.assertEqual(health["db_path"], str((self.root / "registry.db").resolve()))
+        self.assertEqual(health["python_executable"], str(Path(sys.executable).resolve()))
+        self.assertEqual(uuid.UUID(hex=health["instance_id"]).version, 4)
+        self.assertEqual(health["instance_id"], self.get("/api/health")["instance_id"])
+        start = datetime.fromisoformat(health["process_started_at"])
+        self.assertEqual(start.tzinfo, timezone.utc)
+        self.assertLessEqual(start, datetime.now(timezone.utc))
+        tool = self.root / "iFA接口工具.exe"
+        tool.write_bytes(b"untrusted")
+        for key in ("ifa_tool", "ifa_tool_path", "--ifa-tool", "IFA_TOOL_PATH"):
+            override = dict(plc_platform="inovance_ifa", plc_project_path=str(self.root), plc_filter={key: str(tool)})
+            for url, data in ((BASE, {**self.config, **override}), ("/api/plc/inspect-cpus", override)):
+                self.assertIn("不可替换", self.post(url, data, expected=400)["error"])
+
+    def test_instance_headers_reject_before_dispatch_or_body_decode(self):
+        from unittest.mock import patch
+        from urllib.parse import quote
+        health = self.get("/api/health")
+        iid = "X-PlcMcgsSync-Instance-Id"
+        root = "X-PlcMcgsSync-Code-Root"
+        expected = health["instance_id"]
+        location = quote(health["code_root"], safe="")
+        valid = {iid: expected, root: location, "Content-Type": "application/json"}
+        for headers in ({iid: expected}, {root: location}, valid):
+            self.assertTrue(self.request("GET", BASE, headers=headers)["ok"])
+        wrong = "0" * 32
+        self.assertTrue(self.request("GET", "/api/health", headers={iid: wrong})["ok"])
+        with patch("engine.server.dispatch", side_effect=AssertionError("dispatched stale request")), \
+                patch("engine.server.Handler._body", side_effect=AssertionError("parsed stale request")):
+            for headers in ({iid: wrong}, {root: location + "1"}, {iid: ""}, {root: "   "},
+                            {iid: expected, root: location + "2"}, {iid: wrong, root: location}):
+                for method, target in (("GET", BASE), ("POST", self.path + "/scan"), ("DELETE", self.path)):
+                    result = self.request(method, target, {}, 409, headers)
+                    self.assertEqual(result["error_code"], "ENGINE_INSTANCE_MISMATCH")
+                    self.assertEqual(result["actual_instance_id"], expected)
+                    self.assertEqual(result["actual_code_root"], health["code_root"])
+                    self.assertEqual(result["expected_instance_id"], headers.get(iid))
+                    self.assertIn("重新核验", result["error"])
+        self.assertEqual(self.engine.db.get_binding(self.bid).name, self.config["name"])
+
+    def test_legacy_ifa_tool_is_removed_by_desktop_roundtrip(self):
+        from engine.adapters.plc.inovance_ifa import make_ifa_probe
+        from engine.ir.models import BindingConfig
+        old = BindingConfig(**{**self.config, "binding_id": "old.ifa", "plc_platform": "inovance_ifa",
+            "plc_project_path": "", "plc_filter": {"ifa_mode": "openapi", "ifa_tool": "old",
+                "ifa_tool_path": "obsolete", "ifa_tool_sha256": "old", "collector_path": "preserve"}})
+        self.engine.db.save_binding(old)
+        keys = old.to_dict().keys()
+        public = next(b for b in self.get(BASE)["bindings"] if b["binding_id"] == old.binding_id)
+        self.assertEqual(public["plc_filter"], {"ifa_mode": "openapi"})
+        payload = {k: v for k, v in public.items() if k in keys}
+        rejected = dict(payload, plc_filter=dict(public["plc_filter"], ifa_tool="old"))
+        self.post(BASE, rejected, 400)
+        self.assertEqual(self.engine.db.get_binding(old.binding_id).plc_filter, old.plc_filter)
+        self.post(BASE, payload)
+        saved = self.engine.db.get_binding(old.binding_id)
+        self.assertEqual(saved.plc_filter, {"ifa_mode": "openapi", "collector_path": "preserve"})
+        self.assertTrue(callable(make_ifa_probe(saved.plc_filter)))
+
+    def test_ifa_source_switch_does_not_restore_hidden_replay_source(self):
+        from engine.adapters.plc.inovance_ifa import _source
+        from engine.ir.models import BindingConfig
+
+        for old_mode, mode, changed, keep in (("offline", "openapi", False, False),
+                                                ("offline", "offline", True, False),
+                                                ("openapi", "openapi", True, False),
+                                                ("offline", "offline", False, True)):
+            with self.subTest(old=old_mode, new=mode, changed=changed):
+                old = BindingConfig(**{**self.config, "binding_id": "source.switch", "plc_platform": "inovance_ifa",
+                                       "plc_project_path": str(self.root / "Line.fasln"),
+                                       "plc_filter": dict(ifa_mode=old_mode, ifa_addr="http://old.invalid",
+                                                          raw_root=str(self.raw), ifa_tool="legacy")})
+                self.engine.db.save_binding(old)
+                public = next(r for r in self.get(BASE)["bindings"] if r["binding_id"] == old.binding_id)
+                payload = {k: public[k] for k in old.to_dict()}
+                payload["plc_filter"]["ifa_mode"] = mode
+                if changed:
+                    payload["plc_filter"]["ifa_addr"] = "https://new.invalid"
+                self.post(BASE, payload)
+                saved = self.engine.db.get_binding(old.binding_id)
+                self.assertNotIn("ifa_tool", saved.plc_filter)
+                self.assertEqual("raw_root" in saved.plc_filter, keep)
+                if mode == "openapi":
+                    self.assertEqual(_source(saved, saved.plc_filter.get("raw_root")), ("openapi", None))
+
+    def test_export_failure_code_and_rendered_message_survive_ledger_reopen(self):
+        from unittest.mock import patch
+        from engine.core.errors import user_message
+        from engine.core.registry_db import RegistryDB
+
+        adapter = self.engine._plc(self.engine.db.get_binding(self.bid))
+        data = dict(ok=False, error_code="EXPORT_FAILED", block_name="AGLink timeout",
+                    error="Inconsistent blocks and PLC data types (UDT) cannot be exported.")
+        with patch.object(adapter, "collect", side_effect=lambda *a, **k: adapter._response("export", data, 1)):
+            response = self.post(self.path + "/scan", {}, expected=409)
+        message = response["error"]
+        self.assertIn("AGLink timeout", message)
+        self.assertIn("Ctrl+B", message)
+        self.assertEqual(user_message(message), message)
+        self.assertEqual(response["error_code"], "EXPORT_FAILED")
+        run = self.get(self.path + "/runs")["runs"][0]
+        again = RegistryDB(self.engine.db.path)
+        self.addCleanup(again.close)
+        for row in (run, again.get_run(self.bid, run["run_id"]), again.list_runs(self.bid)[0]):
+            self.assertEqual((row["error_code"], row["error_message"]), ("EXPORT_FAILED", message))
+
+    def test_structured_tia_failure_survives_scan_ledger_and_http(self):
+        from unittest.mock import patch
+        adapter = self.engine._plc(self.engine.db.get_binding(self.bid))
+        path = "D:/AGLink timeout/unit.ap21"
+        data = dict(ok=False, error_code="PROJECT_NOT_OPEN", open_projects=[path],
+                    error="Inconsistent blocks and PLC data types (UDT) cannot be exported.")
+        with patch.object(adapter, "collect", side_effect=lambda *a, **k: adapter._response("export", data, 1)):
+            response = self.post(self.path + "/scan", {}, expected=409)
+        self.assertEqual(response["error_code"], data["error_code"])
+        self.assertIn(path, response["error"])
+        self.assertIn("当前博图实际打开", response["error"])
+        self.assertNotIn("编译", response["error"])
+        run = self.engine.db.list_runs(self.bid)[0]
+        self.assertEqual(run["error_message"], response["error"])
+        from engine.core.errors import user_message
+        for wrapped in (RuntimeError, ValueError):
+            self.assertEqual(user_message(wrapped(run["error_message"])), response["error"])
+
     def assert_source_intact(self):
         self.assertEqual(self.hmi.read_bytes(), b"MCS sentinel")
         self.assertFalse(Path(str(self.hmi) + ".bak").exists())

@@ -97,6 +97,82 @@ class PortableTurnkey(unittest.TestCase):
             self.assertEqual(self.cli.main(), 0)
         return json.loads(out.getvalue())
 
+    def test_component_checks_reject_case_variants_before_release_or_materialization(self):
+        self.fixture()
+        bridge = self.root / self.info["bridge_artifacts"]
+        transport = bridge / "portable-bridge-manifest.json"
+        original = json.loads(transport.read_bytes())
+        original["schema"] = 1
+        for row in original["artifacts"]:
+            row["bytes"] = (bridge / row["file"]).stat().st_size
+        self.write(transport, original)
+        self.helper.verify_complete(self.root)
+        for field in ("bytes", "file", "sha256"):
+            for duplicate in (False, True):
+                with self.subTest(key=field, duplicate=duplicate):
+                    bad = json.loads(json.dumps(original))
+                    row = bad["artifacts"][0]
+                    row[field.title()] = row[field] if duplicate else row.pop(field)
+                    self.write(transport, bad)
+                    for strict in (False, True):
+                        with self.assertRaisesRegex(ValueError, "noncanonical"):
+                            self.helper.verify_complete(self.root, strict_release=strict)
+        self.write(transport, original)
+        for path, member, field in (
+                (transport, "artifacts", "sha256"),
+                ((self.root / self.info["business_engine"]).with_name("portable-engine-manifest.json"), "", "sha256"),
+                ((self.root / self.info["business_engines"]["stu"]).with_name("stu-engine-manifest.json"),
+                 "sources", "sha256"),
+                (self.skill / "turnkey-location.json", "", "stu_engine_sha256")):
+            data = json.loads(path.read_bytes())
+            good = path.read_bytes()
+            record = data[member][0] if member else data
+            self.assertNotEqual(record[field].upper(), record[field])
+            record[field] = record[field].upper()
+            self.write(path, data)
+            with self.subTest(name=path.name), self.assertRaisesRegex(ValueError, "lowercase SHA"):
+                self.helper.verify_complete(self.root, strict_release=True)
+            path.write_bytes(good)
+        self.helper.verify_complete(self.root)
+
+    def test_release_requires_index_and_nonempty_managed_sources_legacy_read_is_explicit(self):
+        self.fixture()
+        h = self.helper
+        stu = self.root / self.info["business_engines"]["stu"]
+        meta = json.loads(stu.with_name("stu-engine-manifest.json").read_bytes())
+        h.verify_complete(self.root, strict_release=False)
+        with self.assertRaisesRegex(ValueError, "package index"):
+            h.verify_complete(self.root, strict_release=True)
+        index = self.skill / "references/package-files.sha256.json"
+
+        def publish():
+            rows = [dict(r, bytes=(self.skill / r["file"]).stat().st_size) for r in meta["sources"]]
+            descriptor = "".join(r["file"] + chr(0) + r["sha256"] + chr(10) for r in rows)
+            self.write(index, dict(schema=1, file_count=len(rows), files=rows, self_excluded=True,
+                                   descriptor_sha256=hashlib.sha256(descriptor.encode()).hexdigest()))
+
+        publish()
+        with self.assertRaisesRegex(ValueError, "C#"):
+            h.verify_stu_sources(self.skill, meta, require_index=True)
+        name = "assets/stu-native/src/Business.cs"
+        local = self.skill / name
+        local.write_text("  ", "utf-8")
+        meta["sources"].append(dict(file=name, sha256=h._sha(local)))
+        publish()
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            h.verify_stu_sources(self.skill, meta, require_index=True)
+        local.write_text("class Business {}", "utf-8")
+        meta["sources"][-1]["sha256"] = h._sha(local)
+        publish()
+        self.assertEqual(h.verify_stu_sources(self.skill, meta, require_index=True),
+                         h.stu_engine_source_sha256(self.skill))
+        native = self.skill / "scripts/native/s7plus_aglink.py"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"")
+        self.write(stu.with_name("stu-engine-manifest.json"), meta)
+        with self.assertRaisesRegex(ValueError, "s7plus_aglink"):
+            h._release_sources(self.root, self.info)
+
     def test_verify_and_prepare_both_families_without_runtime_media_or_global_cache(self):
         self.fixture()
         with patch.object(self.cli, "online_target", return_value=(None, None, None, {"status": "mock"})) as target, \

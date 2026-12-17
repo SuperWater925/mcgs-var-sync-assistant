@@ -99,17 +99,12 @@
                             <DockPanel Grid.Row="1" Grid.Column="1" Margin="0,12,0,0">
                                 <CheckBox x:Name="UseOpenApi" Content="从 iFA 在线读取" DockPanel.Dock="Right"
                                           VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="18,0,0,0"
-                                          ToolTip="默认读取工程文件。在线读取需启用 iFA OpenApi，与触摸屏的写入方式无关。"/>
+                                          ToolTip="默认读取工程文件。在线读取需启用 iFA OpenAPI，与触摸屏的写入方式无关。"/>
                                 <TextBox x:Name="IfaAddress" AutomationProperties.Name="iFA 在线读取地址"
                                          ToolTip="仅在线读取时使用，默认地址为 http://127.0.0.1:9000。"/>
                             </DockPanel>
-                            <TextBlock Grid.Row="2" Text="接口工具" Style="{StaticResource Field}" Margin="0,12,0,0"/>
-                            <DockPanel Grid.Row="2" Grid.Column="1" Margin="0,12,0,0">
-                                <Button x:Name="IfaToolButton" DockPanel.Dock="Right" Click="BrowseIfaTool"
-                                        Content="选择工具" Margin="10,0,0,0" Padding="12,4"/>
-                                <TextBox x:Name="IfaTool" AutomationProperties.Name="iFA 接口工具"
-                                         ToolTip="填写接口工具的完整路径或命令名，留空自动查找。"/>
-                            </DockPanel>
+                            <TextBlock x:Name="IfaServiceHint" Grid.Row="2" Grid.ColumnSpan="2" Style="{StaticResource Hint}"
+                                       Text="出于安全限制，汇川 OpenAPI 工具路径仅由本机服务环境变量 MCGS_IFA_TOOL / MCGS_IFA_TOOL_SHA256 指定，不通过界面提交。"/>
                         </Grid>
                         <Grid x:Name="FileFields" Margin="0,12,0,0">
                             <Grid.ColumnDefinitions>

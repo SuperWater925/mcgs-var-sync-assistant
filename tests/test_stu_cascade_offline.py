@@ -79,7 +79,16 @@ class CascadeGuardTests(unittest.TestCase):
     def test_all_bound_paths_must_be_proved_once(self):
         shared = replace(self.var, bound_channels=("DB.Old", "DB.Other"))
         paths = ["设备0:DB.Other", "设备0:DB.Old"]
-        self.assertEqual(self.prepare(_orphan(shared), device_channels=paths)["mode"], ORPHAN)
+        with self.assertRaisesRegex(ValueError, "授权"):
+            self.prepare(_orphan(shared), device_channels=paths)
+        orphan = _orphan(shared)
+        refs = {"旧变量": dict(self.report, device_channels=paths)}
+        def authorized(approved):
+            return McgsStuCleanupBridge._prepare([orphan], refs, "a" * 64, {}, "设备0",
+                approved_by_item={orphan.item_id: approved})[0]
+        with self.assertRaisesRegex(ValueError, "授权"):
+            authorized(["DB.Old"])
+        self.assertEqual(authorized(shared.bound_channels)["mode"], ORPHAN)
         with self.assertRaises(ValueError):
             self.prepare(_orphan(shared))
         rename = replace(self.change, variable=shared)

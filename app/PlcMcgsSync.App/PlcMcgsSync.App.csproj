@@ -9,6 +9,8 @@
     <ApplicationIcon>Sync.ico</ApplicationIcon>
     <RootNamespace>PlcMcgsSync.App</RootNamespace>
     <Product>MCGS 变量同步助手</Product>
+    <Version>0.1.3</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Description>PLC 与 MCGS 工程绑定、差异审核和快照管理</Description>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">

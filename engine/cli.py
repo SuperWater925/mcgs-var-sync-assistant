@@ -226,7 +226,8 @@ def execute(args, engine):
         case "backups":
             return dict(backups=db.list_backups(bid))
         case "rollback":
-            return engine.rollback(bid, args.backup_id, published_copy=args.published_copy, force=args.force)
+            return engine.rollback(bid, args.backup_id, published_copy=args.published_copy, force=args.force,
+                                   confirm_backup_id=args.backup_id if args.force else None)
         case "watch":
             engine.start_watch(bid)
             print(encode(dict(ok=True, binding_id=bid, watching=True)), flush=True)

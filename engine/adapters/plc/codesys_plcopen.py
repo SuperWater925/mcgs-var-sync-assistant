@@ -263,24 +263,49 @@ def _controllers(root: ET.Element) -> dict[str, ET.Element]:
     return result
 
 
-def _program_instances(root):
+def _program_instances(root, diagnostics=None):
     """Map a TC6 declaration to its task/resource instances, preferring local declarations."""
     programs, references = {}, []
     for node, app in _scoped_nodes(root, skip_pou=True):
         kind = _local(node.tag)
         if kind == "pou" and _get(node, "poutype").casefold() == "program":
             key = (app.casefold(), _get(node, "name").casefold())
-            programs[key] = node
-        elif kind == "pouinstance" and (name := _get(node, "typename")):
-            references.append((node, app, name))
+            programs.setdefault(key, []).append(node)
+        elif kind == "pouinstance":
+            references.append((node, app, _get(node, "typename")))
     instances = {}
+    owners, conflicts = {}, set()
+    # Discovery runs before pruning. Only diagnose the selected controller:
+    # the other resources may legitimately declare their own same-named POUs.
+    if diagnostics is not None:
+        for (app, name), declarations in programs.items():
+            if len(declarations) > 1:
+                diagnostics.append(dict(code="ambiguous_program", application=app, type=name))
+                instances.update((decl, []) for decl in declarations)
     for node, app, name in references:
-        declaration = programs.get((app.casefold(), name.casefold()))
-        if declaration is None:
-            declaration = programs.get(("", name.casefold()))
-        if declaration is not None:
+        declarations = programs.get((app.casefold(), name.casefold())) or programs.get(("", name.casefold()), [])
+        if diagnostics is not None and (not name or not declarations):
+            diagnostics.append(dict(code="missing_program", application=app, type=name, instance=_get(node, "name")))
+            continue
+        for declaration in declarations:
             instance = _get(node, "name") or _get(declaration, "name")
+            if diagnostics is not None:
+                if len(declarations) != 1:
+                    continue
+                interfaces = list(_children(declaration, "interface"))
+                if len(interfaces) != 1:
+                    code = "ambiguous_program_interface" if interfaces else "missing_program_interface"
+                    diagnostics.append(dict(code=code, type=name, instance=instance))
+                    instances[declaration] = []
+                    continue
+                key = app.casefold(), instance.casefold()
+                if owners.setdefault(key, declaration) is not declaration:
+                    diagnostics.append(dict(code="ambiguous_instance", application=app, instance=instance))
+                    conflicts.add(key)
             instances.setdefault(declaration, []).append((node, app, instance))
+    if conflicts:
+        for declaration, uses in instances.items():
+            instances[declaration] = [use for use in uses if (use[1].casefold(), use[2].casefold()) not in conflicts]
     return instances
 
 
@@ -753,7 +778,7 @@ class _Reader:
         # A declaration can have multiple task instances. Keep each real instance
         # path once even when exported both under a task and under its resource.
         programs, globals_ = [], []
-        instances = _program_instances(root)
+        instances = _program_instances(root, self.receipt["diagnostics"])
         contexts = {"": replace(self.context, language=xml_language(root))}
         for node, app in _scoped_nodes(root, skip_pou=True):
             kind = _local(node.tag)
@@ -993,11 +1018,12 @@ class CodesysPlcopenAdapter(IPlcSourceAdapter):
         self.retain_filtered = retain_filtered
         self.max_depth = _limit(max_depth, "max_depth")
         self.max_elements = _limit(max_elements, "max_elements")
-        self.last_receipt: dict = {}
+        self.last_receipt: dict = {"ok": False, "complete": False}
 
     def collect(self, binding: BindingConfig, *, raw_root: str | Path | None = None,
                 force_full: bool = False) -> list[CanonicalTagIR]:
-        receipt = self.last_receipt = {"ok": False, "platform": self.platform, "tag_count": 0, "diagnostics": []}
+        receipt = self.last_receipt = {"ok": False, "complete": False, "platform": self.platform,
+                                       "tag_count": 0, "diagnostics": []}
         try:
             path = _source_path(raw_root if raw_root is not None else binding.plc_project_path)
             receipt["source_file"] = str(path)
@@ -1041,6 +1067,24 @@ class CodesysPlcopenAdapter(IPlcSourceAdapter):
             if isinstance(exc, ET.ParseError):
                 raise ValueError(f"invalid_xml: {exc}") from exc
             raise
-        receipt.update(ok=True, tag_count=len(reader.tags), filtered_count=len(reader.seen) - len(reader.tags),
+        filtered = len(reader.seen) - len(reader.tags) + sum(
+            "binding_filter" in tag.exclusion_reasons or (reader.eligible_only and tag.eligibility != "eligible")
+            for tag in reader.tags)
+        reasons = []
+        if filtered:
+            reasons.append("binding_filter")
+        if not reader.tags:
+            reasons.append("empty_source")
+        # Only failures which can hide a subtree invalidate inventory coverage.
+        unresolved = {"unknown_type", "ambiguous_type", "empty_aggregate", "missing_base_type",
+                      "open_array", "unresolved_bounds"}
+        if any(d["code"] in unresolved and "path" in d for d in receipt["diagnostics"]):
+            reasons.append("unresolved_declaration")
+        program_gaps = {"missing_program", "missing_program_interface", "ambiguous_program_interface",
+                        "ambiguous_program", "ambiguous_instance"}
+        if any(d["code"] in program_gaps for d in receipt["diagnostics"]):
+            reasons.append("unresolved_program_instance")
+        receipt.update(ok=True, complete=not reasons, incomplete_reasons=reasons,
+                       tag_count=len(reader.tags), filtered_count=filtered,
                        support_counts=dict(Counter(tag.eligibility for tag in reader.tags)))
         return reader.tags

@@ -12,7 +12,8 @@ from .naming import channel_root, native_driver, native_path, pro_paths
 from .mapping_rules import TagFilterRuleSet, filter_tags, name_plan_additions
 from .reconciler import (ReconcileAction as State, build_adopted_mappings, cascade_target,
                          linked_channel_paths, observed_tier, reconcile, _system,
-                         _binding_error, _reference_labels, validate_cleanup_references)
+                         IndexedStuChannel, stu_index_digest, _binding_error, _native_owner_key, _native_owner_matches,
+                         _reference_labels, validate_cleanup_references)
 
 
 def filter_view(binding, collected, baseline):
@@ -66,6 +67,35 @@ def _check_delete(item, ch, var, refs, peers):
                    blocked_by_references=False, reason=reason)
 
 
+def _retirement_groups(items, peers):
+    removals = (Action.DELETE, Action.VISIBILITY_REVOKED)
+    authorised = defaultdict(list)
+    for item in items:
+        if item.action in removals and item.cleanup_mode == "delete_channel_and_variable":
+            authorised[item.hmi_var_id].append(item)
+    result, grouped = [], set()
+    for item in items:
+        ident = item.hmi_var_id
+        if item.action not in removals or ident in grouped:
+            if item.action not in removals:
+                result.append(item)
+            continue
+        paths = tuple(c.hmi_channel_path or c.symbolic_path for c in peers[ident])
+        candidates = authorised[ident]
+        approved = [i.old_tag.hmi_channel_path or i.old_tag.symbolic_path for i in candidates]
+        if not paths or len(paths) != len(approved) or set(paths) != set(approved):
+            if len(paths) > 1:
+                item = replace(item, action=Action.CONFLICT_HMI_DRIFT, cleanup_mode="review_only",
+                               execution_tier="require_confirm", reason="共享变量的全部绑定尚未明确退役，禁止整组删除")
+        elif item.cleanup_mode == "delete_channel_and_variable":
+            grouped.add(ident)
+            tier = ("auto_apply" if all(i.execution_tier == "auto_apply" for i in candidates)
+                    else "require_confirm")
+            item = replace(item, approved_channel_paths=paths, execution_tier=tier)
+        result.append(item)
+    return result
+
+
 def _adoptable(entry, history, by_path):
     """Refresh stale ObjData identities only on verified PLC + HMI matches."""
     if entry.action != State.MATCHED or _system(entry.variable):
@@ -84,13 +114,17 @@ def _adoptable(entry, history, by_path):
 def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *, refresh=None):
     """Use verified current identities provisionally until adoption or commit."""
     refs = refs or {}
+    verified_root = None
     if binding.hmi_platform == "mcgs_pro" and native_driver(binding) == "siemens_s7plus":
+        # Filtering and adding reserved names below produce plain lists. Save
+        # the selected tree member before that loses the catalog's identity.
+        verified_root = getattr(channels, "root_alias", None)
         options = dict(binding.hmi_options)
         options.pop("saved_root_alias", None)
         if options.get("native_paths_file"):
-            options["native_paths"] = pro_paths(options.get("native_paths", {}), channels)
-        if not channels and getattr(channels, "root_alias", None):
-            options["saved_root_alias"] = channels.root_alias
+            options["native_paths"] = pro_paths(options.get("native_paths", {}), channels, tags=tags)
+        if verified_root:
+            options["saved_root_alias"] = verified_root
         binding = replace(binding, hmi_options=options)
     history = {t.normalized_key: t for t in baseline}
     by_path = {t.hmi_channel_path.casefold(): t for t in baseline if t.hmi_channel_path}
@@ -99,7 +133,23 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     ids = {v.var_name.casefold(): v.var_id for v in variables}
     by_id = {v.var_id: v for v in variables}
     freetag = native_driver(binding) == "inovance_freetag"
+    occupied, reserved_ids, reserved_paths = [], set(), set()
+    index_digest = None
+    native_owner = _native_owner_key(channels, binding) or ""
     for ch in channels:
+        indexed = isinstance(ch, IndexedStuChannel)
+        if indexed and index_digest is None:
+            index_digest = stu_index_digest(tags)
+        raw_stu = (binding.hmi_platform == "mcgs_stu" and ch.native_scope == "selected"
+                   and ch.symbolic_path == ch.hmi_channel_path and not indexed)
+        if (raw_stu or not _native_owner_matches(ch, binding, owner=native_owner)
+                or indexed and ch.manifest_sha256 != index_digest):
+            occupied.append(ch)
+            reserved_paths.add(ch.hmi_channel_path.casefold())
+            for ident in {ch.hmi_var_id, ids.get(ch.hmi_var_name.casefold())} - {None}:
+                peers[ident].append(ch)
+                reserved_ids.add(ident)
+            continue
         var = by_id.get(ch.hmi_var_id)
         if (var and var.var_name == ch.hmi_var_name and
                 (ch.comment is None or binding.hmi_platform == "mcgs_pro")):
@@ -135,18 +185,32 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     # record. Only the observed fields change. Retain PLC offsets, ownership
     # and alias locks for rename matching.
     observed_history = dict(history)
-    broken = {}
+    broken = {key: "其他 CPU 或未核实的分组仍占用该变量或原通道"
+              for key, old in history.items()
+              if old.hmi_var_id in reserved_ids or old.hmi_channel_path.casefold() in reserved_paths}
     for ch in observed:
         key = ch.canonical_key.casefold() or ch.symbolic_path.casefold()
         old = history.get(key)
         var = by_id.get(ch.hmi_var_id)
         error = _binding_error(ch, var)
+        if ch.hmi_var_id in reserved_ids or key in broken:
+            broken[key] = "其他 CPU 或未核实的分组仍占用该变量或原通道"
+            continue
         if error or _system(var):
             broken[key] = error or "系统变量或设备通讯状态受保护"
             continue
         if not old or ch.symbolic_path.casefold() != old.symbolic_path.casefold():
             continue
         live = live_tag(old, ch, native=binding.s7plus_direction_policy == "native")
+        tag = current.get(key)
+        if (ch.native_scope == "selected" and tag and ch.symbolic_path != ch.hmi_channel_path
+                and (old.unit_name, old.folder_path) != (tag.unit_name, tag.folder_path)):
+            if (old.hmi_channel_path != ch.hmi_channel_path or old.symbol_parts != tag.symbol_parts
+                    or old.unit_name and old.unit_name != tag.unit_name
+                    or old.folder_path and old.folder_path != tag.folder_path):
+                broken[key] = "软件单元或分组与原台账不符，禁止迁移绑定"
+                continue
+            live = replace(live, unit_name=tag.unit_name, folder_path=tag.folder_path, content_hash="")
         observed_history[key] = live
         if refresh is not None and live != old:
             refresh.append(live)
@@ -157,6 +221,7 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     inventory = reconcile(tags, observed, variables, refs, policy=binding.sync_policy,
                           binding=binding, detached=detached)
     matches = [e for e in inventory.items if _adoptable(e, history, by_path)
+               and e.plc_tag.normalized_key not in broken and e.variable.var_id not in reserved_ids
                and bound[e.variable.var_id]]
     adopted = build_adopted_mappings(replace(inventory, items=matches))
     adopted = [replace(t, alias_locked=True) if t.normalized_key in history
@@ -165,7 +230,8 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     cold, orphans, uncertain = {}, [], set()
     for entry in inventory.items:
         if entry.action == State.ORPHAN_HMI_VARIABLE:
-            orphans.append(entry)
+            if entry.variable.var_id not in reserved_ids:
+                orphans.append(entry)
         elif entry.action == State.PLC_ONLY_NEW:
             if entry.execution_tier == "require_confirm" and entry.cleanup_mode != "name_conflict":
                 uncertain.add(entry.plc_tag.normalized_key)
@@ -179,16 +245,28 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
             cold[key] = entry
             provisional.append(_observed(binding, ch))
 
-    plan = build_plan(provisional, tags, observed, binding_id=binding.binding_id, run_id=run_id, defer_naming=True,
+    # Reconciliation may coalesce fully retired peers into a single entry.
+    # Reconstruct each physical preimage before deciding whether the group is safe.
+    represented = {t.normalized_key for t in provisional}
+    for ch in observed:
+        key = ch.canonical_key.casefold() or ch.symbolic_path.casefold()
+        if (key not in represented and key not in current and key not in broken
+                and len(peers[ch.hmi_var_id]) > 1):
+            provisional.append(_observed(binding, ch))
+            represented.add(key)
+    plan = build_plan(provisional, tags, observed + occupied, binding_id=binding.binding_id, run_id=run_id, defer_naming=True,
                       policy=binding.sync_policy, s7plus_direction_policy=binding.s7plus_direction_policy)
-    additions = {i.new_tag.normalized_key: i for i in plan.items if i.action == Action.ADD}
+    disputed_tables = {key for ch in occupied if isinstance(ch, IndexedStuChannel)
+                       for key in ch.disputed_table_keys}
+    # A competing cold rename must not claim a symbol protected by a table move.
+    additions = {i.new_tag.normalized_key for i in plan.items if i.action == Action.ADD} - disputed_tables
     channel_index = {c.canonical_key.casefold() or c.symbolic_path.casefold(): c for c in observed}
     var_index = by_id
     active_bindings = {(t.hmi_var_id, t.hmi_var_name) for t in provisional if t.normalized_key in current
                        and (t.hmi_var_id, t.hmi_var_name) not in detached}
     orphans = [e for e in orphans if (e.variable.var_id, e.variable.var_name) not in active_bindings]
     orphan_ids = {(e.variable.var_id, e.variable.var_name) for e in orphans}
-    claimed, items, grouped = set(), [], set()
+    claimed, items = set(), []
     destinations = defaultdict(list)
     # Online Stu can vacate another approved name in the same batch.
     # Resolve the graph after every candidate has passed its ownership checks.
@@ -197,6 +275,11 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     depends = {}
     for item in plan.items:
         old = item.old_tag
+        if (item.action in (Action.ADD, Action.RENAME_CANDIDATE) and item.new_tag
+                and item.new_tag.normalized_key in disputed_tables):
+            items.append(replace(item, action=Action.CONFLICT_HMI_DRIFT, execution_tier="require_confirm",
+                                 cleanup_mode="review_only", reason="变量表已变化，请核实原通道与 PLC 符号的对应关系"))
+            continue
         if old is None:
             if item.action == Action.ADD and item.new_tag.normalized_key in uncertain:
                 item = replace(item, execution_tier="require_confirm")
@@ -217,7 +300,10 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
         var = var_index.get(old.hmi_var_id)
         if entry and entry.action == State.PLC_RENAMED_IN_HMI:
             target = entry.plc_tag
-            if target.normalized_key in additions and item.action == Action.DELETE:
+            if (old.unit_name, old.folder_path) != (target.unit_name, target.folder_path):
+                item = replace(item, action=Action.CONFLICT_HMI_DRIFT, execution_tier="require_confirm",
+                               cleanup_mode="review_only", reason="不能跨软件单元或分组推断改名")
+            elif target.normalized_key in additions and item.action == Action.DELETE:
                 claimed.add(target.normalized_key)
                 item = replace(item, action=Action.RENAME_CANDIDATE, canonical_key=target.canonical_key,
                                symbolic_path=target.symbolic_path, new_tag=target, new_type=target.canonical_type,
@@ -287,14 +373,10 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
             if not ch:
                 item = replace(item, action=Action.CONFLICT_HMI_DRIFT, execution_tier="require_confirm",
                                reason="缺少可复核的通道身份")
-            else:
+            elif item.cleanup_mode != "review_only":
                 item = _check_delete(item, ch, var, refs, peers[old.hmi_var_id])
                 if entry and entry.cleanup_mode == "review_only" and item.cleanup_mode != "review_only":
                     item = replace(item, cleanup_mode="review_only", execution_tier="require_confirm", reason=entry.reason)
-                if item.cleanup_mode == "delete_channel_and_variable":
-                    if var.var_id in grouped:
-                        continue
-                    grouped.add(var.var_id)
         items.append(replace(item, hmi_var_id=old.hmi_var_id))
 
     items = [i for i in items if i.action != Action.ADD or i.new_tag.normalized_key not in claimed]
@@ -325,7 +407,7 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
                               hmi_references=entry.hmi_references if entry.hmi_references
                               or entry.cleanup_mode == "delete_variable" else None,
                               execution_tier=entry.execution_tier, reason=entry.reason))
-    plan = replace(plan, items=items)
+    plan = replace(plan, items=_retirement_groups(items, peers))
     if binding.plc_platform in ("tabular_plc", "codesys_plcopen"):
         plan = guard_address_changes(plan, provisional)
     naming = binding.hmi_options.get("naming_rules", binding.plc_filter.get("naming_rules"))
@@ -333,6 +415,24 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     if any(i.action == Action.ADD for i in items):
         reserved = [HmiChannelSnapshot(hmi_var_name=name) for name in destinations]
         plan = name_plan_additions(plan, naming or {}, existing=(),
-                                   hmi_channels=observed + unbound + reserved, preserve_source=True, binding=binding)
+                                   hmi_channels=observed + unbound + reserved, verified_root=verified_root,
+                                   preserve_source=True, binding=binding)
         plan = protect_additions(plan)
-    return plan, adopted
+        if reserved_paths:
+            plan = replace(plan, items=[
+                replace(i, action=Action.CONFLICT_HMI_DRIFT, execution_tier="require_confirm",
+                        cleanup_mode="review_only", reason="目标通道已被其他 CPU 或未核实的分组占用")
+                if i.action == Action.ADD and i.native_channel_path.casefold() in reserved_paths else i
+                for i in plan.items])
+    # Inventory is descriptive. Only approved_channel_paths authorizes a detach.
+    def bindings(item):
+        ident = item.hmi_var_id
+        if ident is None and item.old_tag:
+            ident = item.old_tag.hmi_var_id
+        var = by_id.get(ident)
+        inventory = tuple(var.bound_channels) if var else ()
+        seen = tuple(ch.hmi_channel_path or ch.symbolic_path for ch in peers.get(ident, ())
+                     if ch.hmi_channel_path or ch.symbolic_path) if ident is not None else ()
+        return inventory + tuple(path for path in seen if path not in inventory)
+
+    return replace(plan, items=[replace(item, bound_channels=bindings(item)) for item in plan.items]), adopted

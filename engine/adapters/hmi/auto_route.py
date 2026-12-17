@@ -68,6 +68,8 @@ def assert_offline_available(binding: BindingConfig) -> None:
     """Probe only OPEN_EXISTING, GENERIC_READ and share mode 0. Never remove a lock."""
     path = _project(binding)
     if os.path.lexists(path.with_suffix(".ldb")) or not _released(path):
+        if binding.hmi_platform == "mcgs_pro":
+            raise ValueError("工程文件被占用，离线操作前请先关闭占用该文件的 McgsPro 工程。")
         raise ValueError(_BUSY)
 
 
@@ -335,7 +337,7 @@ def _prepare_pro(work, pid, created):
     return _save_connection(work, path, receipt)
 
 
-def _verify_pro(binding, project, *, expected=None, devices=False):
+def _verify_pro(binding, project, *, expected=None, devices=False, catalog_only=False):
     from .mcgs_pro_bridge import ProBridge
 
     opts = dict(binding.hmi_options)
@@ -357,7 +359,7 @@ def _verify_pro(binding, project, *, expected=None, devices=False):
     route = replace(binding, hmi_mode="online_pro", hmi_options=opts)
     # ProBridge verifies the live actual_project, the saved SHA and scope
     # on every read. Only the device picker lacks a selected device/CPU.
-    bridge = ProBridge.from_binding(route)
+    bridge = ProBridge.from_binding(route, catalog_only=True) if devices and catalog_only else ProBridge.from_binding(route)
     if devices or not binding.hmi_device or binding.hmi_options.get("device_row"):
         result = bridge.device_catalog() if devices else route
         if not devices:
@@ -392,10 +394,10 @@ def _pro_reason(error):
     return "McgsPro 桥接连接失败，" + message
 
 
-def _online_pro(binding, project, work, *, devices=False):
+def _online_pro(binding, project, work, *, devices=False, catalog_only=False):
     with _ATTACH:
         if any(binding.hmi_options.get(k) for k in ("connection", "scope_config", "scope_sha256")):
-            return _verify_pro(binding, project, devices=devices)
+            return _verify_pro(binding, project, devices=devices, catalog_only=catalog_only)
         try:
             running = dict(_pro_processes())
         except OSError as exc:
@@ -408,11 +410,11 @@ def _online_pro(binding, project, work, *, devices=False):
             try:
                 connection = _prepare_pro(work, pid, created)
                 candidate = replace(binding, hmi_options=dict(binding.hmi_options, connection=str(connection)))
-                result = _verify_pro(candidate, project, expected=(pid, created), devices=devices)
+                result = _verify_pro(candidate, project, expected=(pid, created), devices=devices, catalog_only=catalog_only)
                 if result is not None:
                     matches.append((pid, created, result))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                if "PRO_OTHER_PROJECT" in str(exc):
+                if str(exc).strip() == "PRO_OTHER_PROJECT":
                     continue
                 failures.append(f"PID {pid}，{_pro_reason(exc)}")
         if len(matches) > 1:
@@ -421,8 +423,10 @@ def _online_pro(binding, project, work, *, devices=False):
             if not failures:
                 return None
             raise ValueError("已检测到 McgsPro，但无法核实所选工程。" + "；".join(failures))
+        if failures and not (devices and catalog_only):
+            raise _AmbiguousProject("仍有 McgsPro 实例无法核实，请指定唯一连接或先排除未决实例。" + "；".join(failures))
         pid, created, result = matches[0]
-        if _pro_processes().get(pid) != created:
+        if dict(_pro_processes()) != running:
             raise ValueError("McgsPro 进程已变化，请重新连接")
         return result
 

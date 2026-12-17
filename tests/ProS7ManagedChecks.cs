@@ -47,7 +47,67 @@ static class ProS7ManagedChecks {
         Set(dto, "RwDir", 2);
         return dto;
     }
+    static object ReadTree(string folder, string label, object aliases) {
+        var bytes = File.ReadAllBytes(Path.Combine(folder,"multi-" + label + ".bin"));
+        return T("ProS7TypeTree").GetMethod("Read",Flags).Invoke(null,new object[]{bytes,aliases,null});
+    }
+    static IList Channels(object tree) {
+        var result = Rows("ProS7Native+Channel");
+        foreach (var path in (List<string>)Field(tree,"Paths")) {
+            var row = DTO(path,1);
+            Set(row,"Index",result.Count);
+            result.Add(row);
+        }
+        return result;
+    }
+    static void RejectSameShapeNestedDbWithoutInventory(string folder, MethodInfo align) {
+        var flat = ReadTree(folder,"flat",null);
+        ((HashSet<string>)Field(flat,"Bound")).Add("Line-A.Blocks.DB.温度[-1]");
+        var nested = ReadTree(folder,"nested",Field(flat,"RootAliases"));
+        Reject(() => align.Invoke(nested,new[]{flat}));
+    }
+    static void MultiCpuAlignment(string folder) {
+        var prior = ReadTree(folder,"prior",null);
+        var aliases = Field(prior,"RootAliases");
+        var raw = ReadTree(folder,"incoming",null);
+        var align = T("ProS7TypeTree").GetMethod("AlignTo",Flags);
+        var check = T("ProS7TypeTree").GetMethod("VerifyChannels",Flags);
+        var next = align.Invoke(ReadTree(folder,"incoming",aliases),new[]{prior});
+        var paths = (List<string>)Field(next,"Paths");
+        Check(paths.Contains("Line-A.Blocks.Tags.新表.输入") && paths.Contains("Line-A.Blocks.DB.温度[0]"),
+              "unbound multi-CPU group or table casing");
+        Reject(() => align.Invoke(ReadTree(folder,"missing",aliases),new[]{prior}));
+        var bound = (HashSet<string>)Field(prior,"Bound");
+        bound.Add("Line-A.Blocks.Tags.旧表.输入");
+        bound.Add("Line-A.Blocks.DB.温度[-1]");
+        next = align.Invoke(ReadTree(folder,"incoming",aliases),new[]{prior});
+        Check(((List<string>)Field(next,"Paths")).SequenceEqual((List<string>)Field(prior,"Paths")),
+              "changed peer table identity");
+        Reject(() => align.Invoke(ReadTree(folder,"rank",aliases),new[]{prior}));
+        var rows = Channels(next);
+        var original = Channels(raw);
+        check.Invoke(next,new object[]{rows,raw,original});
+        Check((string)Field(rows[7],"ProjectKey") == "Peer" && (string)Field(rows[7],"Group") == "tags",
+              "raw membership not retained");
+        Set(original[7],"RwDir",0);
+        Reject(() => check.Invoke(next,new object[]{rows,raw,original}));
+        RejectSameShapeNestedDbWithoutInventory(folder,align);
+        var expanded = align.Invoke(ReadTree(folder,"expanded",aliases),new[]{prior});
+        var incoming = ReadTree(folder,"expanded",null);
+        var added = Channels(expanded);
+        check.Invoke(expanded,new object[]{added,incoming,Channels(incoming)});
+        var expandedPaths = (List<string>)Field(expanded,"Paths");
+        foreach (var path in new[]{"Line-A.Blocks.Blocks.DB.New","Line-A.Blocks.Tags.旧表.Y"}) {
+            int index = expandedPaths.IndexOf(path);
+            Check(index >= 0 && (string)Field(added[index],"ProjectKey") == "Peer",
+                  "new scalar lost its exact projected CPU or saved table");
+        }
+        var unit = ReadTree(folder,"unit",null);
+        ((HashSet<string>)Field(unit,"Bound")).Add("Line-A.Tags.Unit-A.表一.输入");
+        Reject(() => align.Invoke(ReadTree(folder,"other-unit",null),new[]{unit}));
+    }
     static void Fixture(string folder) {
+        if (File.Exists(Path.Combine(folder,"multi-prior.bin"))) MultiCpuAlignment(folder);
         string peer = Path.Combine(folder, "peer.bin");
         if (File.Exists(peer)) {
             byte[] before = File.ReadAllBytes(peer);

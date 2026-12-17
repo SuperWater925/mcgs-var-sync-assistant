@@ -24,11 +24,13 @@ from engine.bridge_paths import bridge_root
 from engine.adapters.hmi.mcgs_stu import StuBridge
 from engine.adapters.hmi.mcgs_stu_bridge import RealExecution, _path, _check_backup, _publish, _released, _empty_archive
 from engine.adapters.hmi.mcgs_stu_freetag import _run, _ps, _sha, _symbol, _check_types, _table_count
-from engine.adapters.hmi.stu_bindings import binding_matches as _binding_matches, freetag_validation, status_id
+from engine.adapters.hmi.stu_bindings import (binding_matches as _binding_matches, freetag_validation,
+                                              same_cpu, scoped_cpu, status_id)
 from engine.adapters.plc.inovance_ifa import normalize_iec
 from engine.adapters.plc.simaticml import _TYPES
 from engine.core.reconciler import (
     HmiVariableRecord, ReconcileAction, ReconcileItem, _system, business_scanned, validate_cleanup_references,
+    IndexedStuChannel, _as_channel, stu_index_digest,
 )
 from engine.core.rollback import restore_backup
 from engine.ir.models import CanonicalTagIR, DiffItem, HmiChannelSnapshot, JsonModel
@@ -58,8 +60,27 @@ class CleanupInventory(JsonModel):
     receipt: dict
 
     def __post_init__(self):
-        self.channels = [HmiChannelSnapshot(**c) if isinstance(c, dict) else c for c in self.channels]
+        self.channels = [_as_channel(c) for c in self.channels]
         self.variables = [HmiVariableRecord(**v) if isinstance(v, dict) else v for v in self.variables]
+
+
+def _s7_manifest(tags):
+    """Keep the PLC owner and exact segments when rebuilding a detached index."""
+    return dict(schema="mcgs-plc-tags/v1", driver_family=S7, tags=[
+        dict(plc_tag=t.symbolic_path, symbol_parts=t.symbol_parts, gvl=t.container_name,
+             container_kind=t.container_kind, db_number=t.db_number, unit_name=t.unit_name,
+             folder_path=list(t.folder_path)) for t in tags if t.symbol_parts])
+
+
+def _complete_unit(row):
+    unit = row.get("unit_name")
+    symbol = row["plc_tag"]
+    if unit:
+        return symbol.startswith(unit + "/")
+    # A slash inside the declared PLC identifier is literal. An additional
+    # unit qualifier without the corresponding structural field is not.
+    return ("/" not in symbol or "/" in (row.get("gvl") or "")
+            or any(isinstance(part, str) and "/" in part for part in row["symbol_parts"]))
 
 
 def _identifier_patterns(names):
@@ -84,6 +105,17 @@ def _contains_name(raw, name):
     return any(_matching_names(raw, _identifier_patterns([name.casefold()])))
 
 
+def _operation_cpu(request):
+    cpu = request.get("cpu")
+    mixed = request.get("mixed") or {}
+    for key in ("manifest", "retirement_manifest"):
+        manifest = mixed.get(key)
+        if manifest is not None:
+            _require(key != "retirement_manifest" or manifest.get("plc"), "退役清单缺少 CPU 身份")
+            cpu = scoped_cpu(cpu, manifest.get("plc"))
+    return cpu
+
+
 class _Archive:
     """One editable span and the exact preimage of every surrounding device."""
 
@@ -95,12 +127,22 @@ class _Archive:
         self.peer = b""
         self.peer_count = 0
         self.driver = request["driver"]
+        self.approved_cpu_rename = request.get("approved_cpu_rename")
+        self.root_owners = {}
+        self.selected_root = None
+        self.selected_cpu = _operation_cpu(request) if self.driver == S7 else None
+        self.foreign_paths = set()
+        self._scope_index = None
         self.leaves = {}
         self.empty_symbols = False
         self.full_path = request.get("full_path")
         if self.driver == S7:
             self.window = ft.StuWindow.parse(wd)
-            leaf = self.window.select(request["device"], self.full_path,
+            name = request["device"]
+            if name and "/" in name:
+                self.full_path = self.full_path or name
+                name = name.rsplit("/", 1)[-1]
+            leaf = self.window.select(name, self.full_path,
                                       predicate=lambda x: s7.is_s7plus_ui(x.ui_path.value))
             self.leaf = leaf
             header = self.window.header
@@ -119,8 +161,14 @@ class _Archive:
                                   struct.pack("<II", 0, len(leaf.payload)), leaf.payload, leaf.trailer or bytes(2)))
                 self.device = d = _empty_archive(s7, self.prefix + body).device
                 self.empty_symbols = True
-            if not self.empty_symbols and request.get("cpu"):
-                s7.select_root(d.driver.tree, request["cpu"])
+            if not self.empty_symbols:
+                roots = s7.plc_roots(d.driver.tree)
+                self.root_owners = {root.name: root.type_name for root in roots}
+                cpu = self.selected_cpu
+                if roots and cpu:
+                    root = s7.select_root(d.driver.tree, cpu)
+                    _require(same_cpu(root.type_name, cpu), "不能按显示别名推断 CPU 工程归属")
+                    self.selected_root = root.name
             self.name, self.status = d.name.value, d.status
             for parts, typ, _ in (() if self.empty_symbols else d.driver.tree.iter_members()):
                 path = ".".join(parts)
@@ -153,11 +201,17 @@ class _Archive:
                      f"设备通道序号重复、路径缺失或为占位符 {path}")
             indices.add(ch.ch_index)
             self.by_path[path] = ch
+            if self.driver == S7 and self.leaves[path][0][0] != self.selected_root:
+                self.foreign_paths.add(path)
             if not ch.hmi_name.value and (ch.obj_id, ch.bound_flag) in ((0, 0), (0xffffffff, -1)):
                 continue
             obj = self.names.get(ch.hmi_name.value.casefold())
             _require(_binding_matches(ch, obj) and ch.rw_dir in (0, 1, 2), f"原始绑定无法核实 {path}")
             self.bound[obj.id].append(path)
+            if path in self.foreign_paths:
+                self.protected_ids.add(obj.id)
+        self.foreign_signatures = (d.driver.tree.bound_signatures(self.foreign_paths)
+                                   if self.foreign_paths else {})
         self._protect_peers(self.window, self.leaf)
         self.other_windows = {}
         ident = status_id(self.status, self.names)
@@ -199,9 +253,28 @@ class _Archive:
         path = ch.plc_tag.value
         parts, leaf = self.leaves[path]
         obj = self.names.get(ch.hmi_name.value.casefold())
+        owner = {}
+        snapshot = HmiChannelSnapshot
         if self.driver == S7:
-            matches = self.s7._match_manifest(parts, *indexes) if indexes else []
+            root = parts[0]
+            scope = ("unknown" if self.selected_root is None else
+                     "selected" if root == self.selected_root else "foreign")
+            matches = self.s7._match_manifest(parts, *indexes) if indexes and scope == "selected" else []
             _require(len(matches) <= 1, f"PLC 标识无法唯一解析 {path}")
+            table_keys = []
+            if scope == "selected" and indexes:
+                if matches and not _complete_unit(matches[0]):
+                    scope, matches = "unresolved", []
+                elif not matches and (self._disputed_scope(parts, indexes, table_keys) or self._needs_scope(parts)):
+                    scope = "unresolved"
+            owner = dict(native_cpu=self.root_owners[root], native_root=root, native_scope=scope)
+            if table_keys or scope == "selected" and indexes and not matches:
+                snapshot = IndexedStuChannel
+                owner.update(manifest_sha256=self._scope_digest, disputed_table_keys=table_keys)
+            # An HMI-only read can confirm a binding preimage, but cannot
+            # establish that an unmapped symbol disappeared from the PLC.
+            if scope in ("unknown", "unresolved") or (scope == "selected" and indexes is None):
+                owner["unresolved_parts"] = list(self.s7._symbol_parts(parts[2:], native=True))
             symbol = matches[0]["plc_tag"] if matches else path
             canonical = _TYPES.get(leaf.name.upper(), leaf.name)
             length = None
@@ -211,11 +284,82 @@ class _Archive:
             canonical, kind, length = normalize_iec(leaf.type_name)
             _require(kind == ch.obj_kind, "FreeTag 变量类型与驱动不符")
             key = "ifa::" + symbol
-        return HmiChannelSnapshot(canonical_key=key, symbolic_path=symbol, hmi_channel_path=path,
-                                  hmi_var_id=obj.id if obj else None, hmi_var_name=obj.name.value if obj else "",
-                                  mcgs_kind=ch.obj_kind, canonical_type=canonical, string_length=length,
-                                  comment=obj.comment.value if obj else None,
-                                  rw_dir=ch.rw_dir, access=("RO", "WO", "RW")[ch.rw_dir], references=None)
+        return snapshot(canonical_key=key, symbolic_path=symbol, hmi_channel_path=path,
+                        hmi_var_id=obj.id if obj else None, hmi_var_name=obj.name.value if obj else "",
+                        mcgs_kind=ch.obj_kind, canonical_type=canonical, string_length=length,
+                        comment=obj.comment.value if obj else None,
+                        rw_dir=ch.rw_dir, access=("RO", "WO", "RW")[ch.rw_dir], references=None, **owner)
+
+    @staticmethod
+    def _needs_scope(parts):
+        # A.B.C can mean either a folder/unit or a nested PLC member. A
+        # missing manifest match cannot prove which container was exported.
+        return len(parts) != 4 or parts[1].casefold() not in ("blocks", "tags")
+
+    def _disputed_scope(self, parts, indexes, table_keys=None):
+        """Use partial identities only to veto retirement, never to match a new binding."""
+        def folded(segments):
+            return tuple(p.casefold() if isinstance(p, str) else p for p in segments)
+
+        if self._scope_index is not indexes:
+            self._scope_index = indexes
+            self._scope_digest = stu_index_digest(
+                row for index in indexes for members in index.values() for row in members)
+            self._relative_symbols = set()
+            self._table_members = defaultdict(lambda: defaultdict(set))
+            for group, index in zip(("tags", "blocks"), indexes, strict=True):
+                for key, rows in index.items():
+                    for row in rows:
+                        unit = int(bool(row.get("unit_name")))
+                        prefix = unit + len(row.get("folder_path", ()))
+                        relative = folded(key[prefix:])
+                        self._relative_symbols.add((group, relative))
+                        if group == "tags":
+                            # The table is not part of a TIA tag's PLC key. Keep the
+                            # unit and the entire structured member, including indices.
+                            for depth in {unit, prefix}:
+                                identity = folded(key[:depth]), relative[1:]
+                                self._table_members[depth][identity].add("tia::" + row["plc_tag"].casefold())
+        group = parts[1].casefold()
+        if group == "tags":
+            candidates = set()
+            # Skip one native segment before expanding indices: even a table
+            # whose name ends in "[1]" is a single node in the saved tree.
+            for depth, members in self._table_members.items():
+                if len(parts) <= depth + 3:
+                    continue
+                scope = folded(self.s7._symbol_parts(parts[2:depth + 2], native=True))
+                symbol = folded(self.s7._symbol_parts(parts[depth + 3:], native=True))
+                candidates.update(members.get((scope, symbol), ()))
+            if candidates:
+                if table_keys is not None:
+                    table_keys.extend(sorted(candidates))
+                return True
+        relative = self.s7._symbol_parts(parts[2:], native=True)
+        return (group, folded(relative)) in self._relative_symbols
+
+    def verify_other_roots(self, tree):
+        owners = {m.name: m.type_name for m in self.s7.plc_roots(tree)}
+        _require(all(owners.get(alias) == cpu for alias, cpu in self.root_owners.items())
+                 and (not self.foreign_paths or
+                      tree.bound_signatures(self.foreign_paths) == self.foreign_signatures),
+                 "非目标 CPU、根别名或原通道符号身份发生变化")
+
+    def verify_foreign_bindings(self, actual):
+        if not self.foreign_paths:
+            return
+        self.verify_other_roots(actual.device.driver.tree)
+
+        def records(archive):
+            return [ch.encode() for ch in archive.channels if ch.plc_tag.value in archive.foreign_paths]
+
+        _require(self.foreign_paths == actual.foreign_paths and records(self) == records(actual),
+                 "非目标 CPU 的通道字节或顺序变化")
+        for path in self.foreign_paths:
+            obj = self.names.get(self.by_path[path].hmi_name.value.casefold())
+            if obj:
+                _require(obj.id in actual.ids and actual.ids[obj.id].encode() == obj.encode(),
+                         "非目标 CPU 的变量或绑定发生变化")
 
     def audit(self, export, row):
         report = self.native.audit(export)
@@ -264,6 +408,59 @@ class _Archive:
                 checked += 1
         return dict(channel_obj_ids_verified=True, compiled_channel_count=checked,
                     zero_dangling_channels=True, dangling_channel_count=0)
+
+    def verify_s7_addition(self, wd, od, plan, allocations):
+        """Compare the physical leaf and all original records to the unseeded input."""
+        _require(self.driver == S7 and plan.get("retired_channels") == [],
+                 f"仅新增禁止退役通道 {plan.get('retired_channels')!r}")
+        s7 = self.s7
+        before = s7.checked_archive(wd).select(selector=tuple(plan["device_indices"]))
+        old = before.device
+        index = next(i for i, leaf in enumerate(self.window.leaves) if leaf is self.leaf)
+        _require(before._identity() == (tuple(self.full_path), (index,))
+                 and list(self.full_path) == plan["device_path"] and self.name == plan["device_name"]
+                 and self.device.ui_path.value == plan["ui_path"] and self.status.encode() == old.status.encode(),
+                 "新增前后设备路径、索引、驱动或通讯状态变化")
+        version, objects = s7.checked_objdata(od)
+        s7._audit_bindings(old, objects)
+        count = len(old.channels)
+        if count:
+            paths = s7._unique_channels(old)
+            saved = old.driver.tree.bound_signatures(paths)
+            _require(len(saved) == count and saved == self.device.driver.tree.bound_signatures(paths),
+                     "新增改变了存量符号层级、数组或标量身份")
+        _require(len(self.channels) == count + len(allocations) and len(allocations) == plan["added_channel_count"]
+                 and all(a.encode() == b.encode() for a, b in zip(old.channels, self.channels[:count], strict=True)),
+                 "新增改变了存量通道顺序、方向、参数或绑定")
+        _require(self.version == version and len(self.objects) == len(objects) + plan["allocated_object_count"]
+                 and s7.serialize_objdata_blob(od, version, self.objects[:len(objects)]) == od,
+                 "新增改变了原始 ObjData ID、内容或顺序")
+        # Revert only authorized driver fields, keeping all other bytes from
+        # the candidate, including the entire parent and sibling envelopes.
+        inverse = s7.DriverPayload.parse(self.leaf.payload)
+        rename = s7.checked_cpu_rename(old.driver, inverse.cache, self.approved_cpu_rename, inverse.tree)
+        roots = {m.type_name.casefold(): m.name for m in s7.plc_roots(inverse.tree)}
+        for member in s7.plc_roots(old.driver.tree):
+            key = rename.new_cpu if rename and rename.old_cpu == member.type_name else member.type_name
+            _require(roots.get(key.casefold()) == member.name, "存量 CPU 根或显示别名未按授权保留")
+        _require(inverse.project_list == s7.project_list_for(old.driver, inverse.tree, rename=rename),
+                 "存量 CPU 顺序或工程标志变化")
+        inverse.cache, inverse.tree = old.driver.cache, old.driver.tree
+        inverse.project_list = old.driver.project_list
+        restored = self.window.replace(self.leaf, self.status, self.channels[:count], inverse.encode())
+        _require(restored.startswith(s7.envelope.MARKER) == wd.startswith(s7.envelope.MARKER)
+                 and s7.envelope.pack_like(wd, s7.envelope.unpack_if_wrapped(restored)) == wd,
+                 "新增改变了非目标设备、网络或受保护的归档字段")
+        new_ids = {o.id for o in self.objects[len(objects):]}
+        _require(new_ids == {a["id"] for a in allocations}, "新增变量 ID 范围不符")
+        for ch, row in zip(self.channels[count:], allocations, strict=True):
+            obj = self.ids[row["id"]]
+            _require(ch.plc_tag.value == row["path"] and ch.ch_index == row["ch_index"]
+                     and ch.hmi_name.value == obj.name.value == row["name"]
+                     and ch.rw_dir == row["access"] and ch.obj_kind == obj.kind == row["kind"]
+                     and ch.obj_id == ch.bound_flag == 0, "新增通道顺序、方向或变量绑定不符")
+        return dict(original_channel_count=count, original_variable_count=len(objects),
+                    existing_channel_and_objdata_records_exact=True, sibling_bytes_exact=True)
 
     def verify_links(self, proof):
         """Rejoin each channel by name and ID, including protected rows and status links."""
@@ -374,18 +571,19 @@ class _Archive:
 
     def s7_path(self, tag):
         """Match the full native path or a unique, structured PLC symbol."""
-        if tag.symbolic_path in self.leaves:
+        if not tag.symbol_parts and tag.symbolic_path in self.leaves:
             path = tag.symbolic_path
         else:
-            manifest = dict(schema="mcgs-plc-tags/v1", driver_family=S7,
-                            tags=[dict(plc_tag=tag.symbolic_path, symbol_parts=tag.symbol_parts,
-                                       container_kind=tag.container_kind, gvl=tag.container_name)])
+            manifest = _s7_manifest([tag])
+            _require(manifest["tags"] and _complete_unit(manifest["tags"][0]), "同树 PLC 软件单元身份不完整")
             indexes = self.s7._index_manifest(manifest)
             matches = [p for p, (parts, leaf) in self.leaves.items()
-                       if leaf and len(parts) >= 2 and self.s7._match_manifest(parts, *indexes)]
+                       if leaf and len(parts) >= 2 and parts[0] == self.selected_root
+                       and self.s7._match_manifest(parts, *indexes)]
             _require(len(matches) == 1, f"同树 PLC 符号缺失或歧义 {tag.symbolic_path}")
             path = matches[0]
-        _require(not tag.hmi_channel_path or path == tag.hmi_channel_path, "新 PLC 符号与原生路径不匹配")
+        _require(self.leaves[path][0][0] == self.selected_root and (
+                 not tag.hmi_channel_path or path == tag.hmi_channel_path), "新 PLC 符号与原生路径或 CPU 不匹配")
         return path
 
     def rebind_target(self, ch, tag, xml, changing=(), symbols=None):
@@ -458,10 +656,103 @@ class _Archive:
         _require(record.kind == 0, "目标不是 FreeTag 标量")
         return field
 
+    def _check_retirement_manifest(self, op, indexes):
+        """Join the pinned PLC export to each approved path of a mixed deletion."""
+        revoked = op["revoked_by_path"]
+        missing = []
+        for path in op["approved_channel_paths"]:
+            _require(path in self.by_path and path not in self.foreign_paths, "禁止删除其他 CPU 的通道")
+            parts = self.leaves[path][0]
+            rows = self.s7._match_manifest(parts, *indexes)
+            if not rows:
+                _require(path not in revoked and not self._disputed_scope(parts, indexes),
+                         "退役通道的 PLC 身份或分组已变化")
+                missing.append(path)
+                continue
+            _require(len(rows) == 1 and _complete_unit(rows[0]), "PLC 撤权清单无法唯一匹配通道")
+            row = rows[0]
+            flags = row.get("external_flags") or {}
+            accessible, visible = flags.get("ExternalAccessible"), flags.get("ExternalVisible")
+            _require(row.get("support_status") != "pending_validation"
+                     and (accessible is False or visible is False), "PLC 仍有存活或待核实的共享通道")
+            if path in revoked:
+                tag = revoked[path]
+                _require(tag.symbolic_path == row["plc_tag"] and tag.external_accessible is accessible
+                         and tag.external_visible is visible, "撤权证据与采集清单不符")
+            else:
+                # A coalesced DiffItem can retain only its primary new_tag.
+                # Recover a peer's own proof, never copy the primary's flags.
+                revoked[path] = CanonicalTagIR(
+                    canonical_key="tia::" + row["plc_tag"], symbolic_path=row["plc_tag"],
+                    symbol_parts=row["symbol_parts"], container_kind=row["container_kind"],
+                    container_name=row["gvl"], unit_name=row.get("unit_name"),
+                    folder_path=row.get("folder_path", []), db_number=row.get("db_number"),
+                    external_accessible=accessible, external_visible=visible, hmi_channel_path=path)
+        op["missing_channel_paths"] = tuple(missing)
+
+    def _verify_retirement(self, op):
+        """Validate each reason against the decoded preimage, including manual selections."""
+        var, channel = op["variable"], op["channel"]
+        paths = self.bound[var.var_id]
+        _check_delete_scope(paths, op.get("approved_channel_paths", ()))
+        _require(tuple(paths) == var.bound_channels, "实际设备绑定与退役证据不一致")
+        if not paths:
+            _require(op["mode"] == ORPHAN and not op.get("revoked_by_path")
+                     and not op.get("missing_channel_paths"), "孤立变量仍有通道退役证据")
+            return
+        revoked = op.get("revoked_by_path", {})
+        primary = op.get("revoked")
+        if primary is not None:
+            _require(channel is not None, "缺少撤权的原通道")
+            if "revoked_by_path" not in op and len(paths) == 1:
+                revoked = {channel.hmi_channel_path: primary}
+            _require(isinstance(revoked, dict) and revoked.get(channel.hmi_channel_path) == primary,
+                     "主通道与逐通道撤权证据不一致")
+        missing = op.get("missing_channel_paths", ())
+        _require(isinstance(revoked, dict) and isinstance(missing, (tuple, list))
+                 and all(isinstance(p, str) for p in missing) and len(set(missing)) == len(missing)
+                 and set(missing).isdisjoint(revoked) and set(revoked).union(missing) <= set(paths),
+                 "逐通道退役证据重复或越界")
+        if self.driver == S7:
+            if op.get("source_cpu"):
+                _require(same_cpu(self.selected_cpu, op["source_cpu"])
+                         and same_cpu(self.root_owners.get(self.selected_root), op["source_cpu"]),
+                         "退役清单与保存树 CPU 归属不符")
+            _require(self.selected_root and (channel is None or (
+                     channel.native_scope == "selected" and channel.native_root == self.selected_root
+                     and channel.native_cpu == self.root_owners[self.selected_root]
+                     and channel.hmi_channel_path in paths)), "缺少原通道 CPU 归属证明")
+            _require(not missing or not channel or not channel.unresolved_parts,
+                     "无清单的原生通道不能证明 PLC 变量已消失")
+        seen_keys = set()
+        for path in paths:
+            if self.driver == S7:
+                _require(path in self.by_path and path not in self.foreign_paths, "禁止删除其他 CPU 的通道")
+                if self._needs_scope(self.leaves[path][0]):
+                    _require(path in revoked, "禁止删除未核实的软件单元或分组通道")
+                _require(path in missing or path in revoked, "缺少逐通道清单退役证据")
+            if path in revoked:
+                tag = revoked[path]
+                _require(op["mode"] == DELETE and isinstance(tag, CanonicalTagIR)
+                         and tag.eligibility in ("eligible", "excluded")
+                         and (tag.external_accessible is False or tag.external_visible is False)
+                         and tag.normalized_key not in seen_keys, "软件单元或分组通道的撤权证据无效或重复")
+                seen_keys.add(tag.normalized_key)
+                if self.driver == S7:
+                    _require(tag.platform == "tia_portal" and tag.canonical_key == "tia::" + tag.symbolic_path
+                             and tag.symbol_parts and self.s7_path(tag) == path,
+                             "被撤权的 PLC 符号与原通道或软件单元分组不符")
+                else:
+                    _require(tag.symbolic_path == _symbol(path), "被撤权的 PLC 符号与原通道不符")
+
     def project(self, operations, xml, *, symbols=None, updates=()):
         """Project changes into memory; compare every non-target channel and object."""
         import copy
         from engine.adapters.hmi.stu_updates import project_updates, undo_channel, undo_object
+        if self.driver == S7:
+            for item in updates:
+                _require(item.old_tag.hmi_channel_path not in self.foreign_paths
+                         and item.old_tag.hmi_var_id not in self.protected_ids, "禁止修改其他 CPU 或共享受保护变量")
         original_tree = copy.deepcopy(self.device.type_tree) if self.driver == FT else None
         updated_objects, updated_channels, changes = project_updates(self, updates, xml, symbols)
         remove, drop, rename = set(), set(), {}
@@ -481,6 +772,7 @@ class _Archive:
                      and (mode == REBIND or var.var_id not in self.peer_ids),
                      "受保护的设备或通讯状态存在关联，不能修改")
             if mode in (DELETE, ORPHAN):
+                self._verify_retirement(op)
                 remove.add(var.var_id)
                 # A nominal orphan can still have links. Derive the full set
                 # from the decoded archive, never from a supplied primary path.
@@ -494,6 +786,7 @@ class _Archive:
                 continue
             _require(channel and mode in (REBIND, CASCADE), "缺少待改名的设备通道")
             path = channel.hmi_channel_path
+            _require(path not in self.foreign_paths, "禁止改绑其他 CPU 的通道")
             ch = self.by_path[path]
             new = self.rebind_target(ch, op["target"], xml, changing, symbols)
             _require(new.casefold() not in {p.casefold() for p in rename.values()}, "重复改绑目标")
@@ -565,8 +858,10 @@ class _Archive:
                 replace(ch, is_array_elem=flags[ch.plc_tag.value]) if ch.plc_tag.value in rename.values() else ch
                 for ch in expected]
         after_wd = self.encode()
-        verify = _Archive(after_wd, after_od, dict(driver=self.driver, device=self.name, full_path=self.full_path),
+        verify = _Archive(after_wd, after_od, dict(driver=self.driver, device=self.name, full_path=self.full_path,
+                                                   cpu=self.root_owners.get(self.selected_root)),
                           self.native, self.s7, self.ft)
+        self.verify_foreign_bindings(verify)
         if symbols:
             driver = verify.device.driver
             _require(driver.cache == symbols["cache"] and driver.tree.encode() == symbols["tree"].encode(),
@@ -637,6 +932,15 @@ def _get(record, key):
     return record.get(key) if isinstance(record, dict) else getattr(record, key, None)
 
 
+def _check_delete_scope(paths, approved):
+    """A group delete needs independent approval for every actual binding."""
+    if len(paths) <= 1 and not approved:
+        return
+    _require(isinstance(approved, (list, tuple)) and all(isinstance(p, str) and p for p in approved)
+             and len(paths) == len(approved) == len(set(approved)) and set(paths) == set(approved),
+             "变量整组删除缺少逐通道授权或关联路径已变化")
+
+
 def _authorize(mode, var, ch, ref, sha, device=None, *, manual=False):
     _require(var and _get(ref, "project_sha256") in (None, sha), "引用证据与工程前像不符")
     linked = var.bound_channels if mode in (DELETE, ORPHAN, REBIND, UPDATE, CASCADE) else None
@@ -674,6 +978,16 @@ def _authorize(mode, var, ch, ref, sha, device=None, *, manual=False):
 
 def _inspect_operations(archive, export, audit, request):
     ops = []
+    manifest = (request.get("mixed") or {}).get("retirement_manifest")
+    cpu = _operation_cpu(request) if archive.driver == S7 else None
+    if archive.driver == S7 and archive.selected_root and request["operations"]:
+        _require(same_cpu(archive.selected_cpu, cpu)
+                 and same_cpu(archive.root_owners[archive.selected_root], cpu),
+                 "操作清单 CPU 与保存树归属不符")
+    indexes = None
+    if manifest is not None:
+        _require(archive.driver == S7 and cpu, "退役清单 CPU 与绑定不符")
+        indexes = archive.s7._index_manifest(manifest)
     for row in request["operations"]:
         mode = row["mode"]
         before = HmiVariableRecord(**row["variable"])
@@ -682,24 +996,46 @@ def _inspect_operations(archive, export, audit, request):
         _require(obj.id not in archive.protected_ids, "受保护设备或系统通道有关联，不能操作此变量")
         channel = None
         if row["channel"]:
-            old = HmiChannelSnapshot(**{f.name: row["channel"][f.name] for f in fields(HmiChannelSnapshot)})
+            old = HmiChannelSnapshot(**{f.name: row["channel"][f.name] for f in fields(HmiChannelSnapshot)
+                                        if f.name in row["channel"] or f.name not in (
+                                            "native_cpu", "native_root", "native_scope", "unresolved_parts")})
             existing = archive.by_path.get(old.hmi_channel_path)
             _require(existing is not None, "原通道已不存在")
             channel = archive.channel(existing)
+            _require(not old.occupancy_only and not channel.occupancy_only
+                     and (not old.native_cpu or old.native_cpu == channel.native_cpu)
+                     and (not old.native_root or old.native_root == channel.native_root), "通道 CPU 归属已变化")
             _require(mode != CASCADE or not old.alias_locked, "别名已锁定，禁止级联改名")
             _require(all(getattr(old, k) == getattr(channel, k) for k in (
                 "hmi_channel_path", "hmi_var_id", "hmi_var_name", "mcgs_kind", "rw_dir",
                 "access", "canonical_type", "string_length", "comment")), "通道与扫描前像不符")
         _require(mode in (DELETE, ORPHAN, REBIND, CASCADE) and (mode == ORPHAN) == (channel is None),
                  "清理操作不合法")
-        if mode == DELETE and row.get("revoked"):
-            revoked = CanonicalTagIR.from_dict(row["revoked"])
-            path = archive.s7_path(revoked) if archive.driver == S7 else channel.hmi_channel_path
-            _require(path == channel.hmi_channel_path and (
-                archive.driver == S7 or revoked.symbolic_path == _symbol(path)),
-                "被撤权的 PLC 符号与原通道不符")
-        ops.append(dict(mode=mode, variable=before, channel=channel, manual=row.get("manual") is True,
-                        target=CanonicalTagIR.from_dict(row["target"]) if mode in (REBIND, CASCADE) else None))
+        op = dict(mode=mode, variable=before, channel=channel, manual=row.get("manual") is True,
+                  approved_channel_paths=row.get("approved_channel_paths", ()),
+                  target=CanonicalTagIR.from_dict(row["target"]) if mode in (REBIND, CASCADE) else None)
+        if mode in (DELETE, ORPHAN):
+            if archive.driver == S7 and before.bound_channels:
+                _require(same_cpu(archive.root_owners.get(archive.selected_root), cpu),
+                         "缺少选定 CPU 的独立绑定证据")
+                op["source_cpu"] = cpu
+                if channel:
+                    _require(old.native_scope == "selected" and old.native_cpu == channel.native_cpu
+                             and old.native_root == channel.native_root
+                             and (not old.unresolved_parts or indexes is not None),
+                             "缺少 PLC 清单或选定 CPU 的原通道证据")
+                    op["channel"] = replace(channel, unresolved_parts=[])
+            evidence = row.get("revoked_by_path", {})
+            _require(isinstance(evidence, dict) and all(isinstance(t, dict) for t in evidence.values()),
+                     "逐通道撤权证据格式无效")
+            op.update(missing_channel_paths=row.get("missing_channel_paths", ()),
+                      revoked_by_path={p: CanonicalTagIR.from_dict(t) for p, t in evidence.items()},
+                      revoked=CanonicalTagIR.from_dict(row["revoked"]) if row.get("revoked") else None)
+            if mode == DELETE and indexes is not None:
+                _check_delete_scope(before.bound_channels, op["approved_channel_paths"])
+                archive._check_retirement_manifest(op, indexes)
+            archive._verify_retirement(op)
+        ops.append(op)
     refs = archive.references(export, [op["variable"] for op in ops], audit)
     for op in ops:
         var = op["variable"]
@@ -816,6 +1152,7 @@ def _run_archive(request, skill, native, s7, ft):
     # No patch generation if the staged projection leaves any other device
     # with a dangling channel. Recheck after ACE against an independent export.
     projected = _Archive(wd, od, request, native, s7, ft)
+    archive.verify_foreign_bindings(projected)
     projected.other_windows = archive.other_windows
     receipt.update(projected.verify_links(proof))
     plan = dict(new_wd_raw=wd, new_od_raw=od, **proof)
@@ -856,6 +1193,7 @@ def _run_archive(request, skill, native, s7, ft):
     independent, _, actual, _ = baseline(candidate, "independent", after)
     compared = ps("compare", "-Left", base["fingerprints"], "-Right", independent["fingerprints"])
     _verify_delta(applied, compared, expected, sha, after)
+    archive.verify_foreign_bindings(actual)
     _require(actual.wd == wd and actual.od == od and actual.peer == archive.peer
              and actual.other_windows.keys() == archive.other_windows.keys()
              and all(actual.other_windows[key].original == previous.original for key, previous in archive.other_windows.items())
@@ -938,10 +1276,11 @@ class McgsStuCleanupBridge:
         return _path(binding.hmi_project_path)
 
     def _stage(self, folder, binding, target, expected, *, operations=(), dry_run=True, xml_path=None,
-               reference_names=(), plc_tags=(), mixed=None, require_compiled_ids=False):
-        row = str(binding.hmi_options.get("device_row", 1))
-        _require(re.fullmatch(r"[0-9]+", row) and binding.hmi_mode != "online_stu", "离线绑定或设备行无效")
-        from engine.adapters.hmi.driver_registry import evaluate_driver_compatibility
+               reference_names=(), plc_tags=None, mixed=None, require_compiled_ids=False):
+        from engine.adapters.hmi.driver_registry import evaluate_driver_compatibility, stu_disk_binding
+        _require(binding.hmi_mode != "online_stu", "离线绑定或设备行无效")
+        row = str(stu_disk_binding(binding).hmi_options.get("device_row", 1))
+        _require(re.fullmatch(r"[0-9]+", row), "离线绑定或设备行无效")
         actual_driver = evaluate_driver_compatibility(
             binding.plc_platform, binding.hmi_platform, binding.hmi_driver, binding.hmi_mode)["resolved_driver"]
         _require(actual_driver in ("siemens_s7plus", "inovance_freetag"), "此设备不提供 S7Plus 或 FreeTag 归档")
@@ -954,11 +1293,7 @@ class McgsStuCleanupBridge:
             _require(xml.suffix.lower() == ".xml", "需要 FreeTag Symbolconfiguration XML")
             shutil.copyfile(xml, folder / "symbols.xml")
             _require(_sha(xml) == _sha(folder / "symbols.xml"), "FreeTag 符号 XML 暂存不符")
-        manifest = None
-        if plc_tags and driver == S7:
-            manifest = dict(schema="mcgs-plc-tags/v1", driver_family=S7, tags=[
-                dict(plc_tag=t.symbolic_path, symbol_parts=t.symbol_parts, gvl=t.container_name,
-                     container_kind=t.container_kind) for t in plc_tags if t.symbol_parts])
+        manifest = _s7_manifest(plc_tags) if plc_tags is not None and driver == S7 else None
         request = dict(skill=str(self.skill), row=row, sha=expected, device=binding.hmi_device, driver=driver,
                        cpu=binding.plc_cpu, full_path=binding.hmi_options.get("full_path"), operations=operations, dry_run=dry_run, xml=bool(xml_path),
                        reference_names=list(reference_names), manifest=manifest, mixed=mixed,
@@ -976,7 +1311,7 @@ class McgsStuCleanupBridge:
                  and info["native_compile_verified"] is False, "清理前像、设备或回执归属不符")
         return result
 
-    def read_offline(self, binding, *, reference_names=(), plc_tags=(), require_compiled_ids=False) -> CleanupInventory:
+    def read_offline(self, binding, *, reference_names=(), plc_tags=None, require_compiled_ids=False) -> CleanupInventory:
         """Return every record. Scan only named candidates for supplementary static evidence."""
         self.last_receipt = {}
         target = self._target(binding)
@@ -985,6 +1320,9 @@ class McgsStuCleanupBridge:
                                reference_names=reference_names, plc_tags=plc_tags,
                                require_compiled_ids=require_compiled_ids)
             inventory = CleanupInventory(**data)
+            if inventory.receipt.get("driver") == S7:
+                _require(all(c.native_scope != "selected" or same_cpu(c.native_cpu, binding.plc_cpu)
+                             for c in inventory.channels), "已保存通道与绑定 CPU 归属不符")
             if require_compiled_ids:
                 info = inventory.receipt
                 _require(info.get("channel_obj_ids_verified") is True
@@ -998,13 +1336,16 @@ class McgsStuCleanupBridge:
 
     @staticmethod
     def _prepare(items, reference_map, expected, rename_modes, device=None, static_refs=None,
-                 manual_item_ids=frozenset()):
+                 manual_item_ids=frozenset(), *, approved_by_item=None, retirement_manifest=None):
         commands, seen, ids = [], set(), set()
         for item in items:
             var, ch = item.variable, item.channel
             _require(var and var.var_id not in seen and item.item_id and item.item_id not in ids
                      and item.execution_tier in ("auto_apply", "require_confirm"), "清理项缺少变量、重复或未分流")
             manual = item.item_id in manual_item_ids
+            approved = (getattr(item, "approved_channel_paths", ()) if approved_by_item is None
+                        else approved_by_item.get(item.item_id, ()))
+            missing, revoked = (), {}
             seen.add(var.var_id)
             ids.add(item.item_id)
             if item.action == ReconcileAction.PLC_RENAMED_IN_HMI:
@@ -1025,6 +1366,21 @@ class McgsStuCleanupBridge:
                 _require(item.plc_tag is None or (ch and item.plc_tag.canonical_key.casefold() ==
                          ch.canonical_key.casefold() and (item.plc_tag.external_visible is False
                          or item.plc_tag.external_accessible is False)), "PLC 仍有可见绑定，禁止删除")
+                _check_delete_scope(var.bound_channels, approved)
+                if mode == DELETE:
+                    revoked = item.revoked_by_path
+                    if item.plc_tag and not revoked and (len(var.bound_channels) == 1 or approved_by_item is not None):
+                        revoked = {ch.hmi_channel_path: item.plc_tag}
+                    missing = item.missing_channel_paths
+                    if ch.native_cpu:
+                        # Never derive absence from an approval. Either the
+                        # indexed scan proved retirement, or the worker must
+                        # resolve the complete PLC manifest against the tree.
+                        _require(not ch.occupancy_only and set(missing).isdisjoint(revoked)
+                                 and (retirement_manifest is not None or (
+                                     not ch.unresolved_parts and set(missing).union(revoked) == set(var.bound_channels)
+                                     and (ch.hmi_channel_path not in missing or isinstance(ch, IndexedStuChannel)))),
+                                 "缺少逐通道 PLC 清单或退役证据")
             ref = (reference_map or {}).get(var.var_name.casefold())
             if static_refs is not None:
                 # Track K stores the digest on the enclosing report. Evaluate
@@ -1037,6 +1393,9 @@ class McgsStuCleanupBridge:
                     ref["project_sha256"] = _get(proof, "project_sha256")
             _authorize(mode, var, ch, ref, expected, device, manual=manual)
             commands.append(dict(mode=mode, item_id=item.item_id, variable=var.to_dict(), manual=manual,
+                                 approved_channel_paths=approved,
+                                 missing_channel_paths=missing,
+                                 revoked_by_path={p: t.to_dict() for p, t in revoked.items()},
                                  channel=ch.to_dict() if ch else None,
                                  revoked=item.plc_tag.to_dict() if mode == DELETE and item.plc_tag else None,
                                  target=item.plc_tag.to_dict() if mode in (REBIND, CASCADE) else None))
@@ -1063,10 +1422,22 @@ class McgsStuCleanupBridge:
         _require(binding.hmi_mode == "offline_mcs" and type(dry_run) is bool
                  and _sha(target) == expected_sha256, "必须显式选择 offline_mcs 且工程前像未改变")
         items = list(items)
+        if raw_root and inventory.receipt["driver"] == S7:
+            from .s7_cache import pin_capture_cpu
+            binding = pin_capture_cpu(binding, raw_root)
         cleanup, batch = prepare(binding, items, inventory, expected_sha256, raw_root, xml_path,
                                  rename_modes=rename_modes or {}, manual_item_ids=manual_item_ids)
+        if raw_root and inventory.receipt["driver"] == S7 and any(i.cleanup_mode == DELETE for i in cleanup):
+            from engine.adapters.hmi.mcgs_stu_bridge import _manifest, _skill
+            manifest = _manifest(binding, raw_root)
+            _skill()[1].require_writable_manifest(manifest)
+            batch["retirement_manifest"] = manifest
+            _require(all(not item.channel or same_cpu(item.channel.native_cpu, binding.plc_cpu)
+                         for item in cleanup), "退役清单与已保存通道 CPU 不符")
         commands = (self._prepare(cleanup, reference_map, expected_sha256, rename_modes or {}, binding.hmi_device,
-                                  inventory.reference_map, manual_item_ids)
+                                  inventory.reference_map, manual_item_ids,
+                                  retirement_manifest=batch.get("retirement_manifest"),
+                                  approved_by_item={i.item_id: i.approved_channel_paths for i in items})
                     if cleanup else [])
         return self._commit(binding, target, commands, expected_sha256, backup, dry_run, xml_path,
                             mixed=batch, items=items, inventory=inventory, run_id=run_id,

@@ -468,7 +468,21 @@ def compile_delta(before, after):
     return {"errors_before": before["errors"], "errors_after": after["errors"], "new_errors": 0}
 
 
-def _device_matches(row, selector):
+def _stu_device_path(value):
+    path = json.loads(value)
+    if (not isinstance(path, list) or not path
+            or any(not isinstance(p, str) or not p.strip() or "\0" in p for p in path)):
+        raise argparse.ArgumentTypeError("Expected a non-empty array of Stu device names")
+    return path
+
+
+def _device_matches(row, selector, full_path=None):
+    if full_path is not None:
+        actual = row.get("full_path")
+        return (isinstance(actual, list) and bool(actual) and actual[-1] == row.get("name")
+                and all(isinstance(p, str) for p in actual)
+                and [p.casefold() for p in actual] == [p.casefold() for p in full_path]
+                and (not selector or selector.casefold() in (actual[-1].casefold(), "/".join(actual).casefold())))
     if not selector:
         return True
     name = row.get("name", "")
@@ -771,64 +785,159 @@ def prefixed_rows(plan, prefix):
     return rows
 
 
-def root_for_tag(tag, aliases):
-    # Dots can belong to aliases, so match against declared roots, longest first.
-    choices = [(len(alias), cpu) for cpu, alias in aliases.items()
-               if isinstance(alias, str) and alias.strip() and tag.startswith(alias + ".")]
-    if not choices:
+def root_for_tag(tag, aliases, project_key=None):
+    """Use the native owner when present. A legacy row must have one possible root."""
+    if (not isinstance(aliases, dict) or not isinstance(tag, str)
+            or any(not isinstance(v, str) or not v.strip() for v in (*aliases, *aliases.values()))
+            or len({k.casefold() for k in aliases}) != len(aliases)
+            or len({v.casefold() for v in aliases.values()}) != len(aliases)):
+        raise ValueError("Invalid or ambiguous S7Plus root alias")
+    hits = []
+    for cpu, alias in aliases.items():
+        if not tag.startswith(alias + "."):
+            continue
+        group, _, member = tag[len(alias) + 1:].partition(".")
+        if member and group.casefold() in ("blocks", "tags", "udts"):
+            hits.append(cpu)
+    if project_key is not None:
+        if project_key not in hits:
+            raise ValueError("S7Plus row differs from its native project key")
+        return project_key
+    if len(hits) > 1:
+        raise ValueError("Ambiguous S7Plus root alias without native project key")
+    return hits[0] if hits else None
+
+
+def verify_selected_root(plan, source):
+    """Check the second plan against the first catalog, including cache-only requests."""
+    roots = plan.get("root_aliases")
+    expected = source.get("selected_project_key")
+    live = plan.get("live_project_key")
+    if (roots is None and not expected and not live and "selected_project_keys" not in plan
+            and not any("project_key" in row for row in plan["channels"])):
+        return  # Legacy Pro cache plans with no CPU selection or root evidence.
+    keys = plan.get("selected_project_keys", [live] if live else [])
+    owners = {root_for_tag(row.get("tag"), roots, row.get("project_key")) for row in plan["channels"]}
+    lost_membership = source.get("native_project_keys") and (
+        "selected_project_keys" not in plan
+        or any(row.get("project_key") != expected for row in plan["channels"]))
+    if (not isinstance(roots, dict) or not isinstance(keys, list)
+            or any(not isinstance(k, str) or k not in roots for k in keys)
+            or len(set(keys)) != len(keys) or (live is not None and keys != [live])
+            or (owners and owners != set(keys)) or lost_membership
+            or (expected and (keys != [expected] or roots != source.get("selected_root_aliases", roots)))):
+        raise RuntimeError("S7Plus plan differs from the verified G2 PLC root selection")
+
+
+def requested_root(aliases, cpu, manifest_cpu=None):
+    if not (cpu or manifest_cpu):
         return None
-    length = max(size for size, _ in choices)
-    hits = [cpu for size, cpu in choices if size == length]
-    if len(hits) != 1:
-        raise ValueError("Ambiguous S7Plus root alias")
-    return hits[0]
+    native = str(Path(__file__).resolve().parent / "native")
+    if native not in sys.path:
+        sys.path.insert(0, native)
+    from mcs_device_s7plus import manifest_cpu_selector, resolve_cpu_key
+    if manifest_cpu:
+        # Check both identities before filtering channels, even on a first import_all plan.
+        try:
+            cpu = manifest_cpu_selector({"name": manifest_cpu}, cpu)
+        except ValueError as exc:
+            raise ValueError("Manifest CPU differs from the requested PLC") from exc
+    return resolve_cpu_key(aliases, cpu)
 
 
-def requested_root(aliases, cpu):
-    if not cpu:
-        return None
-    for name in (cpu, cpu.rsplit("/", 1)[-1]):
-        matches = [key for key in aliases if key.casefold() == name.casefold()]
-        if len(matches) == 1:
-            return matches[0]
-    raise ValueError(f"S7Plus plan has no unique root for {cpu!r}")
+def _check_requested_tag(row, requested, prefixes, import_all):
+    tag = row["tag"]
+    if (requested or prefixes or not import_all) and tag not in requested and not any(
+        tag == prefix or tag.startswith(prefix + ".") for prefix in prefixes
+    ):
+        raise RuntimeError(f"S7Plus plan contains an unselected tag: {tag!r}")
+    selection = requested.get(tag, {})
+    if "var_name" in selection and selection["var_name"] != row["var_name"]:
+        raise RuntimeError(f"S7Plus plan changed the requested binding for {tag!r}")
+    if "rw_dir" in selection and selection["rw_dir"] != row["rw_dir"]:
+        raise RuntimeError(f"S7Plus plan changed the requested read/write direction for {tag!r}")
+    return selection
 
 
-def narrow_plan(plan, args, source, options, importing, variables):
+def check_selection_coverage(plan):
+    """A dropped native row must not disappear when selectors are rewritten."""
+    if plan.get("naming_conflicts", []) != [] or plan.get("unsupported_types", []) != []:
+        raise ValueError("S7Plus plan has unresolved conflicts or unsupported types before selection")
+    for key in ("selected_count", "requested_count"):
+        if key in plan and (type(plan[key]) is not int or plan[key] != len(plan["channels"])):
+            raise ValueError("Incomplete S7Plus native selection: " + key)
+
+
+def narrow_plan(plan, args, source, options, importing, variables, *, pro=False):
     """Convert a detached catalog to an exact native selection, then require a second plan."""
+    check_selection_coverage(plan)
     aliases = plan.get("root_aliases") or {}
     records = getattr(args, "_symbol_selection", None)
-    cpu = requested_root(aliases, args.tia_plc or source.get("manifest_cpu"))
+    cpu = requested_root(aliases, args.tia_plc, source.get("manifest_cpu"))
     selected = plan["channels"]
+    if len({row["tag"].casefold() for row in selected}) != len(selected):
+        raise ValueError("Duplicate or ambiguous native S7Plus tag")
     if cpu:
-        selected = [r for r in selected if root_for_tag(r["tag"], aliases) == cpu]
+        source.update(selected_project_key=cpu, selected_root_aliases=dict(aliases))
+        if any("project_key" in row for row in selected):
+            if not all(row.get("project_key") for row in selected):
+                raise ValueError("Incomplete native S7Plus project membership")
+            source["native_project_keys"] = True
+        selected = [r for r in selected if root_for_tag(r["tag"], aliases, r.get("project_key")) == cpu]
         if plan["channels"] and not selected:
             raise ValueError("Selected PLC has no matching channel in the native catalog")
+    # Check the original request before replacing it with rows from the catalog.
+    requested = {row["tag"]: row for row in options.get("tags", [])}
+    prefixes = tuple(prefix.rstrip(".") for prefix in options.get("path_prefixes", []))
+    if requested.keys() - {row["tag"] for row in selected}:
+        raise ValueError("Explicit S7Plus tags missing or outside the selected PLC")
+    if requested or prefixes:
+        for row in selected:
+            _check_requested_tag(row, requested, prefixes, options["import_all"])
     if records:
+        from plc_export_tia_tags import require_writable_manifest
+        require_writable_manifest({"tags": records})
+        verify_explicit_selection(source, plan)
+        # The first plan must already identify the cache to which the grant applies.
+        # A project input can instead be pinned by its full snapshot at option loading.
+        pin = source.get("manifest_cache_sha256")
+        bound = (isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin) is not None
+                 or source.get("manifest_source_attestation") == "manifest_snapshot_and_project"
+                 and "project_file" in options and source.get("path") == options["project_file"])
         native = str(Path(__file__).resolve().parent / "native")
         if native not in sys.path:
             sys.path.insert(0, native)
-        from mcs_device_s7plus import manifest_selection
+        from mcs_device_s7plus import manifest_selection, _permissions, _tia_writable
         catalog = {}
         for row in selected:
             tag = row["tag"]
-            alias = aliases.get(root_for_tag(tag, aliases))
+            alias = aliases.get(root_for_tag(tag, aliases, row.get("project_key")))
             if alias:
                 parts = re.findall(r'(?:"(?:[^"]|"")*"|[^."]+)+', tag[len(alias) + 1:])
                 if parts:
                     catalog[tag] = (alias, *parts)
         by_tag = {r["tag"]: r for r in selected}
         selected = []
+        if pro and cpu:
+            # A projected Pro tree can retain the saved, localized name of its only table.
+            from pro_s7plus_payload import table_manifest
+            records = table_manifest({"tags": records}, catalog)["tags"]
         for path, item in manifest_selection(records, catalog):
             row = dict(by_tag[path])
             if item.get("mcgs_kind") in (1, 2, 3) and item["mcgs_kind"] != row["native_type"]:
                 raise ValueError(f"Manifest type does not match native S7Plus channel {path!r}")
             if options["bind_variables"] and not row["existing_channel"]:
                 row["var_name"] = item.get("var_name") or item.get("hmi_name") or row["var_name"]
-            if not args.s7plus_direction_policy and item.get("rw_dir") is not None:
+            if not bound or not _tia_writable(item, _permissions(item)):
+                if item.get("rw_dir") == 1 or row.get("rw_dir") == 1:
+                    raise ValueError("Write-only symbol lacks explicit TIA permission")
+                row["rw_dir"] = 0
+            elif item.get("rw_dir") is not None and (not args.s7plus_direction_policy or item["rw_dir"] != 2):
                 row["rw_dir"] = item["rw_dir"]
             selected.append(row)
     if not selected:
+        if records or options.get("tags") or options.get("path_prefixes"):
+            raise ValueError("No requested S7Plus symbol survived selection")
         return False
     rows = prefixed_rows({"channels": selected}, args.var_prefix or "")
     reuse = False
@@ -853,6 +962,14 @@ def narrow_plan(plan, args, source, options, importing, variables):
     return True
 
 
+def verify_explicit_selection(source, plan):
+    """Keep the selected file and any manifest cache pin bound through import."""
+    if "selection_path" in source and sha256_file(Path(source["selection_path"])) != source["selection_sha256"]:
+        raise ValueError("Siemens selection changed during planning")
+    if source.get("manifest_cache_sha256") and source["manifest_cache_sha256"] != plan.get("cache_sha256"):
+        raise ValueError("Siemens selection refers to a different AGLink cache")
+
+
 def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict, dict]:
     if (args.tia_project is not None) == (args.aglink_cache is not None):
         raise ValueError("Choose exactly one of --tia-project or --aglink-cache")
@@ -863,6 +980,8 @@ def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict
         raise ValueError("Specify --import-all, --path-prefix or --tags-file")
     if args.import_all and (args.path_prefix or args.tags_file or args.tags_manifest):
         raise ValueError("Use --import-all or the explicit tag/path selection, not both")
+    if args.tags_file and args.tags_manifest:
+        raise ValueError("Use only one Siemens selection file")
     if args.resume_report and (not args.aglink_cache or not args.tags_file or args.path_prefix
                                or args.activate_candidate or args.no_bind_variables or args.no_auto_create_variables
                                or args.s7plus_direction_policy):
@@ -891,29 +1010,39 @@ def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict
     }
     if args.device:
         options["device"] = args.device
+    if getattr(args, "stu_device_path", None) is not None:
+        options["full_path"] = list(args.stu_device_path)
     if args.path_prefix is not None:
         options["path_prefixes"] = args.path_prefix
     spec_file = args.tags_file or args.tags_manifest
     if spec_file:
-        selected = json.loads(Path(spec_file).expanduser().read_text(encoding="utf-8-sig"))
+        from plc_export_tia_tags import read_explicit_selection
+        path = Path(spec_file).expanduser().resolve(strict=True)
+        selected, digest = read_explicit_selection(path, tia_plc=args.tia_plc)
+        source_evidence.update(selection_path=str(path), selection_sha256=digest)
         if isinstance(selected, dict):
-            document = selected
-            selected = document.get("tags")
-            if (isinstance(selected, list) and selected
-                    and all(isinstance(item, dict) and item.get("symbol_parts") for item in selected)):
-                records = [item for item in selected if not any(
-                    (item.get("external_flags") or {}).get(k) is False for k in ("ExternalAccessible", "ExternalVisible"))]
-                if not records:
-                    source_evidence["empty_selection"] = True
-                    return {}, {}, source_evidence
-                args._symbol_selection = records
-                source_evidence["selected_symbol_count"] = len(records)
-                plc = document.get("plc") or {}
-                source_evidence["manifest_cpu"] = plc.get("software_name") or plc.get("name")
-                options["import_all"] = True
-                selected = []
-        if not isinstance(selected, list):
-            raise ValueError("Provide an array or a JSON manifest with a tags array")
+            from native_tool import check_s7plus_manifest_source
+            from mcs_device_s7plus import manifest_cpu_selector, _permissions
+            if args.path_prefix:
+                raise ValueError("Cannot expand a Siemens manifest selection with path prefixes")
+            source_evidence["manifest_source_attestation"] = check_s7plus_manifest_source(
+                selected, None, options.get("project_file"), options.get("cache_file"))
+            source_evidence["manifest_cache_sha256"] = selected.get("provenance", {}).get("aglink_cache_sha256")
+            source_evidence["manifest_cpu"] = manifest_cpu_selector(selected.get("plc"), args.tia_plc)
+            records = []
+            for item in selected["tags"]:
+                flags = _permissions(item)
+                if flags.get("ExternalAccessible") is not False and flags.get("ExternalVisible") is not False:
+                    records.append(item)
+            if not records:
+                source_evidence["empty_selection"] = True
+                return {}, {}, source_evidence
+            # A denied row can share a native path with an apparent grant.
+            # Check the full join for ambiguity before dropping denied rows.
+            args._symbol_selection = selected["tags"]
+            source_evidence["selected_symbol_count"] = len(records)
+            options["import_all"] = True
+            selected = []
         rows = []
         for item in selected:
             row = {"tag": item} if isinstance(item, str) else item
@@ -961,7 +1090,7 @@ def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict
     )
 
 
-def s7plus_device_catalog(receipt: dict, device: str) -> tuple[dict, list]:
+def s7plus_device_catalog(receipt: dict, device: str, full_path=None) -> tuple[dict, list]:
     devices = receipt.get("devices")
     if not isinstance(devices, list) or any(not isinstance(row, dict) for row in devices):
         raise RuntimeError("Invalid Stu device-catalog")
@@ -971,8 +1100,8 @@ def s7plus_device_catalog(receipt: dict, device: str) -> tuple[dict, list]:
         ui = row.get("ui_path")
         return (row.get("is_tag_device") is True and isinstance(ui, str)
                 and re.search(r"s7[ _.-]*(?:plus|\+).*\.ui$", PureWindowsPath(ui).name, re.I))
-    targets = [row for row in devices if is_target(row) and _device_matches(row, device)]
-    if len(targets) != 1 or sum(_device_matches(row, device or targets[0]["name"]) for row in devices) != 1:
+    targets = [row for row in devices if is_target(row) and _device_matches(row, device, full_path)]
+    if len(targets) != 1 or sum(_device_matches(row, device or targets[0]["name"], full_path) for row in devices) != 1:
         raise RuntimeError(f"Expected one exact Stu S7Plus device named {device!r}, found {len(targets)}")
     target = targets[0]
     for row in devices:
@@ -1050,6 +1179,8 @@ def s7plus_channels(device: dict) -> dict:
 
 
 def verify_s7plus_source(plan: dict, options: dict, source: dict) -> bool:
+    verify_explicit_selection(source, plan)
+    verify_selected_root(plan, source)
     path = Path(source["path"])
     is_project = "project_file" in options
     alias_staged = plan.get("tia_project_alias_used")
@@ -1063,7 +1194,8 @@ def verify_s7plus_source(plan: dict, options: dict, source: dict) -> bool:
                 or not all(isinstance(k, str) and k.strip() and isinstance(roots.get(k), str)
                            and roots[k].strip() for k in selected)
                 or type(parser_count) is not int or parser_count < int(bool(plan["channels"]))
-                or not all(root_for_tag(row["tag"], roots) in selected for row in plan["channels"])):
+                or not all(root_for_tag(row["tag"], roots, row.get("project_key")) in selected
+                           for row in plan["channels"])):
             raise RuntimeError("S7Plus AP21 alias lacks the verified G2 PLC root or staged cache")
     elif alias_staged is not False:
         raise RuntimeError("S7Plus plan did not declare whether it staged an AP21 alias")
@@ -1077,8 +1209,16 @@ def verify_s7plus_source(plan: dict, options: dict, source: dict) -> bool:
     return alias_staged
 
 
+def verify_s7plus_plan_release(receipt):
+    if ("publish_cache_release_error" in receipt or "publish_detached_release_error" in receipt
+            or (("publish_disposition" in receipt or "publish_detached_released" in receipt)
+                and (receipt.get("publish_disposition") != "prepared"
+                     or receipt.get("publish_detached_released") is not True))):
+        raise RuntimeError("Stu S7Plus plan failed to release publication resources")
+
+
 def s7plus_plan_rows(receipt: dict, options: dict, before: dict, before_vars: dict, placeholders=(),
-                     *, require_available=True) -> dict:
+                     *, require_available=True, source=None) -> dict:
     rows = receipt.get("channels")
     digest = receipt.get("cache_sha256")
     if (receipt.get("status") != "planned"
@@ -1090,6 +1230,7 @@ def s7plus_plan_rows(receipt: dict, options: dict, before: dict, before_vars: di
         raise RuntimeError(f"Incomplete S7Plus plan, expected verified detached cache and channel rows ({detail})")
     if receipt.get("naming_conflicts") != [] or receipt.get("unsupported_types") != []:
         raise RuntimeError("S7Plus plan has unresolved conflicts or unsupported types")
+    verify_selected_root(receipt, source or {})
     requested = {item["tag"]: item for item in options.get("tags", [])}
     prefixes = tuple(prefix.rstrip(".") for prefix in options.get("path_prefixes", []))
     result = {}
@@ -1104,15 +1245,7 @@ def s7plus_plan_rows(receipt: dict, options: dict, before: dict, before_vars: di
                 or row.get("existing_channel") is not (tag in before)
                 or type(row.get("create_variable")) is not bool):
             raise RuntimeError(f"Invalid S7Plus plan identity or type for {tag!r}")
-        if (requested or prefixes or not options["import_all"]) and tag not in requested and not any(
-            tag == prefix or tag.startswith(prefix + ".") for prefix in prefixes
-        ):
-            raise RuntimeError(f"S7Plus plan contains an unselected tag: {tag!r}")
-        selection = requested.get(tag, {})
-        if "var_name" in selection and selection["var_name"] != name:
-            raise RuntimeError(f"S7Plus plan changed the requested binding for {tag!r}")
-        if "rw_dir" in selection and selection["rw_dir"] != row["rw_dir"]:
-            raise RuntimeError(f"S7Plus plan changed the requested read/write direction for {tag!r}")
+        selection = _check_requested_tag(row, requested, prefixes, options["import_all"])
         if tag in before and before[tag]["ch_index"] == -2:
             raise RuntimeError(f"S7Plus status slot cannot be imported: {tag!r}")
         preserve = tag in before and options["skip_existing_channels"]
@@ -1189,15 +1322,24 @@ def verify_s7plus_resume(path, project, device, source, options, caps, current_d
             if (not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
                     or prior_identity.setdefault(key, value) != value):
                 raise RuntimeError(f"Recovery receipts disagree on their original {key}")
+        if op == DEVICE_S7PLUS_PLAN_COMMAND:
+            verify_s7plus_plan_release(receipt)
         if not ok and stage.get("failure") != receipt:
             raise RuntimeError("Recovery report's failed result differs from the original request receipt")
         return receipt
 
     previous_receipt("capabilities", "01_capabilities")
     original_dev_receipt = previous_receipt("device-catalog", "02_device_catalog_before")
-    original_dev, original_other = s7plus_device_catalog(original_dev_receipt, device)
+    original_dev, original_other = s7plus_device_catalog(original_dev_receipt, device, options.get("full_path"))
     original_vars, original_data_dirty = s7plus_data_catalog(previous_receipt, "03_data_catalog_before")
     original_plan = previous_receipt(DEVICE_S7PLUS_PLAN_COMMAND, "04_device_s7plus_plan")
+    if "04b_selected_plan" in stages:
+        selected_plan = previous_receipt(DEVICE_S7PLUS_PLAN_COMMAND, "04b_selected_plan")
+        if (not s7plus_plan_counts_match(original_plan)
+                or any(selected_plan.get(key) != original_plan.get(key) for key in
+                       ("channels", "live_project_key", "selected_project_keys", "root_aliases", "cache_sha256"))):
+            raise RuntimeError("Recovery selection differs from the original explicit S7Plus plan")
+        original_plan = selected_plan
     failed = previous_receipt(DEVICE_S7PLUS_IMPORT_COMMAND, "05_device_s7plus_import", ok=False)
     ids = (original_plan["request_id"], failed["request_id"])
     if (original_dev_receipt.get("device_doc_dirty") != 0 or original_data_dirty
@@ -1211,7 +1353,8 @@ def verify_s7plus_resume(path, project, device, source, options, caps, current_d
             or failed.get("publish_disposition") != "committed" or failed.get("publish_raw_cache_verified") is not True
             or failed.get("channels_added") != 0 or not s7plus_plan_counts_match(original_plan)
             or failed.get("channels") != original_plan["channels"]
-            or any(failed.get(key) != original_plan.get(key) for key in ("live_project_key", "root_aliases", "cache_sha256"))
+            or any(failed.get(key) != original_plan.get(key) for key in
+                   ("live_project_key", "selected_project_keys", "root_aliases", "cache_sha256"))
             or original_plan.get("device") != current_dev["name"] or failed.get("device") != current_dev["name"]):
         raise RuntimeError("Recovery only accepts the verified, unsaved first-channel-batch placeholder failure")
 
@@ -1338,7 +1481,11 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
     stages = report["stages"]
     try:
         options, import_options, source = s7plus_options(args, work_dir)
-        stages["source"] = source
+        # Recovery compares the input before planning. Derived native membership
+        # belongs to the plan receipts, not to the immutable input snapshot.
+        if args.tia_plc:
+            source["requested_plc"] = args.tia_plc
+        stages["source"] = dict(source)
         if source.get("empty_selection"):
             report.update(ok=True, status="no_changes", write_attempted=False)
             write_json(work_dir / "online_sync_report.json", report)
@@ -1372,6 +1519,12 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
                 stages[evidence_name]["failure"] = receipt
                 detail = receipt.get("error") or receipt.get("first_error_message") or receipt.get("status")
                 raise RuntimeError(f"{op} failed at phase={receipt.get('operation_phase')}: {detail}")
+            if (op in (DEVICE_S7PLUS_PLAN_COMMAND, DEVICE_S7PLUS_IMPORT_COMMAND)
+                    and "full_path" in options and (receipt.get("full_path") != options["full_path"]
+                                                   or receipt.get("device") != options["full_path"][-1])):
+                raise RuntimeError(f"{op} returned a different Stu device path")
+            if op == DEVICE_S7PLUS_PLAN_COMMAND:
+                verify_s7plus_plan_release(receipt)
             return receipt
 
         caps = call("capabilities", "01_capabilities")
@@ -1388,22 +1541,25 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"Required online capability {op!r} is not located (state={state})")
         catalog = {"include_channels": True}
         before_dev_receipt = call("device-catalog", "02_device_catalog_before", catalog)
-        before_dev, before_other = s7plus_device_catalog(before_dev_receipt, args.device)
+        before_dev, before_other = s7plus_device_catalog(before_dev_receipt, args.device, options.get("full_path"))
         report["device"] = before_dev["name"]
         args.device = options["device"] = import_options["device"] = args.device or before_dev["name"]
+        if "full_path" in options:
+            options["full_path"] = import_options["full_path"] = list(before_dev["full_path"])
         g2_driver = s7plus_g2_driver(before_dev_receipt, before_dev)
         native_direction = args.s7plus_direction_policy == "native"
         tags = options.get("tags", [])
         narrowed = sum(row.get("rw_dir") == 0 for row in tags)
         if native_direction and tags:
-            selection = [{key: value for key, value in row.items() if key != "rw_dir"} for row in tags]
+            selection = [{key: value for key, value in row.items() if key != "rw_dir" or value != 2}
+                         for row in tags]
             options["tags"] = import_options["tags"] = selection
         if native_direction or g2_driver is not None:
             stages["direction_policy"] = {
-                "policy": "explicit_direction_preview" if narrowed and not native_direction else "native",
+                "policy": "explicit_direction_preview" if narrowed else "native",
                 "explicit_native_policy": native_direction,
                 "driver_path": before_dev["ui_path"],
-                "selectors_using_native_direction": sum("rw_dir" in row for row in tags) if native_direction else 0,
+                "selectors_using_native_direction": sum(row.get("rw_dir") == 2 for row in tags) if native_direction else 0,
             }
         if g2_driver is not None:
             stages["direction_policy"]["editor_image_sha256"] = before_dev_receipt.get("editor_image_sha256")
@@ -1430,19 +1586,23 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
         plan = call(DEVICE_S7PLUS_PLAN_COMMAND, "04_device_s7plus_plan", options)
         if narrow_plan(plan, args, source, options, import_options, before_vars):
             digest = plan["cache_sha256"]
+            owners = {row["tag"]: row.get("project_key") for row in plan["channels"]}
             plan = call(DEVICE_S7PLUS_PLAN_COMMAND, "04b_selected_plan", options)
             if plan.get("cache_sha256") != digest:
                 raise RuntimeError("S7Plus cache changed during selection")
+            if any(row["tag"] not in owners or owners[row["tag"]] != row.get("project_key")
+                   for row in plan["channels"]):
+                raise RuntimeError("S7Plus native PLC ownership changed during selection")
         expected = s7plus_plan_rows(plan, options, before_channels, before_vars, placeholders,
-                                    require_available=not args.dry_run)
+                                    require_available=not args.dry_run, source=source)
         if plan.get("driver_location") and (native_direction or g2_driver is not None):
             s7plus_verify_loaded_driver(plan, Path(before_dev["ui_path"]).resolve())
         if original_plan is not None:
-            fields = ("tag", "var_name", "native_type", "data_type", "rw_dir")
-            expected_rows = [tuple(row[key] for key in fields) for row in original_plan["channels"]]
-            if ([tuple(row[key] for key in fields) for row in expected.values()] != expected_rows
+            fields = ("tag", "project_key", "var_name", "native_type", "data_type", "rw_dir")
+            expected_rows = [tuple(row.get(key) for key in fields) for row in original_plan["channels"]]
+            if ([tuple(row.get(key) for key in fields) for row in expected.values()] != expected_rows
                     or any(plan.get(key) != original_plan.get(key)
-                           for key in ("live_project_key", "root_aliases", "cache_sha256"))):
+                           for key in ("live_project_key", "selected_project_keys", "root_aliases", "cache_sha256"))):
                 raise RuntimeError("Recovery re-plan differs from the original approved selection")
         report["ap21_alias_staged"] = verify_s7plus_source(plan, options, source)
         stages["04_device_s7plus_plan"].update(
@@ -1466,6 +1626,7 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
                 initial_compile = call("compile", "04c_compile_before")
                 compile_delta(initial_compile, initial_compile)
                 stages["04c_compile_before"] = initial_compile
+            verify_explicit_selection(source, plan)
             applied = call(DEVICE_S7PLUS_IMPORT_COMMAND, "05_device_s7plus_import", import_options)
             if (applied.get("status") != "imported_unsaved" or not s7plus_plan_counts_match(applied)
                     or applied.get("saved") is not False or applied.get("native_result_may_be_partial") is not False
@@ -1479,7 +1640,7 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
             )
             if (applied.get("cache_sha256") != plan["cache_sha256"] or applied.get("tia_project_alias_used") is not False
                     or any(applied.get(key) != plan.get(key) for key in (
-                        "root_aliases", "live_project_key", "channels", "channels_before_count",
+                        "root_aliases", "live_project_key", "selected_project_keys", "channels", "channels_before_count",
                         "selected_existing_bindings_preserved", "existing_channels_preserved"))
                     or type(applied.get("channels_added")) is not int
                     or applied["channels_added"] != plan["planned_channels_added"]
@@ -1506,7 +1667,7 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
             else:
                 report["native_compile_verified"] = False
             before_save_dev, before_save_other = s7plus_device_catalog(
-                call("device-catalog", "06b_device_catalog_before_save", catalog), args.device)
+                call("device-catalog", "06b_device_catalog_before_save", catalog), args.device, options.get("full_path"))
             before_save = s7plus_channel_readback(compare_dev, before_save_dev, expected, compare_other, before_save_other)
             stages["before_save_readback_verify"] = before_save
             if not before_save["readback_ok"]:
@@ -1521,7 +1682,8 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
                         or any(save.get(key) is not False for key in ("device_dirty_after", "data_dirty_after", "root_dirty_after"))):
                     stages["07_project_save"]["failure"] = save
                     raise RuntimeError("Stu did not verify the expected project/module saves and clean dirty flags")
-            after_dev, after_other = s7plus_device_catalog(call("device-catalog", "08_device_catalog_after", catalog), args.device)
+            after_dev, after_other = s7plus_device_catalog(
+                call("device-catalog", "08_device_catalog_after", catalog), args.device, options.get("full_path"))
             after_vars, _ = s7plus_data_catalog(call, "09_data_catalog_after")
             result = s7plus_readback(compare_dev, after_dev, expected, before_vars, after_vars, compare_other, after_other)
             stages["readback_verify"] = result
@@ -1577,6 +1739,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="仅限 Pro 零通道 G2 隔离副本。重复指定该副本绝对路径，授权先原厂保存并释放驱动前端，禁与 --dry-run 同用")
     p_sync.add_argument("--project", required=True, help="已打开的目标 .MCS 或 .MCP 隔离副本路径")
     p_sync.add_argument("--device", default="", help="目标设备名，单一匹配时自动选择")
+    p_sync.add_argument("--stu-device-path", type=_stu_device_path, help="Stu S7Plus 完整设备路径，JSON 分段数组")
     p_sync.add_argument("--reuse-existing-obj", action="store_true")
     p_sync.add_argument("--overwrite", "--force", action="store_true")
     p_sync.add_argument("--out-dir", required=True, help="运行证据输出目录")
@@ -1628,6 +1791,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "sync":
         suffix = Path(args.project).suffix.casefold()
         family = args.family or ("pro" if suffix == ".mcp" else "stu")
+        if args.stu_device_path is not None and (family != "stu" or args.driver != S7PLUS_DRIVER):
+            parser.error("--stu-device-path requires Stu S7Plus")
         if family == "pro":
             if suffix != ".mcp" or args.driver != S7PLUS_DRIVER:
                 parser.error("Pro sync requires --driver siemens-s7plus and a .MCP project")

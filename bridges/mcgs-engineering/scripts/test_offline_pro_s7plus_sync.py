@@ -419,6 +419,10 @@ class ProSyncTests(unittest.TestCase):
         self.assertEqual((row["native_access"], row["planned_access"]), (2, 0))
         self.assertIsNone(result["wire_direction_field"])
         self.assertIs(result["runtime_direction_verified"], False)
+        from pro_s7plus_sync import check_native_directions
+        with self.assertRaisesRegex(ValueError, "方向"):
+            check_native_directions([row])
+        check_native_directions([dict(row, native_access=0)])
 
     def test_existing_and_new_alias_conflicts_are_deterministic(self):
         source = selection()
@@ -511,9 +515,25 @@ class ProSyncTests(unittest.TestCase):
         source = selection()
         native = replace(source, channels=tuple(replace(r, access=1) if r.path == TEXT else r
                                                 for r in source.channels))
-        result = plan(native=native, explicit_tags=[TEXT])
+        evidence = dict(container_kind="global_db", gvl="DB", symbol_parts=["DB", "文本"], mcgs_kind=3,
+                        external_flags=dict(ExternalAccessible=True, ExternalVisible=True, ExternalWritable=True))
+        def run(row):
+            return plan(native=native, explicit_tags=[TEXT], direction_policy="tia",
+                        manifest=dict(manifest(), tags=[row],
+                                      provenance={"aglink_cache_sha256": sha256(native.cache).hexdigest()}))
+        result = run(evidence)
         self.assertEqual(result["added_channel_count"], 1)
-        self.assertEqual(result["allocated_objects"][0]["planned_access"], 1)
+        row, = result["allocated_objects"]
+        self.assertEqual((row["path"], row["native_access"], row["planned_access"]), (TEXT, 1, 1))
+        with self.assertRaisesRegex(ValueError, "manifest_access_denied"):
+            plan(native=native, explicit_tags=[TEXT], direction_policy="tia")
+        for change in (dict(external_flags={"ExternalAccessible": True}),
+                       dict(external_flags={"ExternalWritable": True}),
+                       dict(external_flags=dict(evidence["external_flags"], ExternalWritable=False)),
+                       dict(external_flag_evidence={"ExternalWritable": [("DB", False), ("文本", True)]}),
+                       dict(logical_address="%IW4"), dict(symbol_parts=["DB", "其他"])):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "manifest_access_denied"):
+                run(dict(evidence, **change))
 
     def test_existing_denied_or_type_changed_path_blocks_refresh(self):
         wd = wnd(channels=(channel(HIDDEN, "旧变量", 1),), private=payload((2,)))

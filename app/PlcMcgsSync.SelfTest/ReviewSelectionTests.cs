@@ -43,7 +43,7 @@ internal static class ReviewSelectionTests
         var source = new SyncPlan("r", "b", "option_a", "t", new(5, 1, 4),
             [clean, mixed, own, clean with { ItemId = "system", IsSystem = true },
              clean with { ItemId = "add", Action = "ADD", HmiVarName = "设定值" }]);
-        var plan = ReviewRow.ForDevice(source, "设备0");
+        var plan = ReviewRow.ForDevice(source, "设备0", ["设备0"]);
         var rows = plan.Items.Select(item => new ReviewRow(item, true, false)).ToArray();
         var list = new ReviewSelection(rows);
         string[] Picked() => list.Visible.Where(row => row.Selected).Select(row => row.Item.ItemId).ToArray();
@@ -89,6 +89,14 @@ internal static class ReviewSelectionTests
         Check(manual.Count() is { Eligible: 1, Selected: 1, HeaderState: true }, "手动确认可全选，不选只读项");
         manual.Choose(PickMode.SafeOnly);
         Check(manual.Count().Selected == 0, "手动确认无默认勾选项");
+        var reviewOnly = new ReviewRow(plan.Items[2] with { CleanupMode = "review_only" }, true, false);
+        var legacy = new ReviewSelection([new ReviewRow(clean, true, false), reviewOnly]);
+        Check(reviewOnly.OwnDeviceBinding && !reviewOnly.HasReferences && !reviewOnly.Selected,
+            "仅供审阅项即使只连接本设备也不能默认勾选");
+        legacy.Choose(PickMode.All);
+        legacy.Choose(PickMode.SafeOnly);
+        Check(ReviewRow.Request(plan.RunId, legacy.Visible, true).ItemIds is ["clean"],
+            "仅选可自动同步项时排除先前勾选的仅供审阅项");
         return checks;
     }
 }

@@ -64,6 +64,90 @@ class UnifiedIntegration(unittest.TestCase):
         self.assertTrue(result.upserts)
         self.db.save_mappings(b.binding_id, result.upserts)
 
+    def test_ifa_missing_type_never_authorizes_cleanup_or_adoption(self):
+        from engine.ir.models import HmiChannelSnapshot
+        source = self.root / "input.xml"
+        source.write_text("""<project><contentHeader name="Line" appName="Run" deviceName="CPU-A"/>
+            <instances><configurations><configuration><resource><globalVars name="Cell">
+            <variable name="Pressure"><type><INT/></type><attribute name="NetAccess" value="0"/></variable>
+            <variable name="Missing"><type><derived name="Uninstalled"/></type>
+            <attribute name="symbol" value="public"/></variable></globalVars></resource></configuration>
+            </configurations></instances></project>""", encoding="utf-8")
+        for tracked in (False, True):
+            b = self.binding("inovance_ifa", plc_project_path=str(source), plc_cpu="CPU-A",
+                             hmi_project_path=str(self.root / f"target-{tracked}.MCS"),
+                             plc_filter={"raw_root": str(source)}, hmi_mode="offline_mcs",
+                             hmi_driver="inovance_freetag")
+            bid = b.binding_id
+            adapter = self.engine._plc(b)
+            pressure, = adapter.collect(b, raw_root=source)
+            self.assertIs(adapter.last_receipt["complete"], False)
+            self.assertTrue(adapter.last_receipt["warnings"])
+            def mapped(name, ident):
+                path = "Run.Cell." + name
+                return replace(pressure, symbolic_path=path, hmi_channel_path=path, hmi_var_id=ident,
+                               canonical_key=pressure.canonical_key.replace("Pressure", name).replace(
+                                   "pressure", name.lower()), hmi_var_name=name, content_hash="")
+            saved = [mapped("Pressure", 31), mapped("Missing", 32)]
+            self.engine.hmi.store(b, [HmiChannelSnapshot(canonical_key=t.canonical_key,
+                symbolic_path=t.symbolic_path, hmi_channel_path=t.hmi_channel_path, hmi_var_name=t.hmi_var_name,
+                hmi_var_id=t.hmi_var_id, mcgs_kind=t.mcgs_kind, canonical_type=t.canonical_type,
+                rw_dir=0, references=[]) for t in saved])
+            if tracked:
+                self.db.save_mappings(bid, [saved[0]])
+            prior = self.db.list_mappings(bid)
+            digest = self.engine.hmi.fingerprint(b)
+            with self.subTest(tracked=tracked), patch.object(self.engine, "_executor",
+                    side_effect=AssertionError("unexpected write")), patch.object(self.db,
+                    "archive_retired_mappings", side_effect=AssertionError("unexpected archive")):
+                for auto in (False, True):
+                    result = self.engine.scan(bid, auto_execute_safe=auto)
+                    self.assertTrue(result["collection"]["partial_export"])
+                    self.assertFalse(result["collection"]["complete"])
+                    self.assertEqual(result["adoptable_count"], 0)
+                    self.assertIsNone(result["auto_applied_result"])
+                    run = result["run_id"]
+                    row = self.db.get_run(bid, run)
+                    self.assertTrue(row["context"]["partial_export"])
+                    changes = row["plan"].items
+                    self.assertTrue(any(i.hmi_var_id == 32 or "Missing" in i.symbolic_path for i in changes))
+                    self.assertFalse(any(i.action in ("DELETE", "VISIBILITY_REVOKED", "RENAME_CANDIDATE")
+                                         or i.approved_channel_paths for i in changes))
+                    with self.assertRaisesRegex(ValueError, "预览|不完整"):
+                        self.engine.apply(bid, run, item_ids=[i.item_id for i in changes])
+                    with self.assertRaisesRegex(ValueError, "预览|不完整"):
+                        self.engine.adopt_baseline(bid, run_id=run)
+                    self.assertEqual(self.db.list_mappings(bid), prior)
+                    self.assertEqual(self.engine.hmi.fingerprint(b), digest)
+
+    def test_partial_export_cannot_authorize_visibility_revocation_or_manual_replay(self):
+        binding = self.binding()
+        bid = binding.binding_id
+        self.engine.scan(bid, auto_execute_safe=True)
+        saved = self.db.list_mappings(bid)
+        self.assertTrue(saved)
+        plc = self.engine._plc(binding)
+        revoked = [replace(t, external_visible=False, content_hash="") for t in saved]
+        with patch.object(plc, "collect", return_value=revoked), patch.object(plc, "last_receipt",
+                dict(resolved_cpu=binding.plc_cpu, partial_export=True, complete=False, raw_root=str(FIXTURES))), \
+                patch.object(self.engine, "_executor", side_effect=AssertionError("write")):
+            result = self.engine.scan(bid, auto_execute_safe=True)
+            self.assertTrue(result["collection"]["partial_export"])
+            self.assertIsNone(result["auto_applied_result"])
+            run = result["run_id"]
+            blocked = self.db.get_run(bid, run)["plan"].items
+            self.assertTrue(blocked)
+            for item in blocked:
+                self.assertEqual(item.action, "CONFLICT_HMI_DRIFT")
+                self.assertEqual(item.execution_tier, "require_confirm")
+                self.assertFalse(item.approved_channel_paths)
+                self.assertEqual(item.cleanup_mode, "review_only")
+            with self.assertRaisesRegex(ValueError, "预览"):
+                self.engine.apply(bid, run, item_ids=[blocked[0].item_id])
+            with self.assertRaisesRegex(ValueError, "预览"):
+                self.engine.adopt_baseline(bid, run_id=run)
+        self.assertEqual(self.db.list_mappings(bid), saved)
+
     def test_all_eight_routes_plan_apply_rescan_rollback(self):
         for platform in SOURCES:
             for target in ("mcgs_stu", "mcgs_pro"):
@@ -84,7 +168,7 @@ class UnifiedIntegration(unittest.TestCase):
                         self.assertFalse(scan["real_write_supported"])
                         with self.assertRaisesRegex(ValueError, "仅支持只读比对"):
                             self.engine.apply(bid, scan["run_id"])
-                        with self.assertRaises(KeyError):
+                        with self.assertRaisesRegex(ValueError, "仅支持只读比对"):
                             self.engine.rollback(bid, scan["run_id"])
                         self.assertEqual(self.db.list_backups(bid), [])
                         continue
@@ -332,7 +416,7 @@ class UnifiedIntegration(unittest.TestCase):
             self.engine.apply(bid, scan["run_id"], item_ids=[deletion["item_id"]], allow_static_cleanup=True)
         self.assertFalse(self.db.list_backups(bid))
 
-    def test_filtered_table_and_codesys_preserve_deletion_evidence(self):
+    def test_filtered_table_and_codesys_cannot_authorize_revocation(self):
         for platform in ("tabular_plc", "codesys_plcopen"):
             with self.subTest(platform=platform):
                 b = self.binding(platform)
@@ -341,7 +425,18 @@ class UnifiedIntegration(unittest.TestCase):
                 self.engine.save_binding(replace(b, plc_filter={"include_prefixes": ["not_these_points"],
                                                                 "eligible_only": True}))
                 result = self.engine.scan(b.binding_id, auto_execute_safe=True)
-                self.assertEqual(result["plan"]["summary"]["by_action"], {"VISIBILITY_REVOKED": count})
+                self.assertGreater(count, 0)
+                self.assertTrue(result["collection"]["partial_export"])
+                self.assertTrue(result["collection"]["preview_only"])
+                self.assertEqual(result["plan"]["summary"]["by_action"], {"CONFLICT_HMI_DRIFT": count})
+                plan = self.db.get_run(b.binding_id, result["run_id"])["plan"]
+                self.assertTrue(all(i.cleanup_mode == "review_only" and not i.approved_channel_paths
+                                    for i in plan.items))
+                with self.assertRaisesRegex(ValueError, "只读比对"):
+                    self.engine.apply(b.binding_id, result["run_id"], item_ids=[plan.items[0].item_id])
+                with self.assertRaisesRegex(ValueError, "预览"):
+                    self.engine.adopt_baseline(b.binding_id, run_id=result["run_id"])
+                self.assertEqual(len(self.db.list_mappings(b.binding_id)), count)
                 self.assertIsNone(result["auto_applied_result"])
 
     def test_cold_rename_and_untracked_deletion(self):

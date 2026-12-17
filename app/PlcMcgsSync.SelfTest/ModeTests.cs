@@ -20,7 +20,7 @@ internal static class ModeTests
         }
 
         using var wire = new ContractTransport();
-        using var http = new HttpClient(wire);
+        using var http = wire.CreateClient();
         IEngineApi api = new EngineApiClient(http);
         const string save = "POST /api/bindings";
 

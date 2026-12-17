@@ -32,7 +32,7 @@ from engine.core.execution import mode_of, writable
 from engine.core.reconciler import _get, linked_channel_paths, validate_cleanup_references
 from engine.core.rollback import create_backup, guard_publication, restore_backup, sidecar_digest, verify_snapshot
 from engine.adapters.hmi.stu_equivalence import verify_equivalent
-from engine.adapters.hmi.stu_bindings import device_candidates, protected_ids, root_alias, valid_channel_index, valid_vector_indices
+from engine.adapters.hmi.stu_bindings import protected_ids, root_alias, valid_channel_index, valid_vector_indices
 from engine.ir.models import DiffAction
 
 
@@ -216,9 +216,11 @@ class _Session(StuBridge):
                              and d.get("is_tag_device") is True
                              and d.get("has_doc_owner") is True) for d in devices),
                      "McgsStu 设备有未保存修改，请先按 Ctrl+S 保存，再点击“仅对比查看”刷新后同步。")
-        targets = device_candidates(devices, self.device, self.binding.hmi_options)
+        targets = self._device_candidates(devices)
         _require(len(targets) == 1 and targets[0]["is_tag_device"] is True, "Stu 目标设备不唯一")
         target = targets[0]
+        self._pin_device_path(target)
+        self._reference_device = stu_inventory.reference_identity(device, target)
         self.device = target["name"]
         self._verify_ui(target["ui_path"], module=target.get("ui_module"))
         _require(target["channel_count"] == len(target["channels"]) and valid_vector_indices(target["channels"]),
@@ -273,7 +275,7 @@ def _native_ro(binding, mappings):
             continue
         writable_flag, direction = _get(tag, "external_writable"), _get(tag, "rw_dir")
         if (_get(tag, "platform") == "tia_portal" and _get(tag, "access") == "RO"
-                and (writable_flag is None or writable_flag is False)
+                and writable_flag is False
                 and type(direction) is int and direction in (0, 2)):
             allowed.add((path, name, ident, kind))
         else:
@@ -355,7 +357,8 @@ def _preimage(bridge, offline, sha, work, edits=(), manual_ids=(), native_ro=(),
             continue
         proof = bridge.references(var_id=ident, name=record[0], native_type=record[1])
         bound = any(ch[1:3] == (record[0], ident) for ch in image[0])
-        business = stu_inventory.business_edges(proof, offline.hmi_device, record[0], verified_binding=bound)
+        device, unique = getattr(bridge, "_reference_device", (offline.hmi_options.get("full_path", offline.hmi_device), False))
+        business = stu_inventory.business_edges(proof, device, record[0], verified_binding=bound, unique_leaf=unique)
         _require(item.item_id in manual_ids or not business,
                  f"{record[0]} 存在原厂登记业务引用")
     bridge.pin(sha)
@@ -510,9 +513,8 @@ def initialization_executor(binding, selected, row, work, missing):
              and all(k.casefold().startswith(alias.casefold() + ".") and v[2] in (0, 1, 2) for k, v in wanted.items())
              and all(r["create_variable"] is True and r["existing_channel"] is False for r in plan["channels"])
              and {(i.hmi_var_name, i.new_tag.mcgs_kind) for i in selected} == {v[:2] for v in wanted.values()}
-             and (binding.s7plus_direction_policy == "native" or
-                  {(i.hmi_var_name, {"RO": 0, "WO": 1, "RW": 2}[i.new_tag.access]) for i in selected}
-                  == {(v[0], v[2]) for v in wanted.values()}),
+             and {(i.hmi_var_name, mcgs_stu_bridge._tia_direction(i.new_tag)) for i in selected}
+             == {(v[0], v[2]) for v in wanted.values()},
              "原厂首次关联计划与选点不符")
     offline = replace(binding, hmi_mode="offline_mcs",
                       hmi_options=dict(binding.hmi_options, saved_root_alias=alias))

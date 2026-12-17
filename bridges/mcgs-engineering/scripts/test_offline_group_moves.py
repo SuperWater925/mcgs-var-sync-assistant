@@ -1,5 +1,6 @@
 """Reference and geometry regressions for moving controls between native groups."""
 
+from test_factory_data import requires_templates
 import copy
 import unittest
 
@@ -24,6 +25,7 @@ def move_spec(source, destination, index=0):
 
 
 class GroupMoves(unittest.TestCase):
+    @requires_templates('Stu', 'Pro')
     def test_nested_moves_preserve_page_geometry_and_rebuild_only_two_paths(self):
         for family in ('Stu', 'Pro'):
             with self.subTest(family=family):
@@ -45,6 +47,7 @@ class GroupMoves(unittest.TestCase):
                 m.edit_data(data, move_back)
                 self.assertEqual(m.canonical(data), m.canonical(before))
 
+    @requires_templates('Pro')
     def test_move_checks_current_owners_and_unresolved_source_consumers(self):
         data = m.create_data({'pages': [{'name': 'Main', 'controls': fixture()},
                                          {'name': 'Other'}]}, 'Pro')

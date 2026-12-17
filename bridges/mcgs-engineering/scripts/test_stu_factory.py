@@ -1,4 +1,5 @@
 """Stu factory checks; set MCGS_STU_FACTORY_FIXTURE to the vendor standard/cool template for the ACE integration test."""
+from test_factory_data import requires_templates
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,7 @@ import mcgs_file as project
 
 
 class StuFactory(unittest.TestCase):
+    @requires_templates('Stu', 'Pro')
     def test_default_alarm_table_uses_original_family_core_and_keeps_explicit_clone(self):
         import hashlib
         from mcs_plugin_controls import PluginControl
@@ -53,6 +55,7 @@ class StuFactory(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'only type, name and bounds'):
                     control_factory.make_control({**control, 'row_height': 30}, {}, primitives)
 
+    @requires_templates('Stu', 'Pro')
     def test_vendor_default_recipe_and_xy_keep_unbound_native_core(self):
         import hashlib
         from mcs_plugin_controls import PluginControl, RecipeCore, XYCore
@@ -110,6 +113,7 @@ class StuFactory(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'only type, name and bounds'):
                     control_factory.make_control({**specifications[0], 'row_height': 32}, {}, primitives)
 
+    @requires_templates('Stu', 'Pro')
     def test_new_embedded_bitmap_and_existing_bitmap_clone_use_native_geometry(self):
         import hashlib
         from test_state_resources import raster
@@ -168,6 +172,7 @@ class StuFactory(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'without an output binding'):
                     edit(bound, {'saved_data_column_layout': [{'clone_index': 0}, 1]})
 
+    @requires_templates('Stu')
     def test_family_and_missing_local_primitive(self):
         with self.assertRaisesRegex(ValueError, 'neutral Stu primitive'):
             control_factory.primitive_record('label', source_pages=project.SourcePages([], 'Stu'))
@@ -189,6 +194,7 @@ class StuFactory(unittest.TestCase):
                 self.assertTrue(button.picture)
                 self.assertEqual(button.metadata.properties.picture,b'')
 
+    @requires_templates('Stu', 'Pro')
     def test_native_default_data_displays_write_both_names_without_donors(self):
         from mcs_window_archive import Reader, WindowArchive
         from 原生界面样式 import Array, CommonEnvelope
@@ -511,6 +517,7 @@ class StuFactory(unittest.TestCase):
                                         for key in ('1cc', '1d4')))
                     self.assertEqual(edit(record, {'saved_data_source': target}).payload, record.payload)
 
+    @requires_templates('Stu', 'Pro')
     def test_shared_controls_source_switch_reads_the_actual_project_variables(self):
         import copy
         import hashlib
