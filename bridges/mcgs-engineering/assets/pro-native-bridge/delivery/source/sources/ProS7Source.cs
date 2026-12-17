@@ -49,24 +49,23 @@ namespace McgsInternalBridge {
 
         internal static bool IsProjectFile(string path) {
             string extension = Path.GetExtension(path);
-            if (extension.Length <= 3 || !extension.StartsWith(".ap", StringComparison.OrdinalIgnoreCase)) return false;
-            for (int i = 3; i < extension.Length; i++)
-                if (extension[i] < '0' || extension[i] > '9') return false;
-            return true;
+            return System.Text.RegularExpressions.Regex.IsMatch(extension,
+                @"^\.(?:ap|als|ams|zap)\d+(?:_\d+)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
         internal static string CopyProjectInputs(string path, string stageDirectory, out bool aliasUsed) {
             string extension = Path.GetExtension(path);
-            aliasUsed = String.Equals(extension, ".ap21", StringComparison.OrdinalIgnoreCase);
+            int major;
+            aliasUsed = Int32.TryParse(System.Text.RegularExpressions.Regex.Match(extension, @"\d+").Value,
+                out major) && major >= 21 && extension.StartsWith(".ap", StringComparison.OrdinalIgnoreCase);
             string dst = Path.Combine(stageDirectory, "project" + (aliasUsed ? ".ap20" : extension));
             string fromSystem = Path.Combine(Path.GetDirectoryName(path), "System");
             string toSystem = Path.Combine(stageDirectory, "System");
             Directory.CreateDirectory(toSystem);
             CopyVerified(path, dst);
-            CopyVerified(Path.Combine(fromSystem, "PEData.idx"), Path.Combine(toSystem, "PEData.idx"));
-            CopyVerified(Path.Combine(fromSystem, "PEData.plf"), Path.Combine(toSystem, "PEData.plf"));
-            foreach (string part in Directory.GetFiles(fromSystem, "PEData-*.plf", SearchOption.TopDirectoryOnly))
-                CopyVerified(part, Path.Combine(toSystem, Path.GetFileName(part)));
+            if (Directory.Exists(fromSystem))
+                foreach (string part in Directory.GetFiles(fromSystem, "PEData*", SearchOption.TopDirectoryOnly))
+                    CopyVerified(part, Path.Combine(toSystem, Path.GetFileName(part)));
             return dst;
         }
 

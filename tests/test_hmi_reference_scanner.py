@@ -47,7 +47,7 @@ class ReferenceTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             report.var_id = 3
         self.assertFalse(self.report("$TIME").safe_to_delete_variable)
-        self.assertFalse(self.report("inputstime").safe_to_delete_variable)
+        self.assertTrue(self.report("inputstime").safe_to_delete_variable)
         self.assertEqual(self.report("inputstime").var_id, 0)
 
     def test_synthetic_typed_tables(self):
@@ -197,14 +197,15 @@ class ReferenceTests(unittest.TestCase):
                 return leaf + struct.pack("<I", len(payload)) + payload + b"\0\0"
 
             raw = archive()
-            self.assertEqual(_stu_leaves(raw), [("设备0", "S7Plus", module, 0)])
+            self.assertEqual(_stu_leaves(raw), [("设备0", "S7Plus", module, 0, ("设备0",))])
             index = _Index()
             _devices(index, "Stu", raw)
             self.assertEqual(index.stats["channel_records"], 1)  # status only
             self.assertFalse(index.channels)
-            self.assertIn("WndDevice:S7Plus private payload", index.gaps)
-            for damaged in (archive(cache=b"x"), archive(tree=bytes(7)),
-                            archive(tag_map=zlib.compress(bytes(5))), raw[:-1], raw + b"x"):
+            self.assertNotIn("WndDevice:S7Plus private payload", index.gaps)
+            for private in (archive(cache=b"x"), archive(tree=bytes(7)), archive(tag_map=zlib.compress(bytes(5)))):
+                _devices(_Index(), "Stu", private)
+            for damaged in (raw[:-1], raw + b"x"):
                 with self.assertRaises(ValueError):
                     _devices(_Index(), "Stu", damaged)
 

@@ -1,8 +1,21 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
+
+
+// The existing bridge resolves and verifies these roles against each loaded
+// image. Neither the helper nor its caller supplies private code addresses.
+internal sealed partial class StuS7PlusRoleBinding
+{
+    internal IntPtr CompanionInitializer()
+    {
+        LocateCompanionRoles();
+        return Bound("CompanionInitialize");
+    }
+
+    internal IntPtr CompanionReleaseEntry { get { return Bound("CompanionRelease"); } }
+}
 
 internal static class NativeTreeProbe
 {
@@ -59,6 +72,53 @@ internal static class NativeTreeProbe
         return Get(Get(self,0),offset);
     }
 
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetShortPathName(string path, StringBuilder result, int capacity);
+
+    // The vendor uses ANSI filenames. Keep all filesystem work in Unicode,
+    // then pass an 8.3 path or a path relative to the private job folder.
+    static string AnsiPath(string file)
+    {
+        string parent = Path.GetDirectoryName(file), leaf = Path.GetFileName(file);
+        var shortName = new StringBuilder(32768);
+        uint size = GetShortPathName(parent, shortName, shortName.Capacity);
+        string candidate = size > 0 && size < shortName.Capacity ? Path.Combine(shortName.ToString(), leaf) : file;
+        if (Encoding.Default.GetString(Encoding.Default.GetBytes(candidate)) == candidate) return candidate;
+        string current = Environment.CurrentDirectory.TrimEnd('\\') + "\\";
+        if (file.StartsWith(current, StringComparison.OrdinalIgnoreCase))
+        {
+            string relative = file.Substring(current.Length);
+            if (Encoding.Default.GetString(Encoding.Default.GetBytes(relative)) == relative) return relative;
+        }
+        throw new IOException("AGLink requires an ANSI-compatible working directory.");
+    }
+
+    static string SelectUi(string folder)
+    {
+        string[] candidates = Directory.GetFiles(folder, "*.ui");
+        if (candidates.Length == 1) return candidates[0];
+        string selected = null;
+        foreach (var path in candidates)
+        {
+            string name = System.Text.RegularExpressions.Regex.Replace(
+                Path.GetFileNameWithoutExtension(path).ToLowerInvariant().Replace("+","plus"), @"[\W_]", "");
+            if (!name.Contains("s7plus")) continue;
+            if (selected != null)
+            {
+                // Staging may provide an alternate filename for the very same module.
+                using (var hash = System.Security.Cryptography.SHA256.Create())
+                using (var first = File.OpenRead(selected))
+                using (var second = File.OpenRead(path))
+                    if (BitConverter.ToString(hash.ComputeHash(first)) != BitConverter.ToString(hash.ComputeHash(second)))
+                        throw new InvalidDataException("More than one S7Plus UI in staging directory.");
+                continue;
+            }
+            selected = path;
+        }
+        if (selected == null) throw new InvalidDataException("Missing S7Plus driver UI.");
+        return selected;
+    }
+
     private static int Main(string[] args)
     {
         Console.OutputEncoding=Encoding.UTF8;
@@ -68,23 +128,21 @@ internal static class NativeTreeProbe
         string output=Path.GetFullPath(args[2]);
         int mode=Int32.Parse(args[3]);
         Require((mode==0 || mode==1) && File.Exists(source) && !File.Exists(output), "invalid input or output exists");
-        string driver=Path.Combine(folder, "Siemens_S7plus_1200_1500_Tag.ui");
+        string driver=SelectUi(folder);
         string library=Path.Combine(folder, "AGLink40.dll");
-        using (var sha=SHA256.Create())
-            Require(BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(driver))).Replace("-","").Equals(
-                "3DD2A66A7C3FAC73AD6789FD5B2486574ADC78D23C21050CE179240B7489BEA0"),
-                "probe RVAs require the inspected G2 image");
         Require(SetDllDirectory(folder), "SetDllDirectory");
         IntPtr module=LoadLibrary(driver);
         Require(module!=IntPtr.Zero, "load UI: "+Marshal.GetLastWin32Error());
-        Func<int,IntPtr> at = rva => IntPtr.Add(module,rva);
+        var roles = StuS7PlusRoleBinding.Resolve(module, driver);
+        Environment.CurrentDirectory = Path.GetDirectoryName(source);
         IntPtr libraryPath=Marshal.StringToHGlobalUni(library);
-        IntPtr sourcePath=Marshal.StringToHGlobalAnsi(source);
+        IntPtr sourcePath=Marshal.StringToHGlobalAnsi(AnsiPath(source));
         IntPtr api=Zero(0x3a0);
-        Native<IntThis1>(at(0x19b0))(api,libraryPath);
+        Require(Native<IntThis1>(roles.CompanionInitializer())(api,libraryPath) >= 0, "AGLink companion initialization failed");
         Marshal.FreeHGlobal(libraryPath);
-        IntPtr ag=Get(api,0), load=Get(api,0x22c), free=Get(api,0x230);
-        Require(ag!=IntPtr.Zero && load==GetProcAddress(ag,"AGL_Symbolic_LoadAGLinkSymbolsFromFile")
+        IntPtr ag=Get(api,0), load=Get(api,roles.AgLinkApiSlot("AGL_Symbolic_LoadAGLinkSymbolsFromFile")),
+            free=Get(api,roles.AgLinkApiSlot("AGL_Symbolic_FreeHandle"));
+        Require(ag!=IntPtr.Zero && load!=IntPtr.Zero && free!=IntPtr.Zero && load==GetProcAddress(ag,"AGL_Symbolic_LoadAGLinkSymbolsFromFile")
             && free==GetProcAddress(ag,"AGL_Symbolic_FreeHandle"), "AGL API binding disagreement");
         Console.WriteLine("aglink_offline_exports_verified=true");
         IntPtr root=Zero(4);
@@ -100,40 +158,46 @@ internal static class NativeTreeProbe
         // The temporary owner survives all parser operations. No release reaches zero.
         Marshal.WriteInt32(control,4,1);
         Marshal.WriteInt32(control,8,1);
-        Native<Factory>(at(0x5b030))(parserShared);
+        Native<Factory>(roles.ParserFactory)(parserShared);
         IntPtr parser=Get(parserShared,0);
-        Require(parser!=IntPtr.Zero && Get(parser,0)==at(0xed078), "parser vtable mismatch");
-        Native<This1>(at(0x5a700))(parser,apiShared);
-        int parseStatus=Native<IntThis1>(at(0x5a100))(parser,root);
+        Require(parser!=IntPtr.Zero && Get(parser,0)==roles.ParserVtable, "parser vtable mismatch");
+        Native<This1>(roles.ParserAttachApi)(parser,apiShared);
+        int parseStatus=Native<IntThis1>(roles.ParserParse)(parser,root);
         Console.WriteLine("parse_status="+parseStatus);
-        IntPtr records=Native<This0>(at(0x59750))(parser);
-        int count=checked((int)(Get(records,4).ToInt64()-Get(records,0).ToInt64()))/120;
+        Require(parseStatus==0, "native parser rejected symbols");
+        IntPtr records=Native<This0>(roles.ParserRecords)(parser);
+        Require(records!=IntPtr.Zero, "missing native parser records");
+        int bytes=checked((int)(Get(records,4).ToInt64()-Get(records,0).ToInt64()));
+        Require(bytes>0 && bytes%roles.ParserRecordBytes==0, "invalid native parser records");
+        int count=bytes/roles.ParserRecordBytes;
         Console.WriteLine("native_parser_records="+count);
-        Require(parseStatus==0 && count>0, "native parser did not produce records");
+        Require(count>0, "native parser did not produce records");
         IntPtr controller=Native<CreateController>(GetProcAddress(module,"CreateDeviceCtrl"))();
-        Require(controller!=IntPtr.Zero && Get(controller,0)==at(0xebd1c), "wrong controller wrapper");
-        IntPtr device=Get(controller,8);
-        Require(device!=IntPtr.Zero && Get(device,0)==at(0xebb94), "wrong Siemens device");
-        IntPtr tagManager=Get(device,0x50);
+        Require(controller!=IntPtr.Zero && Get(controller,0)==roles.ControllerVtable, "wrong controller wrapper");
+        IntPtr device=Get(controller,roles.ControllerDeviceOffset);
+        Require(device!=IntPtr.Zero && Get(device,0)==roles.DeviceVtable, "wrong Siemens device");
+        IntPtr tagManager=Get(device,roles.DeviceTagManagerOffset);
         Require(tagManager!=IntPtr.Zero && Get(tagManager,0)!=IntPtr.Zero,"tag manager missing");
-        int importStatus=Native<ImportParser>(at(0x768a0))(Get(tagManager,0),parser,Get(parserShared,4),mode);
+        int importStatus=Native<ImportParser>(roles.ManagerImportParser)(Get(tagManager,0),parser,Get(parserShared,4),mode);
         Console.WriteLine("import_status="+importStatus);
         Require(importStatus==0,"native import refused parser output");
-        IntPtr buffer=Zero(0x28);
-        Native<This0>(at(0x64ad0))(buffer);
-        int serializeStatus=Native<IntThis1>(at(0x679c0))(tagManager,buffer);
+        IntPtr buffer=Zero(roles.MemoryBufferBytes);
+        Native<This0>(roles.BufferCreate)(buffer);
+        Require(Get(buffer,0)==roles.BufferVtable, "wrong native buffer type");
+        int serializeStatus=Native<IntThis1>(roles.ManagerSerialize)(tagManager,buffer);
         Console.WriteLine("serialize_status="+serializeStatus);
         Require(serializeStatus==0,"native TLV serialization failed");
         long length=Native<ReadSize>(Slot(buffer,0))(buffer);
         Console.WriteLine("native_inner_bytes="+length);
-        Require(length>16 && length <= 128*1024*1024,"invalid native TLV length");
+        Require(length>16 && length <= int.MaxValue,"invalid native TLV length");
         byte[] inner=new byte[(int)length];
         Marshal.Copy(Native<This0>(Slot(buffer,0x20))(buffer),inner,0,inner.Length);
         using(var file=new FileStream(output,FileMode.CreateNew,FileAccess.Write))
             file.Write(inner,0,inner.Length);
-        Native<NativeDestroy>(at(0x64c40))(buffer);
+        Native<NativeDestroy>(roles.BufferDestroy)(buffer);
         Marshal.FreeHGlobal(buffer);
         Native<ReleaseController>(GetProcAddress(module,"DestroyDeviceCtrl"))(controller);
+        Native<NativeDestroy>(roles.ReleaseParserOwner)(parserShared);
         uint freeStatus=Native<FreeCache>(free)(Get(root,0));
         Console.WriteLine("cache_free=0x"+freeStatus.ToString("X8"));
         Require(freeStatus==0,"cache handle release failed");
@@ -141,6 +205,7 @@ internal static class NativeTreeProbe
         Marshal.FreeHGlobal(parserShared);
         Marshal.FreeHGlobal(apiShared);
         Marshal.FreeHGlobal(control);
+        Native<NativeDestroy>(roles.CompanionReleaseEntry)(api);
         Marshal.FreeHGlobal(api);
         return 0;
     }

@@ -10,20 +10,22 @@ import argparse
 from collections import Counter
 import hashlib
 import json
-from pathlib import Path, PurePosixPath, PureWindowsPath
+import ntpath
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any
 import zipfile
 
-from tia_manifest_model import FLAGS, build_manifest
+from tia_manifest_model import FLAGS, IEC_ALIASES, build_manifest
 
 SCHEMA = "mcgs-plc-tags/v1"
 DRIVER = "siemens-s7plus"
 TIA_SOURCE = "tia-openness-native-simaticml-read-only"
+TIA_FILE = re.compile(r"^\.(?:ap|als|ams|zap)\d+(?:_\d+)?$", re.I)
 CORE_COMPONENTS = ("System/PEData.plf", "System/PEData.idx")
-SHA256 = re.compile(r"[0-9a-f]{64}")
-NARROW_STRING = re.compile(r"STRING(?:\s*\[(\d+)\])?", re.I)
-WIDE_STRING = re.compile(r"WSTRING(?:\s*\[(\d+)\])?", re.I)
+SHA256 = re.compile(r"[0-9a-f]{64}", re.I)
+NARROW_STRING = re.compile(r"STRING(?:\s*\[\s*(\d+)\s*\])?", re.I)
+WIDE_STRING = re.compile(r"WSTRING(?:\s*\[\s*(\d+)\s*\])?", re.I)
 VALUE_LIMIT_TYPES = frozenset({"LINT", "ULINT", "LWORD", "LTIME", "LDT"})
 NON_SCALAR_TYPES = frozenset({"DTL", "STRUCT", "ARRAY"})
 U16_SYSTEM_TYPES = frozenset({
@@ -40,7 +42,7 @@ SYSTEM_TYPES = U16_SYSTEM_TYPES | frozenset({
 })
 NUMERIC_TYPES = frozenset({
     "BYTE", "SINT", "USINT", "WORD", "INT", "UINT", "DWORD", "DINT", "UDINT", "REAL",
-    "LREAL", "TIME", "TOD", "TIME_OF_DAY", "DATE", "S5TIME", "CHAR", "WCHAR",
+    "LREAL", "TIME", "TOD", "TIME_OF_DAY", "DATE", "S5TIME", "DT", "LTOD", "DATE_AND_TIME", "LTIME_OF_DAY", "LDATE_AND_TIME",
 })
 
 
@@ -100,36 +102,61 @@ def require_text(value: Any, name: str) -> str:
 
 
 def normalize_saved_path(value: str) -> str:
-    if re.match(r"^(?:[A-Za-z]:[\\/]|[\\/]{2})", value):
-        return str(PureWindowsPath(value)).casefold()
-    return Path(value).absolute().as_posix().casefold()
+    # Compare the saved spelling without accessing a live project/network share.
+    path = ntpath.normcase(ntpath.normpath(value))
+    if path.startswith("\\\\?\\unc\\"):
+        return "\\\\" + path[8:]
+    return path.removeprefix("\\\\?\\")
 
 
 def cpu_name(cpu: dict) -> str:
-    return require_text(cpu.get("selector") or cpu.get("name"), "TIA PLC selector")
+    return require_text(cpu.get("selector") or cpu.get("name") or cpu.get("cpu_name") or cpu.get("plc_name"),
+                        "TIA PLC selector")
+
+
+def _station_cpu(cpu):
+    device = cpu.get("device_name")
+    name = cpu_name(cpu)
+    if not device:
+        return None
+    device = require_text(device, "device_name")
+    if not cpu.get("plc_name") and name.casefold().startswith(device.casefold() + "/"):
+        return name
+    return device + "/" + (cpu.get("plc_name") or name)
+
+
+def _matches_cpu(cpu, selector):
+    aliases = (cpu_name(cpu), cpu.get("name"), cpu.get("device_name"), cpu.get("plc_name"), _station_cpu(cpu))
+    return not selector or any(name and name.casefold() == selector.casefold() for name in aliases)
 
 
 def choose_cpu(data: dict, project: dict, selector: str | None) -> tuple[dict, list]:
     if "plcs" in data:
-        cpus = [require_object(row, "plcs[]") for row in require_list(data["plcs"], "plcs")]
+        cpus = [dict(require_object(row, "plcs[]")) for row in require_list(data["plcs"], "plcs")]
+        counts = Counter(cpu_name(c).casefold() for c in cpus)
+        for cpu in cpus:
+            name = cpu_name(cpu)
+            if counts[name.casefold()] > 1 and (qualified := _station_cpu(cpu)):
+                cpu.setdefault("plc_name", name)
+                cpu.update(name=qualified, selector=qualified)
         available = [cpu_name(cpu) for cpu in cpus]
-        if len({name.casefold() for name in available}) != len(available):
-            raise ValueError("TIA 清单包含不唯一的 PLC 选择器")
         if len(cpus) != 1 and not selector:
-            raise ValueError("TIA 清单包含多个 PLC，需要 --tia-plc")
-        selected = [cpu for cpu in cpus if not selector or cpu_name(cpu).casefold() == selector.casefold()]
+            raise ValueError(f"TIA 清单包含多个 PLC，需要 --tia-plc，可用 {available!r}")
+        selected = [cpu for cpu in cpus if _matches_cpu(cpu, selector)]
         if len(selected) != 1:
-            raise ValueError(f"无法唯一选择 PLC {selector!r}，可用 {available!r}")
+            raise ValueError(f"无法唯一选择 PLC {selector!r}（选择器不存在或不唯一），可用 {available!r}")
         cpu = selected[0]
         return cpu, require_list(cpu.get("tags"), "plcs[].tags")
     if "plc" in data:
         cpu = require_object(data["plc"], "plc")
-        name = cpu_name(cpu)
     else:
-        name = require_text(project.get("device_name") or project.get("app_name"), "project.device_name")
+        name = require_text(project.get("cpu_name") or project.get("plc_name") or project.get("device_name")
+                            or project.get("app_name"), "project.device_name")
         cpu = {"name": name, "selector": name}
-    if selector and selector.casefold() != name.casefold():
-        raise ValueError(f"清单实际 PLC 为 {name!r}，与请求 {selector!r} 不符")
+        if project.get("plc_name") or project.get("cpu_name"):
+            cpu.update({k: project[k] for k in ("device_name", "plc_name") if project.get(k)})
+    if not _matches_cpu(cpu, selector):
+        raise ValueError(f"清单实际 PLC 为 {cpu_name(cpu)!r}，与请求 {selector!r} 不符")
     return cpu, require_list(data.get("tags"), "tags")
 
 
@@ -147,7 +174,8 @@ def stable_capture(project: dict, capture: dict) -> dict:
         raise ValueError("TIA 项目和读取会话的路径不一致")
     revision = require_text(before.get("LastModified"), "capture.project_before.LastModified")
     if (revision != after.get("LastModified") or revision != project.get("saved_last_modified_utc")
-            or before.get("IsModified") is not False or after.get("IsModified") is not False
+            or before.get("IsModified") != after.get("IsModified")
+            or (before.get("IsModified") is True and capture.get("preview_only") is not True)
             or capture.get("saved_revision_stable") is not True):
         raise ValueError("TIA 读取没有稳定的已保存版本证据")
     pid = binding.get("processId")
@@ -164,9 +192,18 @@ def stable_capture(project: dict, capture: dict) -> dict:
     }
 
 
+def _snapshot_path(evidence, prefix):
+    # Older evidence named path fields after the extension of the input.
+    values = [require_text(value, f"snapshot.{key}") for key, value in evidence.items()
+              if re.fullmatch(prefix + r"_(?:project(?:_path)?|path|(?:ap|ams|als|zap)\d+(?:_\d+)?)", key, re.I)]
+    if len({normalize_saved_path(value) for value in values}) != 1:
+        raise ValueError(f"快照回执的 {prefix} 工程路径缺失或不一致")
+    return values[0]
+
+
 def snapshot_fingerprints(evidence: dict, project: dict, capture: dict) -> dict[str, str]:
-    source = require_text(evidence.get("source_ap21"), "snapshot.source_ap21")
-    snapshot_path = require_text(evidence.get("snapshot_ap21"), "snapshot.snapshot_ap21")
+    source = _snapshot_path(evidence, "source")
+    snapshot_path = _snapshot_path(evidence, "snapshot")
     if normalize_saved_path(source) != normalize_saved_path(require_text(project.get("path"), "project.path")):
         raise ValueError("快照回执的源工程与 TIA 清单不同")
     declaration = require_object(capture.get("snapshot"), "capture.snapshot")
@@ -174,17 +211,17 @@ def snapshot_fingerprints(evidence: dict, project: dict, capture: dict) -> dict[
             require_text(declaration.get("project_path"), "capture.snapshot.project_path"))
             or declaration.get("saved_native_revision") != project.get("saved_last_modified_utc")):
         raise ValueError("快照回执的快照身份或版本与 TIA 清单不同")
-    if not evidence.get("source_before_snapshot_destination_and_source_after_hashes_identical"):
+    if evidence.get("source_before_snapshot_destination_and_source_after_hashes_identical") is not True:
         raise ValueError("快照回执缺少源与快照的前后像一致证据")
     files = {}
     for key, details in require_object(evidence.get("files"), "snapshot.files").items():
         details = require_object(details, f"snapshot.files[{key!r}]")
-        digest = details.get("sha256_copy")
-        if digest != details.get("sha256_before") or digest != details.get("sha256_after"):
+        digest = require_text(details.get("sha256_copy"), "sha256_copy").lower()
+        if any(require_text(details.get(key), key).lower() != digest for key in ("sha256_before", "sha256_after")):
             raise ValueError(f"快照文件前后像不同 {key!r}")
         files[key] = digest
     result = validate_fingerprints(files)
-    if len(result) != declaration.get("matching_file_count"):
+    if "matching_file_count" in declaration and len(result) != declaration["matching_file_count"]:
         raise ValueError("快照回执的文件数量与读取证据不同")
     return result
 
@@ -195,46 +232,59 @@ def validate_fingerprints(files: dict) -> dict[str, str]:
     for key, value in require_object(files, "snapshot_files_sha256").items():
         key = require_text(key, "snapshot_files_sha256 key").replace("\\", "/")
         path = PurePosixPath(key)
-        if (path.as_posix() != key or path.is_absolute() or ":" in key or ".." in path.parts
+        if (not path.parts or path.as_posix() != key or path.is_absolute() or ":" in key or ".." in path.parts
                 or key.casefold() in casefolded):
             raise ValueError(f"无效或重复的快照相对路径 {key!r}")
         if not SHA256.fullmatch(require_text(value, f"snapshot SHA {key!r}")):
             raise ValueError(f"快照 SHA-256 无效 {key!r}")
-        result[key] = value
+        result[key] = value.lower()
         casefolded.add(key.casefold())
-    matches = [name for name in result if "/" not in name and Path(name).suffix.lower() in {".ap20", ".ap21"}]
-    if len(matches) != 1 or any(name not in result for name in CORE_COMPONENTS):
-        raise ValueError("快照指纹缺少唯一 .ap20/.ap21、PEData.plf 或 PEData.idx")
+    matches = [name for name in result if "/" not in name and TIA_FILE.fullmatch(Path(name).suffix)]
+    if len(matches) != 1:
+        raise ValueError("快照指纹缺少唯一的 TIA 工程标识文件")
     return result
 
 
 def check_snapshot(path: Path, fingerprints: dict) -> None:
     fingerprints = validate_fingerprints(fingerprints)
     suffix = path.suffix.casefold()
-    if suffix not in {".ap20", ".ap21", ".zap21"} or not path.is_file():
-        raise ValueError("请指定完整存在的隔离 .ap20/.ap21 工程或 .zap21 归档")
+    if not TIA_FILE.fullmatch(suffix) or not path.is_file():
+        raise ValueError("请指定完整存在的隔离 TIA 工程或 TIA 归档")
     metadata = next(key for key in fingerprints
-                    if "/" not in key and Path(key).suffix.lower() in {".ap20", ".ap21"})
-    if suffix == ".zap21":
+                    if "/" not in key and TIA_FILE.fullmatch(Path(key).suffix))
+    components = [k for k in fingerprints if k != metadata]
+    if suffix.startswith(".zap") and not Path(metadata).suffix.casefold().startswith(".zap"):
         try:
             with zipfile.ZipFile(path) as archive:
-                entries = archive.namelist()
-                declarations = [name for name in entries if "/" not in name
-                                and Path(name).suffix.lower() in {".ap20", ".ap21"}]
-                if len(declarations) != 1 or any(entries.count(key) != 1 for key in CORE_COMPONENTS):
-                    raise ValueError("TIA 归档缺少唯一元数据、PEData.plf 或 PEData.idx")
+                entries = {}
+                for item in archive.infolist():
+                    if item.is_dir():
+                        continue
+                    key = item.filename.replace("\\", "/").casefold()
+                    if key in entries or ":" in key or key.startswith("/") or ".." in key.split("/"):
+                        raise ValueError("TIA 归档路径不安全或重复")
+                    entries[key] = item
+                declarations = [name for name in entries if TIA_FILE.fullmatch(Path(name).suffix)
+                                and not Path(name).suffix.startswith(".zap")]
+                if len(declarations) != 1:
+                    raise ValueError("TIA 归档缺少唯一的工程元数据")
+                marker = declarations[0]
+                base = PurePosixPath(marker).parent
                 actual = {}
-                for key, member in [(metadata, declarations[0]), *((key, key) for key in CORE_COMPONENTS)]:
-                    with archive.open(member, "r") as handle:
+                for key in fingerprints:
+                    member = marker if key == metadata else (base / key).as_posix().casefold()
+                    if member not in entries:
+                        raise ValueError(f"TIA 归档缺少 {key}")
+                    with archive.open(entries[member], "r") as handle:
                         actual[key] = hashlib.file_digest(handle, "sha256").hexdigest()
         except zipfile.BadZipFile as exc:
             raise ValueError(f"无效 TIA 归档 {path}") from exc
     else:
         actual = {metadata: sha_file(path)}
-        for key in CORE_COMPONENTS:
-            component = path.parent / key
-            if not component.is_file():
-                raise ValueError(f"隔离 TIA 工程缺少 {key}")
+        for key in components:
+            component = (path.parent / key).resolve()
+            if not component.is_relative_to(path.parent.resolve()) or not component.is_file():
+                raise ValueError(f"隔离 TIA 工程缺少 {key} 或超出快照目录")
             actual[key] = sha_file(component)
     changed = [key for key, digest in actual.items() if digest != fingerprints[key]]
     if changed:
@@ -259,7 +309,7 @@ def segment_identity(parts: list) -> tuple:
 def native_kind(datatype: str) -> int | None:
     if datatype in {"BOOL", "BIT"}:
         return 1
-    if NARROW_STRING.fullmatch(datatype) or WIDE_STRING.fullmatch(datatype):
+    if datatype in {"CHAR", "WCHAR"} or NARROW_STRING.fullmatch(datatype) or WIDE_STRING.fullmatch(datatype):
         return 3
     if datatype in NUMERIC_TYPES or datatype in VALUE_LIMIT_TYPES:
         return 2
@@ -277,15 +327,17 @@ def normalize_tag(tag: dict) -> tuple[tuple, dict]:
     require_text(row.get("source"), f"{symbol}.source")
     datatype = row.get("iec_type") or row.get("declared_datatype")
     datatype = require_text(datatype, f"{symbol}.iec_type").strip().upper() if datatype else ""
+    datatype = IEC_ALIASES.get(datatype, datatype)
+    row["iec_type"] = datatype
     for key in ("size", "db_number", "db_bit_offset"):
         value = row.get(key)
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError(f"{symbol}: {key} 必须为非负整数或 null")
     flags = require_object(row.get("external_flags", {}), f"{symbol}.external_flags")
-    if any(value is not None and type(value) is not bool for value in flags.values()):
+    if any(flags.get(k) is not None and type(flags[k]) is not bool for k in FLAGS):
         raise ValueError(f"{symbol}: 外部权限字段必须是布尔值或 null")
     accessible, visible, writable = (flags.get(key) for key in FLAGS)
-    row["external_flags"] = {key: flags.get(key) for key in FLAGS}
+    row["external_flags"] = {**dict.fromkeys(FLAGS), **flags}
     address = row.get("logical_address")
     if address is not None:
         require_text(address, f"{symbol}.logical_address")
@@ -311,26 +363,22 @@ def normalize_tag(tag: dict) -> tuple[tuple, dict]:
         status, reasons = "excluded", ["external_access_denied"]
     elif visible is False:
         status, reasons = "excluded", ["external_visibility_denied"]
-    elif datatype in SYSTEM_TYPES or kind == "technology_object":
+    elif datatype in SYSTEM_TYPES or kind.casefold() in ("technology_object", "technological_object"):
         status, reasons = "excluded", ["system_or_technology_type"]
+    elif row.get("ambiguous_tag"):
+        status, reasons = "pending_validation", ["symbol_text_ambiguous"]
     elif str(row.get("section") or "").casefold() in {"temp", "inout"}:
         status, reasons = "excluded", ["non_independent_storage"]
-    elif any(isinstance(segment, (list, tuple)) and len(segment) > 3 for segment in segments):
+    elif any(isinstance(segment, (list, tuple)) and len(segment) > 6 for segment in segments):
         status, reasons = "pending_validation", ["array_dimensions_exceed_verified_limit"]
     elif datatype in NON_SCALAR_TYPES:
         status, reasons = "pending_validation", ["structured_type_requires_native_leaves"]
     elif native_kind(datatype) is None:
         status, reasons = "pending_validation", ["unsupported_or_unresolved_type"]
-    elif datatype in VALUE_LIMIT_TYPES:
-        status, reasons = "pending_validation", ["value_range_requires_proof"]
-    elif native_kind(datatype) == 3:
-        match = NARROW_STRING.fullmatch(datatype) or WIDE_STRING.fullmatch(datatype)
-        if match[1] is None or not 1 <= int(match[1]) <= 254:
-            status, reasons = "pending_validation", ["string_length_requires_proof"]
-        elif row.get("mcgs_kind_verified") is not True:
-            status, reasons = "pending_validation", ["string_driver_variant_requires_proof"]
-    if status == "eligible" and (accessible is None or visible is None):
-        status, reasons = "pending_validation", ["unresolved_external_access"]
+    elif match := NARROW_STRING.fullmatch(datatype) or WIDE_STRING.fullmatch(datatype):
+        length = int(match[1] or 254)
+        if not 1 <= length <= (16382 if datatype.startswith("W") else 254):
+            status, reasons = "pending_validation", ["invalid_string_length"]
     kind_in_source = row.get("mcgs_kind")
     if kind_in_source is not None and (type(kind_in_source) is not int or kind_in_source not in {1, 2, 3}):
         raise ValueError(f"{symbol}: MCGS 类型必须为 1、2、3 或 null")
@@ -344,12 +392,16 @@ def normalize_tag(tag: dict) -> tuple[tuple, dict]:
     row["support_status"] = status
     row["support_reasons"] = reasons
     row["write_intent_verified"] = False
+    logical = (address or row.get("root_logical_address") or "").strip()
+    is_input = bool(re.fullmatch(r"%?[IE][XBWDL]?\d*(?:\.\d+)?(?::P)?", logical, re.I))
     row["recommended_access"] = (
-        "none" if status == "excluded" else "unknown" if status != "eligible" else "read"
+        "none" if status == "excluded" else "unknown" if status != "eligible" else
+        "readwrite" if writable is not False and not is_input else "read"
     )
     row["source_external_writable"] = writable
-    row["is_input"] = bool(address and address.upper().startswith(("%I", "%E")))
-    return (kind.casefold(), group.casefold(), identity), row
+    row["is_input"] = is_input
+    return ((row.get("unit_name") or "").casefold(), kind.casefold(), group.casefold(), identity,
+            (row.get("tag_selector") or "").casefold()), row
 
 
 def normalize_manifest(data: dict, *, tia_plc: str | None = None,
@@ -384,8 +436,12 @@ def normalize_manifest(data: dict, *, tia_plc: str | None = None,
             raise ValueError("清单与快照回执的文件指纹不同")
         provenance["snapshot_files_sha256"] = hashes
         provenance["snapshot_evidence_sha256"] = sha_bytes(canonical_payload(snapshot_evidence))
-    elif "snapshot_files_sha256" in provenance:
-        provenance["snapshot_files_sha256"] = validate_fingerprints(provenance["snapshot_files_sha256"])
+    for key in ("snapshot_files_sha256", "tia_snapshot_files_sha256"):
+        if key in provenance:
+            provenance[key] = validate_fingerprints(provenance[key])
+    if ("tia_snapshot_files_sha256" in provenance and "snapshot_files_sha256" in provenance
+            and provenance["tia_snapshot_files_sha256"] != provenance["snapshot_files_sha256"]):
+        raise ValueError("TIA 清单中的两组快照指纹不一致")
 
     identities = {}
     seen_source_paths = Counter()
@@ -398,11 +454,13 @@ def normalize_manifest(data: dict, *, tia_plc: str | None = None,
         identities[identity] = row
     tags = [identities[key] for key in sorted(identities, key=canonical_payload)]
     issues = require_list(coverage.get("unresolved", []), "coverage.unresolved")
-    if schema is None:
-        warnings = list(issues)
-    else:
-        warnings = list(require_list(data.get("warnings", []), "warnings"))
-    existing_warnings = {canonical_payload(item) for item in warnings}
+    warnings = []
+    existing_warnings = set()
+    for item in [*issues, *require_list(data.get("warnings", []), "warnings")]:
+        key = canonical_payload(item)
+        if key not in existing_warnings:
+            warnings.append(item)
+            existing_warnings.add(key)
     for name, count in sorted(seen_source_paths.items()):
         if count > 1:
             item = {"code": "symbol_text_requires_container_identity", "symbol": name, "count": count}
@@ -443,7 +501,8 @@ def load_manifest(path: Path | str, *, tia_plc: str | None = None,
     evidence = read_json(Path(snapshot_evidence)) if snapshot_evidence is not None else None
     result = normalize_manifest(data, tia_plc=tia_plc, snapshot_evidence=evidence)
     if tia_project is not None:
-        fingerprints = result["provenance"].get("snapshot_files_sha256")
+        fingerprints = (result["provenance"].get("snapshot_files_sha256") or
+                        result["provenance"].get("tia_snapshot_files_sha256"))
         if not fingerprints:
             raise ValueError("校验 --tia-project 需要清单内快照指纹或 --tia-snapshot-evidence")
         check_snapshot(Path(tia_project), fingerprints)
@@ -455,28 +514,61 @@ def build_native_manifest(raw_root: Path, *, tia_plc: str | None = None,
                           snapshot_evidence: Path | None = None) -> dict:
     raw_root = raw_root.resolve()
     capture_path = raw_root / "capture_evidence.json"
-    if not capture_path.is_file():
-        raise ValueError("原生 XML 导出目录需要 capture_evidence.json")
-    capture = read_json(capture_path)
-    binding = require_object(capture.get("binding"), "capture.binding")
-    before = require_object(capture.get("project_before"), "capture.project_before")
-    name = capture.get("software_selector") or binding.get("softwarePath")
-    if name and tia_plc and name.casefold() != tia_plc.casefold():
-        raise ValueError("读取回执的 PLC 与 --tia-plc 不符")
-    name = require_text(name or tia_plc, "原生导出 PLC 选择器")
-    project = {
-        "name": binding.get("projectName"),
-        "path": binding.get("projectPath"),
-        "device_name": name, "app_name": name,
-        "process_id": binding.get("processId"),
-        "tia_major_version": binding.get("tiaMajorVersion"),
-        "saved_last_modified_utc": before.get("LastModified"),
-    }
-    data = build_manifest(raw_root, project=project, capture=capture)
+    collector_path = raw_root / "collector_receipt.json"
+    if collector_path.is_file():
+        receipt = read_json(collector_path)
+        if (receipt.get("schema") != "tia-openness-collector/v1" or receipt.get("command") != "export"
+                or receipt.get("ok") is not True):
+            raise ValueError("不是有效的博图采集器导出回执")
+        project = dict(require_object(receipt.get("project"), "project"))
+        capture = dict(require_object(receipt.get("capture"), "capture"))
+        if capture.get("saved_revision_stable") is not True:
+            raise ValueError("TIA 采集版本不稳定")
+        for key in ("project_before", "project_after"):
+            observed = require_object(receipt.get(key, project), key)
+            if (normalize_saved_path(require_text(observed.get("path"), key + ".path")) !=
+                    normalize_saved_path(require_text(project.get("path"), "project.path"))
+                    or any(project.get(k) != observed.get(k)
+                           for k in ("is_modified", "saved_last_modified_utc", "process_id"))):
+                raise ValueError(f"采集回执的 {key} 与项目不一致")
+        if project.get("is_modified"):
+            capture["preview_only"] = True
+        if receipt.get("skipped_blocks"):
+            capture.update(complete=False, skipped_blocks=receipt["skipped_blocks"])
+        name = require_text(receipt.get("cpu_name"), "cpu_name")
+        index = require_object(receipt.get("cache_index"), "cache_index")
+        data = build_manifest(raw_root, project=project, capture=capture, index=index)
+        data["plc"] = {"name": name, **{k: receipt[k] for k in ("plc_name", "device_name") if receipt.get(k)}}
+        data["warnings"] = [*receipt.get("warnings", []),
+                            *({"code": "skipped_block", "detail": b} for b in receipt.get("skipped_blocks", []))]
+    elif capture_path.is_file():
+        capture = read_json(capture_path)
+        binding = require_object(capture.get("binding"), "capture.binding")
+        before = require_object(capture.get("project_before"), "capture.project_before")
+        name = capture.get("software_selector") or binding.get("softwarePath")
+        name = require_text(name or tia_plc, "原生导出 PLC 选择器")
+        project = {
+            "name": binding.get("projectName"),
+            "path": binding.get("projectPath"),
+            "device_name": name, "app_name": name,
+            "process_id": binding.get("processId"),
+            "tia_major_version": binding.get("tiaMajorVersion"),
+            "saved_last_modified_utc": before.get("LastModified"),
+        }
+        data = build_manifest(raw_root, project=project, capture=capture)
+    else:
+        # Detached XML carries no live process or snapshot attestation.
+        name = tia_plc or raw_root.name
+        project = dict(path=str(raw_root), name=raw_root.name, device_name=name, app_name=name)
+        data = build_manifest(raw_root, project=project, capture={})
+        if not any(data["coverage"]["files"].values()):
+            raise ValueError("未找到可识别的 SimaticML 导出")
+        data["warnings"] = [{"code": "detached_xml"}]
     evidence = read_json(snapshot_evidence) if snapshot_evidence is not None else None
     result = normalize_manifest(data, tia_plc=tia_plc, snapshot_evidence=evidence)
     if tia_project is not None:
-        fingerprints = result["provenance"].get("snapshot_files_sha256")
+        fingerprints = (result["provenance"].get("snapshot_files_sha256") or
+                        result["provenance"].get("tia_snapshot_files_sha256"))
         if not fingerprints:
             raise ValueError("当前原生导出需要 --tia-snapshot-evidence 核对隔离工程")
         check_snapshot(tia_project, fingerprints)
@@ -497,7 +589,7 @@ def add_source_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tia-plc", help="选择唯一 PLC 或核对已选 PLC")
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--tia-tags-manifest", type=Path, help="已保存的 TIA 清单")
-    sources.add_argument("--tia-raw", "--from-raw", type=Path, help="带读取回执的原厂 SimaticML 导出目录")
+    sources.add_argument("--tia-raw", "--from-raw", type=Path, help="原厂 SimaticML 导出文件或目录")
     parser.add_argument("--tia-snapshot-evidence", type=Path, help="只读快照回执，附加存储文件 SHA-256")
 
 

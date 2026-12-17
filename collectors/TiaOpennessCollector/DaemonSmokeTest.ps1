@@ -71,6 +71,8 @@ function Invoke-CollectorRequest([System.Diagnostics.Process]$Child, [hashtable]
 function Invoke-CollectorCase([string]$Case) {
     $start = [System.Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $exe
+    # A non-existent override keeps discovery local to the test, with no registry probing.
+    $start.Environment['TIA_OPENNESS_DIR'] = $missing
     $start.WorkingDirectory = $PSScriptRoot
     $start.CreateNoWindow = $true
     $start.UseShellExecute = $false
@@ -96,31 +98,34 @@ function Invoke-CollectorCase([string]$Case) {
                 $ready['installed_versions'] -is [array] -and $ready['installed_version_keys'] -is [array]) 'ready 进程和版本列表'
         }
         if ($Case -eq 'shutdown') {
+            Assert-CollectorProtocol ($ready.installed_version_keys.Count -eq 0) '离线模式不得加载本机 PublicAPI'
             Invoke-CollectorRequest $child @{ id = '温区一·回读'; command = 'ping' }
             foreach ($badLine in @('{"command":','{command:"ping"}','{"command":"ping","command":"ping"}','[]','')) {
                 $child.StandardInput.WriteLine($badLine)
                 Assert-CollectorError (Read-CollectorReply $child '非法 JSON') 'INVALID_ARGUMENT' '非法 JSON'
             }
             Invoke-CollectorRequest $child @{ id = '未知'; command = 'not-a-command' } 'INVALID_ARGUMENT'
-            Invoke-CollectorRequest $child @{ id = '额外字段'; command = 'inspect'; project = $missing; unexpected = 1 } 'INVALID_ARGUMENT'
+            Invoke-CollectorRequest $child @{ id = '额外字段'; command = 'inspect'; project = $missing; unexpected = 1 } 'PROJECT_NOT_FOUND'
             Invoke-CollectorRequest $child @{ id = '错误类型'; command = 'inspect'; project = $missing; allow_headless_open = 'false' } 'INVALID_ARGUMENT'
             Invoke-CollectorRequest $child @{ id = '缺工程'; command = 'inspect' } 'INVALID_ARGUMENT'
             Invoke-CollectorRequest $child @{ id = '缺导出目录'; command = 'export'; project = $missing } 'INVALID_ARGUMENT'
             Invoke-CollectorRequest $child @{ id = '错误扩展名'; command = 'inspect'; project = "$missing.invalid" } 'INVALID_ARGUMENT'
-            foreach ($ext in 'ap14','ap15','AP15_1','ap16','ap17','ap18','ap19','ap20','AP21') {
+            foreach ($ext in 'ap14','ap15','AP15_1','ap16','ap17','ap18','ap19','ap20','AP21','ap13','ap14_1','ap15_0','ap15_2','ap16_1','ap22','ZAP30_2','Als19','ams24') {
                 $project = [IO.Path]::ChangeExtension($missing, $ext)
                 Assert-CollectorProtocol (-not (Test-Path -LiteralPath $project)) "不存在的测试工程 $ext"
                 Invoke-CollectorRequest $child @{ id = "工程不存在-$ext"; command = 'inspect'; project = $project } 'PROJECT_NOT_FOUND'
                 Invoke-CollectorRequest $child @{ id = "禁止导出-$ext"; command = 'export'; project = $project;
                     out_dir = "$missing.out" } 'PROJECT_NOT_FOUND'
             }
-            foreach ($ext in 'ap13','ap14_1','ap15_0','ap15_2','ap16_1','ap22','ap+15') {
+            foreach ($ext in 'ap+15','ap15_','ap','als8_4_2','zap15.2','ams_1') {
                 Invoke-CollectorRequest $child @{ id = "无效-$ext"; command = 'inspect';
                     project = [IO.Path]::ChangeExtension($missing, $ext) } 'INVALID_ARGUMENT'
             }
             Invoke-CollectorRequest $child @{ id = '导出参数'; command = 'export'; project = $missing;
-                cpu = 'CPU_一'; out_dir = "$missing.out"; cache_index = "$missing.json";
+                cpu = '--CPU_一'; allow_unsaved = $true; out_dir = "$missing.out"; cache_index = "$missing.json";
                 force_full = $false; allow_headless_open = $false } 'PROJECT_NOT_FOUND'
+            Invoke-CollectorRequest $child @{ id = '预览类型'; command = 'export'; project = $missing;
+                out_dir = "$missing.out"; allow_unsaved = 'true' } 'INVALID_ARGUMENT'
             Invoke-CollectorRequest $child @{ id = [long]731; command = 'ping' }
             Invoke-CollectorRequest $child @{ id = '全部断开'; command = 'disconnect' }
             $child.StandardInput.WriteLine('{"id":"空路径","command":"disconnect","project":""}')

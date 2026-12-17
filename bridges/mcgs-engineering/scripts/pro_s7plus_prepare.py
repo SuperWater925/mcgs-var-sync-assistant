@@ -23,8 +23,7 @@ def _payload(snapshot):
     require(not snapshot.channels and snapshot.fields["records"] == [], "Expected zero G2 host channels")
     data = bytes.fromhex(snapshot.fields[_BLOB])
     parsed = ProDriverPayload.parse(data)
-    require(not parsed.indices and len(parsed.project_list) == 1 and parsed.project_list[0].name.strip()
-            and parsed.scalar_paths(), "Expected one initialized G2 CPU tree with no channel selections")
+    require(not parsed.indices, "Expected an initialized G2 tree with no channel selections")
     return parsed
 
 
@@ -55,6 +54,7 @@ def _inspect(bridge, phase, device, identity, *, frontend):
     from sync_plc_to_hmi_pro_s7plus import PLAN, catalog, configuration_hash, s7plus_action, verify_plan
 
     snapshot = catalog(bridge, phase, device, identity, ready=True)
+    device = snapshot.target["path"][-1]
     payload = _payload(snapshot)
     # A future device-catalog may include typed rows but omit frontend state.
     action = s7plus_action(PLAN, {"device": device}, target={"module_id": 1, **snapshot.target})
@@ -85,8 +85,7 @@ def prepare_empty_g2(bridge, *, isolated_copy, device, identity=None, dry_run):
     project = bridge.project
     path = Path(isolated_copy)
     require(path.is_absolute() and path.suffix.casefold() == ".mcp" and path.is_file()
-            and not path.is_symlink() and path.stat().st_nlink == 1
-            and path.resolve(strict=True) == project == path and digest(project) == bridge.expected_sha,
+            and path.samefile(project) and digest(project) == bridge.expected_sha,
             "Select the exact isolated MCP copy explicitly and verify its SHA-256")
     stages = bridge.report["stages"]
     require("prepare_empty_g2" not in stages, "Refusing to replay G2 preparation")

@@ -272,34 +272,54 @@ def audit(export):
         # A Pro window can hold multiple devices. A peer driver string must
         # not divert a Pro Siemens target into the Stu FreeTag decoder.
         siemens = is_s7plus_device(raw_dev)
-        if (not (siemens and result['project_family'] == 'Pro') and
-                ('Inovance_EVOs_Ethernet_FreeTag'.encode('utf-16le') in raw_dev or
-                 b'Inovance_EVOs_Ethernet_FreeTag' in raw_dev)):
+        freetag = False
+        if export.index.get('project_family', 'Stu') == 'Stu':
             try:
-                doc=ft_codec.WndDeviceArchive.parse(raw_dev)
-                equal(doc.encode(),raw_dev)
-                freetag_devices.append({'row_key':key,'device_name':doc.dev_name.value,'driver':doc.driver_name.value,
-                                        'channel_count':len(doc.channels),'type_count':len(doc.type_tree.types),
-                                        'roundtrip_equal':True})
-            except (ValueError,UnicodeError) as exc:
-                result['unsupported'].append({'table':'WndDevice','key':key,'reason':str(exc)})
-        elif siemens:
+                window = ft_codec.StuWindow.parse(raw_dev)
+            except (ValueError, UnicodeError, zlib.error, struct.error):
+                window = None
+            for leaf in window.leaves if window else ():
+                if leaf.kind != b'CDeviceDllTag' or not ft_codec.is_freetag(leaf):
+                    continue
+                freetag = True
+                try:
+                    doc = ft_codec.WndDeviceArchive.parse(raw_dev, full_path=leaf.path)
+                    equal(doc.encode(), raw_dev)
+                    freetag_devices.append({'row_key':key,'device_name':doc.dev_name.value,
+                                            'device_path':list(leaf.path),'driver':doc.driver_name.value,
+                                            'channel_count':len(doc.channels),'type_count':len(doc.type_tree.types),
+                                            'roundtrip_equal':True})
+                except (ValueError, UnicodeError, zlib.error, struct.error) as exc:
+                    result['unsupported'].append({'table':'WndDevice','key':key,'reason':str(exc)})
+        if siemens:
             try:
                 from mcs_device_s7plus import audit_s7plus_archive
                 family = s7plus_project_family(export)
                 objdata = export.blob('System', 'ObjData', 'lbContext') if ('System', 'ObjData') in export.rows else None
                 if family == 'Pro' and objdata is None:
                     raise ValueError('Pro S7Plus audit requires ObjData for binding verification')
-                report = audit_s7plus_archive(raw_dev, objdata, project_family=family)
-                s7plus_devices.append({
-                    **report, 'row_key':key, 'project_family':family,
-                    'native_class':report['native_class'] if family == 'Pro' else 'CDeviceDllTag',
-                    'wnddevice_sha256':sha(raw_dev), 'objdata_sha256':sha(objdata) if objdata is not None else None,
-                    'driver':report['driver_name'], 'type_count':sum(report['type_counts'].values()),
-                })
+                if family == 'Pro':
+                    from pro_device_archive import ProWndDeviceArchive
+                    archive = ProWndDeviceArchive.parse(raw_dev)
+                    selectors = [archive.selector(leaf) for leaf in archive.targets()]
+                    if not selectors:
+                        raise ValueError('Missing Pro S7Plus device')
+                    reports = (archive.select(selector=key0).s7plus_audit(objdata) for key0 in selectors)
+                else:
+                    from mcs_device_s7plus import checked_archive
+                    archive = checked_archive(raw_dev)
+                    reports = (audit_s7plus_archive(raw_dev, objdata, selector=pos)
+                               for _, _, _, pos, _ in archive.spans)
+                for report in reports:
+                    s7plus_devices.append({
+                        **report, 'row_key':key, 'project_family':family,
+                        'native_class':report['native_class'] if family == 'Pro' else 'CDeviceDllTag',
+                        'wnddevice_sha256':sha(raw_dev), 'objdata_sha256':sha(objdata) if objdata is not None else None,
+                        'driver':report['driver_name'], 'type_count':sum(report['type_counts'].values()),
+                    })
             except (ValueError, UnicodeError, zlib.error, struct.error) as exc:
                 result['unsupported'].append({'table':'WndDevice','key':key,'driver':'siemens-s7plus','reason':str(exc)})
-        else:
+        elif not freetag:
             opaque_devices.append({'row_key':key,'bytes':len(raw_dev)})
     result.update(control_types=dict(types),control_archives_checked=dict(counts),known_input_metadata_length_defects=defects,
                   opaque_plugins_preserved=dict(opaque_plugins),freetag_devices_checked=freetag_devices,
@@ -329,12 +349,12 @@ def s7plus_project_family(export):
 
 
 def is_s7plus_device(raw):
+    from mcs_device_s7plus import is_s7plus_archive
     try:
-        plain = unwrapped(raw).lower()
+        return is_s7plus_archive(raw)
     except (ValueError, zlib.error):
         return False
-    name = 'siemens_s7plus_1200_1500_tag.ui'
-    return name.encode('utf-16le') in plain or name.encode('ascii') in plain
+
 
 def selected_program(block, action_path=None):
     if action_path is None:
@@ -725,7 +745,7 @@ def normalize_inputs(export,output):
 
 def sync_tags_offline(export, xml_path, output, *, device_row='1', gvls=None, prefixes=None, globs=None, regexes=None,
                       explicit_tags=None, xml_mode='auto', bind_mode='native-import', rw_mode='native-rw',
-                      reuse_existing_obj=False):
+                      reuse_existing_obj=False, device_name=None):
     import mcs_device_freetag as ft_codec
     out=Path(output).resolve()
     if out.exists():raise ValueError('Output directory must be new')
@@ -738,6 +758,7 @@ def sync_tags_offline(export, xml_path, output, *, device_row='1', gvls=None, pr
         wd_raw=wd_raw, od_raw=od_raw, xml_path=Path(xml_path).resolve(strict=True),
         gvls=gvls, prefixes=prefixes, globs=globs, regexes=regexes, explicit_tags=explicit_tags,
         xml_mode=xml_mode, bind_mode=bind_mode, rw_mode=rw_mode, reuse_existing_obj=reuse_existing_obj,
+        device_name=device_name,
     )
     return write_device_patch(export, row_key, out, wd_raw, od_raw, plan,
                               xml_path=str(Path(xml_path).resolve()))
@@ -786,8 +807,10 @@ def load_explicit_s7plus_tags(path):
     raw = load(Path(path))
     if isinstance(raw, dict):
         raw = raw.get('tags')
-    if not isinstance(raw, list) or not raw:
-        raise ValueError('Siemens --tags-file requires a nonempty list of native paths')
+        if isinstance(raw, list) and raw and all(isinstance(r, dict) and r.get("symbol_parts") for r in raw):
+            return raw
+    if not isinstance(raw, list):
+        raise ValueError('Siemens --tags-file requires a list of native paths')
     paths = [item.get('plc_tag', item.get('tag')) if isinstance(item, dict) else item for item in raw]
     if any(not isinstance(tag, str) or not tag.strip() for tag in paths):
         raise ValueError('Siemens --tags-file contains an empty or invalid path')
@@ -797,26 +820,37 @@ def load_explicit_s7plus_tags(path):
 
 
 def s7plus_manifest_storage(manifest):
-    evidence = manifest.get('provenance', {}).get('snapshot_files_sha256', {})
+    evidence = (manifest.get('provenance') or {}).get('snapshot_files_sha256') or {}
     return {key.replace('\\', '/'): value for key, value in evidence.items()}
 
 
 def s7plus_snapshot_matches(manifest, staged_hashes):
     stated = s7plus_manifest_storage(manifest)
-    copied = {key.replace('\\', '/'): value for key, value in staged_hashes.items()}
-    if any(not stated.get(key) or stated[key] != copied.get(key)
-           for key in ('System/PEData.plf', 'System/PEData.idx')):
+    stated = {key.casefold(): value for key, value in stated.items()}
+    copied = {key.replace('\\', '/').casefold(): value for key, value in staged_hashes.items()}
+    from s7plus_aglink import TIA_PROJECT
+    components = {key for key in stated.keys() | copied.keys() if re.fullmatch(r"System/PEData[^/]*\.(?:plf|idx)", key, re.I)}
+    if any(stated.get(key) != copied.get(key) for key in components):
         return False
     stated_metadata = {value for key, value in stated.items()
-                       if Path(key).suffix.casefold() in ('.ap20', '.ap21')}
+                       if TIA_PROJECT.fullmatch(Path(key).suffix)}
     copied_metadata = {value for key, value in copied.items()
-                       if Path(key).suffix.casefold() in ('.ap20', '.ap21')}
+                       if TIA_PROJECT.fullmatch(Path(key).suffix)}
     return bool(stated_metadata & copied_metadata)
 
 
 def check_s7plus_manifest_source(manifest, cache_receipt, project_path, cache_path):
     if manifest is None:
         return
+    if not s7plus_manifest_storage(manifest):
+        expected = (manifest.get("provenance") or {}).get("aglink_cache_sha256")
+        if not expected:
+            return "detached_manifest_no_fingerprint"
+        if cache_receipt and load(Path(cache_receipt)).get("cache", {}).get("sha256") != expected:
+            raise ValueError("Siemens manifest and cache receipt refer to different caches")
+        if cache_path and sha(Path(cache_path).read_bytes()) != expected:
+            raise ValueError("Siemens manifest and cache hash differ")
+        return "manifest_cache_hash"
     if cache_receipt:
         receipt = load(Path(cache_receipt))
         if s7plus_snapshot_matches(manifest, receipt.get('staged_project_pre_post_sha256', {})):
@@ -843,11 +877,11 @@ def s7plus_source_hashes(**paths):
     return result
 
 
-def sync_s7plus_offline(export, output, *, device_row='1', tags_manifest=None,
+def sync_s7plus_offline(export, output, *, device_row='1', device_name=None, tags_manifest=None,
                        tia_project=None, tia_plc=None, aglink_cache=None, cache_receipt=None,
                        driver_dir=None, native_timeout=60, include_udts=False,
                        explicit_tags=None, prefixes=None, globs=None, regexes=None,
-                       direction_policy='tia'):
+                       direction_policy='tia', reuse_existing_obj=False, var_prefix=''):
     from mcs_device_s7plus import plan_s7plus_sync
     from s7plus_native_source import prepare_selection
     from plc_export_tia_tags import load_manifest
@@ -857,8 +891,8 @@ def sync_s7plus_offline(export, output, *, device_row='1', tags_manifest=None,
     if out.exists():
         raise ValueError('Output directory must be new')
     row_key = str(device_row)
-    if not row_key.isascii() or not row_key.isdecimal() or int(row_key) <= 0:
-        raise ValueError('--device-row must identify a positive WndDevice row')
+    if not row_key.isascii() or not row_key.isdecimal() :
+        raise ValueError('--device-row must identify a nonnegative WndDevice row')
     row_key = str(int(row_key))
     if ('WndDevice', row_key) not in export.rows:
         raise ValueError(f'WndDevice row {row_key!r} not found in export')
@@ -878,33 +912,48 @@ def sync_s7plus_offline(export, output, *, device_row='1', tags_manifest=None,
     attestation = check_s7plus_manifest_source(manifest, cache_receipt, tia_project, aglink_cache)
     out.parent.mkdir(parents=True, exist_ok=True)
     source_work = Path(tempfile.mkdtemp(prefix=f'{out.name}-native-', dir=out.parent))
+    target = {}
+    if family == 'Pro' and device_name is not None:
+        from pro_device_archive import ProWndDeviceArchive
+        archive = ProWndDeviceArchive.parse(wnd).select(name=device_name)
+        target['selector'] = archive.selector(archive.target())
+    elif device_name is not None:
+        from mcs_device_s7plus import checked_archive
+        archive = checked_archive(wnd).select(name=device_name)
+        target['selector'] = archive._identity()[1]
     selection = prepare_selection(
-        wd_raw=wnd, work_dir=source_work, project_family=family,
+        wd_raw=wnd, work_dir=source_work, project_family=family, **target,
         tia_project=Path(tia_project).resolve(strict=True) if tia_project else None,
         aglink_cache=Path(aglink_cache).resolve(strict=True) if aglink_cache else None,
         cache_receipt=Path(cache_receipt).resolve(strict=True) if cache_receipt else None,
         driver_dir=Path(driver_dir).resolve(strict=True) if driver_dir else None,
-        timeout=native_timeout, tia_plc=tia_plc,
+        timeout=native_timeout, tia_plc=tia_plc, manifest=manifest,
     )
+    if explicit_tags and isinstance(explicit_tags[0], dict):
+        from mcs_device_s7plus import manifest_selection, _tree_paths, selection_cpu, select_root
+        cpu = selection_cpu(selection, manifest, tia_plc)
+        alias = select_root(selection.tree, cpu).name
+        available = {path: parts for path, parts in _tree_paths(selection.tree)[0].items() if parts[0] == alias}
+        explicit_tags = [path for path, _ in manifest_selection(explicit_tags, available)]
+    elif explicit_tags and selection.provenance.get('projected_prefixes'):
+        from pro_s7plus_payload import project_path
+        explicit_tags = [project_path(t, selection.provenance['projected_prefixes']) for t in explicit_tags]
     if attestation == 'manifest_cache_hash':
         if sha(selection.cache) != manifest['provenance']['aglink_cache_sha256']:
             raise ValueError('Staged Siemens cache differs from its manifest hash')
-    elif attestation:
+    elif attestation and attestation != "detached_manifest_no_fingerprint":
         if not s7plus_snapshot_matches(manifest, selection.provenance.get('staged_project_pre_post_sha256', {})):
             raise ValueError('Staged Siemens source changed after manifest validation')
         selection.provenance['cache_snapshot_matched'] = True
     if attestation:
         selection.provenance['manifest_source_attestation'] = attestation
-    root_members = selection.tree.by_name()[selection.tree.root].members
-    native_plcs = {member.type_name for member in root_members}
-    if len(native_plcs) != 1:
-        raise ValueError(f'Siemens native cache needs a single verified CPU; found {sorted(native_plcs)!r}')
-    if tia_plc and tia_plc not in native_plcs:
-        raise ValueError(f'Siemens native cache CPU {sorted(native_plcs)!r} does not match {tia_plc!r}')
+    from mcs_device_s7plus import selection_cpu
+    selected_cpu = selection_cpu(selection, manifest, tia_plc, explicit_tags)
     plan = plan_s7plus_sync(
-        wd_raw=wnd, od_raw=objdata, selection=selection, manifest=manifest, project_family=family,
+        wd_raw=wnd, od_raw=objdata, selection=selection, manifest=manifest, project_family=family, **target,
         include_udts=include_udts, explicit_tags=explicit_tags,
         prefixes=prefixes, globs=globs, regexes=regexes, direction_policy=direction_policy,
+        cpu=selected_cpu, reuse_existing_obj=reuse_existing_obj, var_prefix=var_prefix,
     )
     if plan.get('project_family', family) != family:
         raise ValueError('Siemens patch codec disagrees with the exported project family')
@@ -919,7 +968,7 @@ def sync_s7plus_offline(export, output, *, device_row='1', tags_manifest=None,
         export, row_key, out, wnd, objdata, plan,
         driver_family='siemens-s7plus', native_source_work_dir=str(source_work),
         tags_manifest=str(Path(tags_manifest).resolve()) if tags_manifest else None,
-        tia_plc=next(iter(native_plcs)),
+        tia_plc=selected_cpu,
     )
 
 
@@ -963,7 +1012,7 @@ def main():
     sync_ft.add_argument('--driver',choices=['inovance-freetag','siemens-s7plus'],default='inovance-freetag')
     sync_ft.add_argument('--xml',help='Standard CODESYS/iFA <Symbolconfiguration> XML file')
     sync_ft.add_argument('--tags-manifest',help='Normalized Siemens TIA tag manifest')
-    sync_ft.add_argument('--tia-project',help='Isolated Siemens .ap20, .ap21 or .zap21 source')
+    sync_ft.add_argument('--tia-project',help='Isolated TIA project, archive or local session')
     sync_ft.add_argument('--tia-plc',help='Exact Siemens PLC selector')
     sync_ft.add_argument('--aglink-cache',help='Existing native Siemens AGLINK cache')
     sync_ft.add_argument('--cache-receipt',help='Verified Siemens AGLINK cache receipt')
@@ -972,6 +1021,7 @@ def main():
     sync_ft.add_argument('--include-udts',action='store_true',help='Include native UDT catalog paths in Siemens selection')
     sync_ft.add_argument('--import-all',action='store_true',help='Explicitly use the complete Siemens selection')
     sync_ft.add_argument('--out',required=True,help='New output directory for manifest.json + BLOBs')
+    sync_ft.add_argument('--device-name',help='Device name or full path in the requested window')
     sync_ft.add_argument('--device-row',default='1',help='Target WndDevice iWndDevID row key (default 1)')
     sync_ft.add_argument('--gvl',action='append',default=[],help='Filter by GVL name (repeatable)')
     sync_ft.add_argument('--tag-prefix',action='append',default=[],help='Filter by PLC/HMI prefix (repeatable)')
@@ -983,25 +1033,31 @@ def main():
     sync_ft.add_argument('--rw-mode',choices=['native-rw','from-xml'])
     sync_ft.add_argument('--s7plus-direction-policy',choices=['tia','native'])
     sync_ft.add_argument('--reuse-existing-obj',action='store_true')
+    sync_ft.add_argument('--var-prefix', default='')
+    sync_ft.add_argument('--overwrite', '--force', action='store_true')
     args = parser.parse_args()
+    if args.command == 'sync-tags-offline' and args.overwrite and Path(args.out).is_dir():
+        from uuid import uuid4
+        args.out = str(Path(args.out) / uuid4().hex)
     export = Export(args.export_dir)
     if args.command=='audit':result=audit(export)
     elif args.command=='batch-edit':result=batch_edit(export,args.plan,args.out)
     elif args.command=='normalize-inputs':result=normalize_inputs(export,args.out)
     elif args.command=='controls':result=controls_patch(export,load(Path(args.spec)),args.out)
     elif args.command=='sync-tags-offline' and args.driver=='siemens-s7plus':
-        if any((args.xml,args.gvl,args.xml_mode,args.bind_mode,args.rw_mode,args.reuse_existing_obj)):
+        if any((args.xml,args.gvl,args.xml_mode,args.bind_mode,args.rw_mode)):
             raise ValueError('Siemens S7Plus does not accept Inovance XML/GVL/binding options')
         if args.import_all and any((args.tags_file,args.tag_prefix,args.filter,args.regex)):
             raise ValueError('Siemens --import-all is incompatible with explicit selections and filters')
         result=sync_s7plus_offline(
-            export,args.out,device_row=args.device_row,tags_manifest=args.tags_manifest,
+            export,args.out,device_row=args.device_row,device_name=args.device_name,tags_manifest=args.tags_manifest,
             tia_project=args.tia_project,tia_plc=args.tia_plc,aglink_cache=args.aglink_cache,
             cache_receipt=args.cache_receipt,driver_dir=args.s7plus_driver_dir,
             native_timeout=args.native_timeout if args.native_timeout is not None else 60,
             include_udts=args.include_udts,explicit_tags=load_explicit_s7plus_tags(args.tags_file),
             prefixes=args.tag_prefix,globs=args.filter,regexes=args.regex,
             direction_policy=args.s7plus_direction_policy or 'tia',
+            reuse_existing_obj=args.reuse_existing_obj, var_prefix=args.var_prefix,
         )
     elif args.command=='sync-tags-offline':
         if args.xml is None:
@@ -1019,6 +1075,7 @@ def main():
             else:raise ValueError('Unsupported --tags-file format')
             explicit=[t for t in explicit if t]
         result=sync_tags_offline(export,args.xml,args.out,device_row=args.device_row,gvls=args.gvl,
+                                 device_name=args.device_name,
                                  prefixes=args.tag_prefix,globs=args.filter,regexes=args.regex,
                                  explicit_tags=explicit,xml_mode=args.xml_mode or 'auto',
                                  bind_mode=args.bind_mode or 'native-import',

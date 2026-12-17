@@ -13,6 +13,7 @@ from uuid import uuid4
 from engine.adapters.hmi.stu_delete_proof import validate_delete, validate_targets
 from engine.adapters.hmi.stu_inventory import business_edges
 from engine.adapters.hmi.mcgs_stu_freetag import _FreeTagSession, DRIVER
+from engine.ir.models import BindingConfig
 
 
 def delete_receipt(variables, channels, device, *, inventory=None, channel_indices=None):
@@ -140,6 +141,9 @@ class DeleteProofTests(unittest.TestCase):
 
     def test_preflight_protects_system_status_hidden_and_peer_bindings(self):
         for name in ("inputstime", "INPUTETIME", "InputUser1", "InputUser2", "设备0_通讯状态", "设备1_通信状态"):
+            with self.subTest(name=name):
+                self.assertIsNone(validate_targets([dict(name=name, native_id=2)], [], self.device))
+        for name in ("$Input", "$时钟"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 validate_targets([dict(name=name, native_id=2)], [], self.device)
         for ident in (True, "5", 0xffffffff, -1):
@@ -198,13 +202,14 @@ class FreeTagVectorTests(unittest.TestCase):
 
     def snapshot(self, rows, *, xml=None, retiring=()):
         dev = dict(name="设备0", ui_path=DRIVER + ".ui", is_tag_device=True, channels=rows,
-                   channel_count=len(rows), bound_channel_count=len(rows))
+                   channel_count=len(rows), bound_channel_count=sum(bool(r["var_name"]) for r in rows))
         device = dict(devices=[dev], device_count=1, total_device_count=1, read_only=True)
         records = [dict(name=r["var_name"], native_id=10+i, index=i, native_type=r["var_type"])
-                   for i, r in enumerate(rows)]
+                   for i, r in enumerate(rows) if r["var_name"]]
         if xml is None:
             xml = {c["tag_name"]: dict(kind=2, tcode=3, type_name="INT") for c in [self.old, self.new]}
-        session = SimpleNamespace(device=dev["name"], xml=xml, _call=lambda *a, **kw: device,
+        session = SimpleNamespace(binding=BindingConfig(hmi_device=dev["name"]),
+                                  device=dev["name"], xml=xml, _call=lambda *a, **kw: device,
                                   _verify_ui=lambda *a, **kw: None, data_catalog=lambda: dict(records=records))
         result = _FreeTagSession.snapshot(session, retiring_channels=retiring)
         self.assertEqual(session.native_channel_count, len(rows))
@@ -220,21 +225,30 @@ class FreeTagVectorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _FreeTagSession.verify(before, self.snapshot([status, old, self.new]), specs)
 
-    def test_only_proven_retiring_channel_can_be_absent_from_xml(self):
+    def test_missing_from_xml_keeps_original_identity_and_requires_matching_approval(self):
+        from engine.adapters.hmi.mcgs_stu_bridge import _approved_edges
         rows = [self.status, self.old]
-        with self.assertRaisesRegex(ValueError, "未覆盖"):
-            self.snapshot(rows, xml={})
-        self.snapshot(rows, xml={}, retiring=[(self.old["tag_name"], "旧温度", 11, 2, 2)])
-        with self.assertRaisesRegex(ValueError, "未覆盖"):
-            self.snapshot(rows, xml={}, retiring=[(self.old["tag_name"], "旧温度", 12, 2, 2)])
+        channels, *_ = self.snapshot(rows, xml={})
+        edge = self.old["tag_name"], "旧温度", 11, 2, 2
+        self.assertEqual(_approved_edges(channels, [edge]), {edge})
+        self.assertFalse(_approved_edges(channels, [(self.old["tag_name"], "旧温度", 12, 2, 2)]))
+        self.assertEqual(self.snapshot(rows, xml={}, retiring=[edge])[0], channels)
+
+    def test_status_name_independent_from_device_and_optional_binding(self):
+        for alias in ("非系统", ""):
+            status = dict(self.status, tag_name="另一个槽名", var_name=alias, var_type=2)
+            channels, variables, protected = self.snapshot([status, self.old])
+            self.assertEqual([ch.hmi_var_id for ch in channels], [11])
+            self.assertEqual(alias in variables, bool(alias))
+            self.assertEqual(protected[-2], status)
 
     def test_reject_invalid_status_duplicate_or_unproven_channel_indices(self):
         for rows in ([self.status, self.old, dict(self.new, ch_index=17)],
                      [self.status, dict(self.old, vector_index=0)],
                      [self.status, dict(self.old, ch_index=-1)],
                      [self.status, dict(self.old, ch_index=True)],
-                     [dict(self.status, tag_name="Application.GVL.Hidden"), self.old],
-                     [dict(self.status, ch_index=4), self.old],
-                     [dict(self.status, var_name="非系统"), self.old]):
+                     [dict(self.status, var_type=3), self.old],
+                     [dict(self.status, ch_index=-3), self.old],
+                     [self.status, dict(self.old, ch_index=-2)]):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 self.snapshot(rows)

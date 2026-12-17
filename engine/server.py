@@ -1,12 +1,14 @@
 """Local tray IPC. Threaded HTTP, no third-party runtime and no network binding option."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import ntpath
 import re
-import stat
+import os
+import socket
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -19,7 +21,7 @@ from engine.ir.models import BindingConfig, HMI_PLATFORMS, PLC_PLATFORMS, encode
 
 DEFAULT_DB = Path(__file__).resolve().parent / "state" / "registry.sqlite3"
 DEFAULT_PORT = 18765
-_LOCAL_PLC_KEYS = {"ifa_tool", "ifa_tool_path", "ifa_addr", "tool", "tool_path", "collector_path", "skill_root"}
+_LOCAL_PLC_KEYS = {"tool", "tool_path", "collector_path", "skill_root"}
 
 
 def _check_keys(body, *allowed):
@@ -37,37 +39,46 @@ def _ipc_local_path(source):
         raise ValueError("数据源须为非空本机路径")
     raw = source.replace("/", "\\")
     drive, tail = ntpath.splitdrive(raw)
-    if (raw.startswith("\\\\") or not tail.strip("\\") or ":" in tail or "\0" in raw
-            or ".." in raw.split("\\") or ntpath.isreserved(raw) or drive and not tail.startswith("\\")):
-        raise ValueError("HTTP 仅支持本机常规文件路径")
-    path = Path(source).expanduser().absolute()
-    for part in (*reversed(path.parents), path):
-        try:
-            info = part.lstat()
-        except FileNotFoundError:
-            break
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError("HTTP 工程路径不得含符号链接、目录联接或重解析点")
+    if (raw.startswith("\\\\.\\") or ":" in tail or "\0" in raw
+            or any(re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", part, re.I)
+                   for part in tail.split("\\"))):
+        raise ValueError("请选择常规文件路径，禁止设备路径及备用数据流")
+    return Path(source).expanduser().resolve()
+
+
+def _ipc_filters(filters):
+    if any(_local_plc_key(k) for k in filters):
+        raise ValueError("HTTP 不可替换引擎的采集器或桥接程序")
+    for key in ("ifa_tool", "ifa_tool_path"):
+        if filters.get(key):
+            tool = _ipc_local_path(filters[key])
+            if tool.name.casefold() != "ifa接口工具.exe" or not tool.is_file():
+                raise ValueError("请指定已安装的 iFA 接口工具")
 
 
 def _ipc_binding(binding, *, stored=False):
     if not stored:
-        if binding.hmi_options.keys() - {"naming_rules", "device_row"}:
+        if binding.hmi_options.keys() - {"naming_rules", "device_row", "full_path"}:
             raise ValueError("HTTP 不可指定本机 HMI 连接、工具路径或符号缓存")
-        if any(_local_plc_key(key) for key in binding.plc_filter):
-            raise ValueError("HTTP 不可指定本机 PLC 工具路径或接口地址")
-    if binding.plc_platform == "inovance_ifa" and binding.plc_filter.get("ifa_mode", "offline") != "offline":
-        raise ValueError("iFA OpenApi 仅允许通过本机 CLI 配置")
+        _ipc_filters(binding.plc_filter)
     _ipc_local_path(binding.hmi_project_path)
-    _ipc_local_path(binding.plc_project_path)
+    if binding.plc_platform != "inovance_ifa" or binding.plc_filter.get("ifa_mode") != "openapi":
+        _ipc_local_path(binding.plc_project_path)
     if "raw_root" in binding.plc_filter:
         _ipc_local_path(binding.plc_filter["raw_root"])
 
 
 def _public_binding(binding):
     filters = {k: v for k, v in binding.plc_filter.items() if not _local_plc_key(k) and k != "raw_root"}
-    public = {k: v for k, v in binding.hmi_options.items() if k in ("naming_rules", "device_row")}
-    return dict(binding.to_dict(), hmi_options=public, plc_filter=filters, **evidence(binding))
+    public = {k: v for k, v in binding.hmi_options.items() if k in ("naming_rules", "device_row", "full_path")}
+    try:
+        capabilities = evidence(binding)
+    except ValueError as exc:
+        # Keep legacy configurations visible so users can correct their mode.
+        fields = dict(hmi_mode=binding.hmi_mode, execution_mode="read_only", real_write_supported=False,
+                      native_compile_verified=False)
+        capabilities = dict(fields, receipt=dict(fields, warning=str(exc)))
+    return dict(binding.to_dict(), hmi_options=public, plc_filter=filters, **capabilities)
 
 
 def _public_result(result):
@@ -82,6 +93,8 @@ def _public_result(result):
 
 def _alias_rows(body):
     # AliasLockTableIO also accepts local file names. IPC accepts inline data only.
+    if len(body) == 1 and "csv" in body and isinstance(body["csv"], (str, bytes)):
+        return body["csv"] if isinstance(body["csv"], bytes) else body["csv"].encode("utf-8")
     _check_keys(body, "aliases", "rows")
     if len(body) != 1:
         raise ValueError("请提供 aliases 或 rows 数组")
@@ -96,26 +109,25 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
     path = parsed.path.rstrip("/")
     if path == "/api/drivers" and method == "GET":
         _check_keys(body)
-        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
-        _check_keys(query, "plc_platform", "hmi_platform", "hmi_driver", "hmi_mode")
-        if any(len(values) != 1 or (not values[0].strip() and key != "hmi_mode") for key, values in query.items()):
-            raise ValueError("驱动查询参数必须非空且不能重复")
+        query = {k: vs for k, vs in parse_qs(parsed.query).items()
+                 if k in {"plc_platform", "hmi_platform", "hmi_driver", "hmi_mode"}}
         from engine.adapters.hmi import driver_registry
-        return driver_registry.driver_catalog(**{key: values[0] for key, values in query.items()})
+        return driver_registry.driver_catalog(**{key: values[-1] for key, values in query.items()})
     if path == "/api/plc/inspect-cpus" and method == "POST":
         _check_keys(body, "plc_project_path", "plc_platform", "allow_headless_open", "plc_filter")
         if parsed.query:
             raise ValueError("CPU 探测仅接受 JSON 请求体参数")
         project, platform = body.get("plc_project_path"), body.get("plc_platform", "tia_portal")
-        _ipc_local_path(project)
         if platform not in PLC_PLATFORMS:
             raise ValueError("未知的 PLC 平台")
         filters = body.get("plc_filter", {})
         if not isinstance(filters, dict):
             raise ValueError("plc_filter 必须为对象")
-        if (any(_local_plc_key(key) or key.casefold().replace("-", "_") == "raw_root" for key in filters)
-                or filters.get("ifa_mode", "offline") != "offline"):
-            raise ValueError("探测不允许指定本机工具、回放目录或在线接口")
+        _ipc_filters(filters)
+        if platform != "inovance_ifa" or filters.get("ifa_mode") != "openapi":
+            _ipc_local_path(project)
+        if "raw_root" in filters:
+            _ipc_local_path(filters["raw_root"])
         from engine.adapters.plc.cpu_inspection import inspect_plc_cpus
         return inspect_plc_cpus(project, plc_platform=platform, plc_filter=filters,
                                 allow_headless_open=body.get("allow_headless_open", False),
@@ -162,11 +174,11 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
                 # A desktop round trip omits secret settings. Do not silently
                 # redirect a CLI-supplied connection or reuse another PLC export.
                 _ipc_binding(previous, stored=True)
-                if (previous.hmi_platform, previous.hmi_project_path) == (
-                        binding.hmi_platform, str(Path(binding.hmi_project_path).absolute())):
-                    private = {k: v for k, v in previous.hmi_options.items() if k not in ("device_row", "naming_rules")}
+                if (previous.hmi_platform, _ipc_local_path(previous.hmi_project_path)) == (
+                        binding.hmi_platform, _ipc_local_path(binding.hmi_project_path)):
+                    private = {k: v for k, v in previous.hmi_options.items() if k not in ("device_row", "naming_rules", "full_path")}
                     binding.hmi_options.update(private)
-                if (previous.plc_platform, previous.plc_project_path) == (binding.plc_platform, binding.plc_project_path):
+                if (previous.plc_platform, previous.plc_project_path and _ipc_local_path(previous.plc_project_path)) == (binding.plc_platform, binding.plc_project_path and _ipc_local_path(binding.plc_project_path)):
                     for key, value in previous.plc_filter.items():
                         if _local_plc_key(key) or key == "raw_root":
                             binding.plc_filter.setdefault(key, value)
@@ -177,7 +189,7 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
         binding = db.get_binding(bid)
         if method == "POST" and parts[4:] != ["watch", "stop"]:
             _ipc_binding(binding, stored=True)
-        if body.keys() & {"published_copy", "hmi_options", "hmi_project_path", "plc_project_path"}:
+        if body.keys() & {"hmi_options", "hmi_project_path", "plc_project_path"}:
             raise ValueError("HTTP 不可覆盖真实绑定的路径或本机参数")
         match method, parts[4:]:
             case "DELETE", []:
@@ -226,8 +238,10 @@ def dispatch(engine: Orchestrator, method: str, target: str, body: dict):
             case "GET", ["backups"]:
                 return dict(backups=db.list_backups(bid))
             case "POST", ["rollback", backup_id]:
-                _check_keys(body)
-                return _public_result(engine.rollback(bid, backup_id))
+                _check_keys(body, "published_copy", "force")
+                if body.get("published_copy") is not None:
+                    _ipc_local_path(body["published_copy"])
+                return _public_result(engine.rollback(bid, backup_id, **body))
             case "POST", ["watch", action] if action in ("start", "stop"):
                 (engine.start_watch if action == "start" else engine.stop_watch)(bid)
                 return dict(binding_id=bid, watching=bid in engine.active_watchers)
@@ -255,26 +269,53 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _body(self):
-        if self.headers.get("Transfer-Encoding"):
-            raise ValueError("IPC 请求需指定 Content-Length")
-        length = int(self.headers.get("Content-Length", "0"))
-        if not 0 <= length <= 8 * 1024 * 1024:
-            raise ValueError("请求体长度无效")
-        if not length:
+        limit = int(os.environ.get("PLCMCGSSYNC_MAX_BODY", 128 * 1024 * 1024))
+        enc = self.headers.get_all("Transfer-Encoding", [])
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) > 1 or (enc and (lengths or len(enc) != 1 or enc[0].lower() != "chunked")):
+            raise ValueError("请求体分帧冲突")
+        if enc:
+            raw = bytearray()
+            while True:
+                line = self.rfile.readline(8193)
+                size = line.split(b";", 1)[0].strip()
+                if not line.endswith(b"\r\n") or not re.fullmatch(b"[0-9a-fA-F]+", size):
+                    raise ValueError("无效分块长度")
+                n = int(size, 16)
+                if n + len(raw) > limit:
+                    raise ValueError("请求体过大")
+                if not n:
+                    from http.client import parse_headers
+                    parse_headers(self.rfile)
+                    break
+                data = self.rfile.read(n)
+                if len(data) != n or self.rfile.read(2) != b"\r\n":
+                    raise ValueError("请求分块不完整")
+                raw.extend(data)
+        else:
+            length = int(lengths[0]) if lengths else 0
+            if not 0 <= length <= limit:
+                raise ValueError("请求体长度无效")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("请求体不完整")
+        if not raw:
             return {}
+        if self.headers.get_content_type() in ("text/csv", "application/csv", "text/tab-separated-values"):
+            if urlsplit(self.path).path.rstrip("/").endswith(("/aliases/preview", "/aliases/apply")):
+                return {"csv": bytes(raw)}
         if self.headers.get_content_type() != "application/json":
-            raise ValueError("请求体必须为 application/json")
-        raw = self.rfile.read(length)
+            raise ValueError("请求体必须为 application/json 或别名 CSV")
         value = json.loads(raw.decode("utf-8-sig"))
         if not isinstance(value, dict):
             raise ValueError("JSON 顶层须为对象")
         return value
 
     def _route(self):
-        hosts = {"127.0.0.1", "localhost"}
+        hosts = {"127.0.0.1", "localhost", "[::1]"}
         hosts |= {f"{h}:{self.server.server_port}" for h in hosts}
-        origin = self.headers.get("Origin")
-        if self.headers.get("Host", "") not in hosts or (origin and origin not in {"http://" + h for h in hosts}):
+        origin = self.headers.get("Origin", "").casefold()
+        if self.headers.get("Host", "").casefold() not in hosts or (origin and origin not in {"http://" + h for h in hosts}):
             self._reply(403, dict(ok=False, error="仅允许本机调用"))
             return
         try:
@@ -307,8 +348,13 @@ class EngineServer(ThreadingHTTPServer):
     daemon_threads = False
     allow_reuse_address = False
 
-    def __init__(self, db_path=DEFAULT_DB, port=DEFAULT_PORT, *, allow_real_bindings=(), **engine_options):
-        super().__init__(("127.0.0.1", port), Handler)
+    def __init__(self, db_path=DEFAULT_DB, port=DEFAULT_PORT, *, host="127.0.0.1", allow_real_bindings=(), **engine_options):
+        host = host.casefold().strip("[]")
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("引擎仅允许监听本机回环地址")
+        if host == "::1":
+            self.address_family = socket.AF_INET6
+        super().__init__((host, port), Handler)
         db = None
         try:
             # Enforce this inside the engine too, including resumed watches
@@ -334,10 +380,53 @@ class EngineServer(ThreadingHTTPServer):
             self.engine.db.close()
 
 
+@contextmanager
+def _stop_event(server):
+    """One process-local shutdown signal for script and desktop launches."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    import threading
+
+    api = ct.WinDLL("kernel32", use_last_error=True)
+    api.CreateEventW.argtypes = (ct.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR)
+    api.CreateEventW.restype = wt.HANDLE
+    api.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
+    api.WaitForSingleObject.restype = wt.DWORD
+    api.CloseHandle.argtypes = (wt.HANDLE,)
+    handle = api.CreateEventW(None, False, False, rf"Local\PlcMcgsSync.Stop.{os.getpid()}")
+    if not handle:
+        logging.warning("无法注册协作退出事件，%s", ct.WinError(ct.get_last_error()))
+        yield
+        return
+    finished = threading.Event()
+
+    def watch():
+        while not finished.is_set():
+            status = api.WaitForSingleObject(handle, 250)
+            if status == 0:
+                server.shutdown()
+                return
+            if status != 258:  # WAIT_TIMEOUT
+                logging.warning("等待退出事件失败，%s", ct.WinError(ct.get_last_error()))
+                return
+
+    waiter = threading.Thread(target=watch, daemon=True, name="engine-stop")
+    waiter.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        waiter.join()
+        api.CloseHandle(handle)
+
+
 def serve(db_path=DEFAULT_DB, port=DEFAULT_PORT, **options):
     logging.basicConfig(level=logging.WARNING)
     logging.getLogger("engine.core.sync_trace").setLevel(logging.INFO)
-    with EngineServer(db_path, port, **options) as server:
+    with EngineServer(db_path, port, **options) as server, _stop_event(server):
         print(encode(dict(ok=True, service="PlcMcgsSync.Engine", port=server.server_port)), flush=True)
         server.serve_forever()
 

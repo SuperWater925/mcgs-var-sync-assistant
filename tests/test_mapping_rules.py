@@ -1,8 +1,10 @@
-"""Track L. The database and all exchange files in this suite live in memory."""
+"""Synthetic mapping and alias checks with in-memory or temporary SQLite ledgers."""
+from contextlib import closing
 from dataclasses import replace
 import json
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -67,8 +69,8 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(first, list(reversed(second)))
         self.assertEqual(first[0].hmi_var_name, "Temp")
         self.assertRegex(first[1].hmi_var_name, r"^TEMP_[a-f0-9]{10}$")
-        self.assertRegex(first[2].hmi_var_name, r"_[a-f0-9]{10}$")
-        self.assertTrue(all(len(t.hmi_var_name.encode("utf-16-le")) <= 62 for t in first))
+        self.assertEqual(first[2].hmi_var_name, tags[2].symbolic_path)
+        self.assertTrue(all(len(t.hmi_var_name.encode("utf-16-le")) <= 512 for t in first))
 
     def test_locked_names_reserved_before_unlocked_and_out_of_scope(self):
         baseline = [point("DB.B", hmi_var_name="custom", alias_locked=True),
@@ -84,28 +86,29 @@ class NamingTests(unittest.TestCase):
 
     def test_locks_or_invalid_keys_never_silently_overwritten(self):
         for tags in ([point("a", alias_locked=True)],
-                     [point("a", alias_locked=True, hmi_var_name="X"), point("b", alias_locked=True, hmi_var_name="x")],
                      [point("a"), point("A")]):
             with self.subTest(tags=tags), self.assertRaises(ValueError):
                 apply_naming_rules(tags)
 
-    def test_overlapping_repeats_and_nested_branches_rejected(self):
-        for pattern in (r".*.*X", r"(a+)(a+)b", r"a*b*c*d*e*", r"(xy|xyz)+$"):
-            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
-                TagFilterRuleSet(include_regex=[pattern])
-            with self.assertRaises(ValueError):
-                NamingRuleSet([regex(pattern, "")])
+    def test_regex_groups_lookahead_and_repetition(self):
+        for pattern in (r".*.*X", r"(a+)(a+)b", r"a*b*c*d*e*", r"(xy|xyz)+$",
+                        r"^(\w+)\.(\w+)\.(\w+)$", r"[A-Za-z]+\d+", r"^(?!Temp_)", r"(\w+\.)+end"):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(TagFilterRuleSet(include_regex=[pattern]).include_regex)
+                self.assertEqual(NamingRuleSet([{**regex(pattern, ""), "comment": "label"}]).steps[0]["pattern"],
+                                 pattern)
+        self.assertEqual(len(TagFilterRuleSet(include_prefixes=[str(n) for n in range(1000)]).include_prefixes), 1000)
 
-    def test_immutable_alias_cannot_steal_another_channel(self):
+    def test_deliberate_shared_aliases_keep_channel_identity(self):
         locked = point("DB.Name", hmi_var_name="Custom", alias_locked=True)
-        with self.assertRaises(ValueError):
-            apply_naming_rules([locked], reserved=["CUSTOM"])
-        with self.assertRaises(ValueError):
-            apply_naming_rules([locked], existing=[point("Other", hmi_var_name="custom")])
+        self.assertEqual(apply_naming_rules([locked], reserved=["CUSTOM"])[0], locked)
+        other = point("Other", hmi_var_name="custom", alias_locked=True)
+        self.assertEqual(apply_naming_rules([locked], existing=[other]), [locked])
+        self.assertEqual(apply_naming_rules([locked, other]), [locked, other])
 
     def test_invalid_regex_and_backreferences_fail_at_configuration(self):
         for step in [regex("[", ""), regex("abc", r"\2"), regex("x", r"\g<missing>"),
-                     regex("(x+)+$", ""), regex("(a|aa)*b", ""), prefix("", "x")]:
+                     regex("(x+)+$", ""), regex("(a|aa)*b", ""), regex(r"(\w+ ?)+$", ""), prefix("", "x")]:
             with self.subTest(step=step), self.assertRaises(ValueError):
                 NamingRuleSet([step])
         with self.assertRaises(ValueError):
@@ -155,17 +158,17 @@ class NamingTests(unittest.TestCase):
         self.assertTrue(all(not i.new_tag.hmi_var_name for i in custom.items))
         self.assertIn("GY_温度", [i.hmi_var_name for i in custom.items])
 
-    def test_named_addition_lock_conflict_is_not_silently_reallocated(self):
+    def test_shared_addition_keeps_explicit_alias(self):
         locked = point("Pressure", alias_locked=True, hmi_var_name="现场锁定")
         free, = build_plan([], [locked]).items
         self.assertEqual((free.hmi_var_name, free.alias_locked), ("现场锁定", True))
         conflict, = build_plan([], [locked], [HmiChannelSnapshot(hmi_var_name="现场锁定")]).items
         self.assertEqual((conflict.execution_tier, conflict.cleanup_mode, conflict.hmi_var_name),
-                         ("require_confirm", "name_conflict", ""))
+                         ("require_confirm", "", "现场锁定"))
         dup = point("Pressure2", alias_locked=True, hmi_var_name="现场锁定")
         pair = build_plan([], [locked, dup])
-        self.assertEqual(pair.summary["auto_apply_count"], 0)
-        self.assertTrue(all(i.cleanup_mode == "name_conflict" for i in pair.items))
+        self.assertGreater(pair.summary["require_confirm_count"], 0)
+        self.assertTrue(all(i.hmi_var_name == "现场锁定" and not i.cleanup_mode for i in pair.items))
 
 
 class FilterTests(unittest.TestCase):
@@ -220,10 +223,22 @@ class FilterTests(unittest.TestCase):
         plan = build_plan(old, selection.diff_tags)
         self.assertEqual(plan.summary["by_action"], {"CONFLICT_HMI_DRIFT": 1, "UPDATE_ACCESS": 1})
         self.assertEqual(plan.summary["auto_apply_count"], 0)
+        observed = [HmiChannelSnapshot(canonical_key=t.canonical_key, symbolic_path=t.symbolic_path,
+                                       hmi_var_name=t.symbolic_path, hmi_var_id=i, mcgs_kind=2,
+                                       canonical_type="Float32", access="RW") for i, t in enumerate(old, 1)]
+        verified = build_plan(old, selection.diff_tags, observed)
+        auto, = [i for i in verified.items if i.execution_tier == "auto_apply"]
+        self.assertEqual((auto.action, auto.symbolic_path), (DiffAction.UPDATE_ACCESS, "B"))
+
+    def test_blank_filters_do_not_accidentally_hide_everything(self):
+        rules = TagFilterRuleSet(include_regex=[""], exclude_regex=[" "], include_containers="",
+                                 canonical_types=["", "Float32"])
+        self.assertEqual(filter_tags([point("Line-A.Temp")], rules).kept, [point("Line-A.Temp")])
+        self.assertEqual(rules.canonical_types, ["Float32"])
 
     def test_invalid_filters(self):
         for kwargs in [dict(mcgs_kinds=[True]), dict(mcgs_kinds=[4]), dict(access=["no"]),
-                       dict(include_regex=[""]), dict(ignore_case="false")]:
+                       dict(include_regex=[None]), dict(ignore_case="false")]:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 TagFilterRuleSet(**kwargs)
 
@@ -376,8 +391,6 @@ class AliasTableTests(unittest.TestCase):
 
     def test_conflict_against_untouched_row_and_duplicate_input(self):
         for rows, reason in [
-            ([row(self.tags[0], "POWER")], "duplicate_alias"),
-            ([row(self.tags[0], "Name"), row(self.tags[1], "NAME")], "duplicate_alias"),
             ([row(self.tags[0], "A"), row(self.tags[0], "B") | {"canonical_key": "TIA::DB.TEMP"}], "duplicate_key"),
             ([row(self.tags[0], "A") | {"symbolic_path": "Other"}], "path_mismatch"),
         ]:
@@ -388,18 +401,165 @@ class AliasTableTests(unittest.TestCase):
                     self.io.apply(self.db, "screen", preview)
         self.assertEqual(self.db.list_mappings("screen"), self.tags)
 
-    def test_unknown_keys_block_entire_batch(self):
-        plan = self.io.preview([row(self.tags[1], "OK"), row(point("Missing"), "New")], self.tags, binding_id="screen")
-        self.assertEqual(plan.unknown_keys, ["tia::Missing"])
-        self.assertEqual(len(plan.updates), 1)
-        self.assertFalse(plan.ok)
-        with self.assertRaises(ValueError):
-            self.io.apply(self.db, "screen", plan)
-        self.assertEqual(self.db.list_mappings("screen"), self.tags)
+    def test_new_alias_is_stored_without_inventing_synced_object(self):
+        new = point("Missing")
+        plan = self.io.preview([row(self.tags[1], "OK"), row(new, "New")], self.tags, binding_id="screen")
+        self.assertTrue(plan.ok)
+        self.assertEqual(len(plan.updates), 2)
+        self.assertEqual(self.io.apply(self.db, "screen", plan), 2)
+        after = self.db.list_mappings("screen")
+        self.assertEqual([t.canonical_key for t in after], [t.canonical_key for t in self.tags])
+        self.assertEqual(after[1].hmi_var_name, "OK")
+        exported = json.loads(self.io.export_json(after))
+        self.assertEqual(exported[-1]["canonical_key"], new.canonical_key)
+        self.assertEqual(exported[-1]["hmi_var_name"], "New")
+        binding = self.db.get_binding("screen")
+        item, = build_plan([], [new], binding=binding).items
+        self.assertTrue(item.alias_locked and item.new_tag.alias_locked)
+        self.assertEqual(item.new_tag.content_hash, new.content_hash)
+        self.assertEqual(item.hmi_var_name, "New")
+        self.db.save_mappings("screen", [replace(item.new_tag, hmi_var_id=8)])
+        self.assertNotIn("pending_aliases", self.db.get_binding("screen").hmi_options)
+        self.assertEqual(len(json.loads(self.io.export_json(self.db.list_mappings("screen")))), 4)
+
+    def test_pending_alias_atomic_refresh_and_stale_form(self):
+        self.db.set_alias("screen", "tia::Extra", "München")
+        rows = self.db.list_mappings("screen")
+        form = self.db.get_binding("screen")
+        self.assertEqual(len(rows), 3)
+        unchanged = self.io.preview_csv(self.io.export_csv(rows), rows, binding_id="screen")
+        self.assertEqual(len(unchanged.unchanged), 4)
+        self.assertEqual(self.io.apply(self.db, "screen", unchanged), 0)
+        stale = self.io.preview([row(self.tags[0], "B")], rows, binding_id="screen")
+        self.db.set_alias("screen", "TIA::extra", "Δοκιμή")
+        self.db.save_binding(form)
+        self.assertEqual(self.db.pending_aliases("screen")["tia::extra"]["hmi_var_name"], "Δοκιμή")
+        with self.assertRaisesRegex(ValueError, "台账已变化"):
+            self.io.apply(self.db, "screen", stale)
+        self.assertEqual(self.db.list_mappings("screen")[0], self.tags[0])
+        self.db.save_mappings("screen", [point("Extra", hmi_var_name="Δοκιμή", hmi_var_id=2)])
+        tag = self.db.list_mappings("screen")[-1]
+        self.assertTrue(tag.alias_locked)
+        self.assertEqual((tag.hmi_var_name, tag.hmi_var_id), ("Δοκιμή", 2))
+        self.assertFalse(self.db.pending_aliases("screen"))
+        self.assertNotIn("pending_aliases", self.db.save_binding(form).hmi_options)
+
+    def test_reopen_keeps_pending_names_across_partial_commits_and_restore(self):
+        tags = [point("DB.A"), point("DB.B")]
+        bid = "工位.2"
+        with TemporaryDirectory() as td:
+            path = Path(td) / "ledger.sqlite"
+            with closing(RegistryDB(path)) as db:
+                db.save_binding(BindingConfig(binding_id=bid, hmi_device="Dev2", plc_cpu="A.1"))
+                preview = self.io.preview([row(t, "共同温度") for t in tags],
+                                          db.list_mappings(bid), binding_id=bid)
+                self.assertEqual(self.io.apply(db, bid, preview), 2)
+            with closing(RegistryDB(path)) as db:
+                first, = db.list_bindings()
+                self.assertEqual(set(first.hmi_options["pending_aliases"]), {t.normalized_key for t in tags})
+                self.assertFalse(db.list_mappings(bid))
+                committed = replace(tags[0], hmi_var_name="共同温度", hmi_var_id=3)
+                db.save_mappings(bid, [committed])
+                self.assertTrue(db.list_mappings(bid)[0].alias_locked)
+            with closing(RegistryDB(path)) as db:
+                rows = db.list_mappings(bid)
+                self.assertEqual(list(rows.pending_aliases), [tags[1].normalized_key])
+                self.assertEqual(len(rows), 1)
+                partial = build_plan([], tags[1:], defer_naming=True)
+                addition, = name_plan_additions(partial, {}, existing=rows, preserve_source=True).items
+                self.assertEqual((addition.hmi_var_name, addition.execution_tier), ("共同温度", "require_confirm"))
+                self.assertTrue(addition.new_tag.alias_locked)
+                prior = replace(tags[1], hmi_var_name="备份内旧名", hmi_var_id=4)
+                db.save_mappings(bid, [rows[0], prior], replace_all=True)
+            with closing(RegistryDB(path)) as db:
+                rows = db.list_mappings(bid)
+                self.assertEqual(rows[1], prior)
+                self.assertEqual(list(rows.pending_aliases), [tags[1].normalized_key])
+                exported = json.loads(self.io.export_json(rows))
+                self.assertEqual([r["hmi_var_name"] for r in exported], ["共同温度", "共同温度"])
+                self.assertEqual(len(self.io.preview(exported, rows).unchanged), 2)
+                edit = self.io.preview([row(tags[1], "其他")], rows, binding_id=bid)
+                with closing(RegistryDB(path)) as concurrent:
+                    concurrent.save_mappings(bid, [replace(prior, hmi_var_name="临时名")])
+                with self.assertRaisesRegex(ValueError, "台账已变化"):
+                    self.io.apply(db, bid, edit)
+                db.save_mappings(bid, [replace(tags[1], hmi_var_name="共同温度", hmi_var_id=3)])
+            with closing(RegistryDB(path)) as db:
+                self.assertNotIn("pending_aliases", db.get_binding(bid).hmi_options)
+                aliases = db.list_mappings(bid)
+                self.assertEqual({t.normalized_key for t in aliases}, {t.normalized_key for t in tags})
+                self.assertEqual([(t.hmi_var_id, t.hmi_var_name, t.alias_locked) for t in aliases],
+                                 [(3, "共同温度", True)] * 2)
+            with closing(sqlite3.connect(path)) as raw:
+                self.assertEqual(raw.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertFalse(raw.execute("SELECT 1 FROM pending_aliases").fetchall())
+
+    def test_pending_alias_edit_does_not_silently_relabel_a_restored_channel(self):
+        tag = point("Loop")
+        self.db.set_alias("screen", tag.canonical_key, "待选名")
+        restored = replace(tag, hmi_var_name="原名", hmi_var_id=6)
+        self.db.save_mappings("screen", [restored])
+        self.db.set_alias("screen", tag.canonical_key, "目标", locked=False)
+        rows = self.db.list_mappings("screen")
+        self.assertEqual(rows[-1], restored)
+        self.assertEqual(rows.pending_aliases[tag.normalized_key]["hmi_var_name"], "目标")
+        self.db.set_alias("screen", tag.canonical_key, "原名")
+        rows = self.db.list_mappings("screen")
+        self.assertFalse(rows.pending_aliases)
+        self.assertEqual(rows[-1], replace(restored, alias_locked=True))
+
+    def test_future_aliases_are_hmi_specific_during_routing(self):
+        tag = point("DB.New")
+        self.db.set_alias("screen", tag.canonical_key, "本地_新变量")
+        router = MultiHmiRouter([HmiRouteRule("screen"), HmiRouteRule("second")])
+        targets = router.route([tag], existing_by_hmi={"screen": self.db.list_mappings("screen")})
+        first, = targets.by_hmi["screen"]
+        second, = targets.by_hmi["second"]
+        self.assertEqual((first.hmi_var_name, first.alias_locked), ("本地_新变量", True))
+        self.assertEqual((second.hmi_var_name, second.alias_locked), ("DB_New", False))
+        self.assertEqual(first.content_hash, second.content_hash)
+
+    def test_pending_aliases_rollback_and_cascade(self):
+        raw = ('[{"canonical_key":"tia::Loop","hmi_var_name":"@通信状态",'
+               '"symbolic_path":"Loop","metadata":{}}]').encode("utf-16")
+        plan = self.io.preview_csv(raw, self.tags, binding_id="screen")
+        self.assertTrue(plan.ok, plan.errors)
+        with self.assertRaisesRegex(RuntimeError, "cancel"):
+            with self.db.transaction():
+                self.io.apply(self.db, "screen", plan)
+                raise RuntimeError("cancel")
+        self.assertFalse(self.db.pending_aliases("screen"))
+        self.io.apply(self.db, "screen", plan)
+        self.assertEqual(self.db.pending_aliases("screen")["tia::loop"]["symbolic_path"], "Loop")
+        self.db.delete_binding("screen")
+        self.assertFalse(self.db.pending_aliases("screen"))
+
+    def test_shared_names_and_spreadsheet_import(self):
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be", "utf-8-sig", "gb18030"):
+            for delimiter in (";", "\t", ","):
+                with self.subTest(encoding=encoding, delimiter=delimiter):
+                    lines = [delimiter.join(["canonical_key", "备注列", "hmi_var_name", "排序"]),
+                             delimiter.join(["tia::DB.Temp", "中文", "POWER", "2"]),
+                             delimiter.join(["tia::New", "新", "POWER", "3"])]
+                    plan = self.io.preview_csv("\r\n".join(lines).encode(encoding), self.tags, binding_id="screen")
+                    self.assertTrue(plan.ok, plan.errors)
+                    self.assertEqual([u["alias_locked"] for u in plan.updates], [True, True])
+        self.assertEqual(self.io.apply(self.db, "screen", plan), 2)
+        updated = self.db.list_mappings("screen")
+        self.assertEqual(updated[0].hmi_var_name.casefold(), updated[1].hmi_var_name.casefold())
+        self.assertEqual(updated[0].hmi_var_id, 11)
+        self.assertEqual(updated[1].hmi_var_id, 12)
+        self.assertFalse(self.io.preview([row(self.tags[0], "$clock")], updated).ok)
+
+    def test_optional_lock_omitted_or_blank_cells_and_unknown_columns(self):
+        plan = self.io.preview_csv("规范键;变量别名;锁定;备注;描述;格式;格式\nA;x\nB;y;;1;2\nC;z;否", self.tags)
+        self.assertTrue(plan.ok, plan.errors)
+        self.assertEqual([(r["hmi_var_name"], r["alias_locked"]) for r in plan.updates],
+                         [("x", True), ("y", True), ("z", False)])
 
     def test_invalid_files_produce_preview_errors(self):
         for content in ["", "canonical_key,hmi_var_name,别名,锁定\nx,alias,a,yes\n",
-                        "规范键,变量别名,锁定\nA,x\n", "Key,Name\nfoo,x\n"]:
+                        "规范键,变量别名,锁定\nA\n", "Key,Name\nfoo,x\n"]:
             self.assertFalse(self.io.preview_csv(content, self.tags).ok)
         for content in ['{}', '{', '[{"canonical_key":"x","canonical_key":"y"}]', '[1]']:
             self.assertFalse(self.io.preview_json(content, self.tags).ok)

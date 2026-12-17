@@ -16,6 +16,7 @@ from engine.bridge_paths import bridge_root, powershell_executable
 from engine.core.errors import user_message
 from engine.core.mapping_rules import apply_naming_rules
 from engine.core.naming import native_driver, native_path, planned_name
+from .stu_bindings import device_candidates, device_selector, root_alias, valid_channel_index, valid_vector_indices
 from engine.ir.models import BindingConfig, CanonicalTagIR, DiffAction, DiffItem, HmiChannelSnapshot, encode
 from .base import Execution, HmiCapabilities, IHmiTargetAdapter
 from .stu_catalog_guard import REFRESH, dirty_modules, require_saved, verify_data_catalog
@@ -44,7 +45,7 @@ def _unavailable(plan, cpu, device, session, *, empty):
     reason = plan.get("apply_unavailable_reason") or ""
     prefix = f"Stu 只读预检未通过，未写入工程。{device}"
     if reason == _NO_KEY:
-        if empty and not plan.get("live_project_key") and plan.get("root_aliases") == {cpu: "PLC"} and cpu:
+        if empty and not plan.get("live_project_key") and root_alias(plan.get("root_aliases"), cpu):
             return StuMissingProjectKey(
                 prefix + f" 尚未初始化 PLC 工程键 {cpu}。请保存并关闭该工程，在自动或离线模式重新扫描并首次同步，"
                 "再打开工程使用在线同步。", plan, session)
@@ -142,9 +143,8 @@ class StuBridge:
         bridge.cache = binding.hmi_options.get("aglink_cache")
         bridge.work_dir = Path(work_dir).resolve() if work_dir else None
         if (not isinstance(bridge.connection, str) or not bridge.connection.strip()
-                or Path(bridge.project).suffix.lower() != ".mcs"
-                or not bridge.device.strip() or bridge.device.startswith("-")):
-            raise ValueError("Stu 需要 connection、.MCS 工程与设备名")
+                or Path(bridge.project).suffix.lower() != ".mcs"):
+            raise ValueError("Stu 需要 connection 和 .MCS 工程")
         if runner is None:
             if not all(Path(p).is_absolute() for p in (bridge.project, bridge.connection)):
                 raise ValueError("Stu 工程及连接必须使用绝对路径")
@@ -163,8 +163,9 @@ class StuBridge:
                     self.CLOSE, self.connection, self.project]
         argv = bridge_command(self.SCRIPT.parent)
         if command == self.SYNC:
+            target = device_selector(self.device, self.binding.hmi_options)
             argv += ["sync-plc-online", "sync", "--driver", self.DRIVER, "--connection", self.connection,
-                     "--project", self.project, "--device", self.device, "--aglink-cache", self.cache,
+                     "--project", self.project, "--device=" + target, "--aglink-cache", self.cache,
                      "--tags-file", str(folder / "tags.json"), "--out-dir", str(folder), "--timeout", "180"]
             if self.policy == "native":
                 argv.extend(["--s7plus-direction-policy", "native"])
@@ -272,7 +273,7 @@ class StuBridge:
         """Only the complete, same-session, read-only 01..04 sequence is conclusive."""
         def load(name):
             path = folder / (name + ".json")
-            if path.is_symlink() or path.resolve() != path:
+            if path.resolve(strict=True).parent != folder.resolve(strict=True):
                 raise ValueError("回执路径不符")
             return json.loads(path.read_text(encoding="utf-8-sig"))
 
@@ -315,7 +316,7 @@ class StuBridge:
                     return None
                 if op == "device-catalog":
                     devices = row.get("devices", [])
-                    matches = [d for d in row.get("devices", []) if d.get("name") == self.device]
+                    matches = device_candidates(row.get("devices", []), self.device, self.binding.hmi_options)
                     device = matches[0] if len(matches) == 1 else None
                     clean = row.get("device_doc_dirty") == 0
                 if op == "data-catalog":
@@ -592,26 +593,28 @@ $code = if ($exited) { $p.ExitCode } else { $null }
                        for key in ("device_count", "total_device_count"))
                 or not all(isinstance(d, dict) for d in devices)):
             raise RuntimeError("Stu 设备目录不完整")
-        matches = [device for device in devices if device.get("name") == self.device]
+        matches = device_candidates(devices, self.device, self.binding.hmi_options)
         if (len(matches) != 1 or matches[0].get("is_tag_device") is not True
-                or not isinstance(matches[0].get("ui_path"), str)
-                or PureWindowsPath(matches[0]["ui_path"]).name.casefold()
-                != "siemens_s7plus_1200_1500_tag.ui"):
+                or not isinstance(matches[0].get("ui_path"), str)):
             raise RuntimeError("Stu S7Plus 设备或驱动不匹配")
         selected = matches[0]
         self._verify_ui(selected["ui_path"], module=selected.get("ui_module"))
+        self.device = selected["name"]
         rows = selected.get("channels")
         if (not isinstance(rows, list) or type(selected.get("channel_count")) is not int
-                or selected["channel_count"] != len(rows)):
+                or selected["channel_count"] != len(rows) or not valid_vector_indices(rows)):
             raise RuntimeError("Stu 通道目录不完整")
         seen, indices = set(), set()
-        for index, row in enumerate(rows):
-            if (not isinstance(row, dict) or not isinstance(row.get("tag_name"), str) or not row["tag_name"]
-                    or row["tag_name"].casefold() in seen or not isinstance(row.get("var_name"), str)
+        for row in rows:
+            if (not isinstance(row, dict) or not isinstance(row.get("tag_name"), str)
+                    or row.get("ch_index") != -2 and (not row["tag_name"] or row["tag_name"].casefold() in seen)
+                    or not isinstance(row.get("var_name"), str)
                     or any(type(row.get(k)) is not int for k in ("vector_index", "ch_index", "rw_dir", "var_type", "data_type"))
-                    or row["vector_index"] != index or row["ch_index"] in indices):
+                    or row["ch_index"] in indices
+                    or not valid_channel_index(row["ch_index"])):
                 raise RuntimeError("Stu 通道身份或顺序不符")
-            seen.add(row["tag_name"].casefold())
+            if row["ch_index"] != -2:
+                seen.add(row["tag_name"].casefold())
             indices.add(row["ch_index"])
 
     def data_catalog(self):
@@ -688,13 +691,15 @@ $code = if ($exited) { $p.ExitCode } else { $null }
                 trace.preimage = (trace.preimage[0], fresh)
                 # The old 03 page signatures belong to the dirty snapshot.
                 trace.prefetched_catalogs = None
-        target = next(d for d in device["devices"] if d["name"] == self.device)
+        target, = device_candidates(device["devices"], self.device, self.binding.hmi_options)
         connection_sha = bytes.fromhex(file_sha(self.connection))
         if self._connection_sha is not None and connection_sha != self._connection_sha:
             raise RuntimeError("Stu 连接已变化，禁止继续当前操作")
         self._connection_sha = connection_sha
         self._pin = dict(
             session=list(self._session), device=self.device, cpu=self.binding.plc_cpu, aliases=aliases,
+            device_options={k: self.binding.hmi_options[k] for k in ("device_row", "full_path")
+                            if k in self.binding.hmi_options},
             devices=digest(device["devices"]), records=digest(data["records"]), count=data["data_count"],
             channel_count=target["channel_count"], project_sha=project_sha256, cache=self.cache,
             cache_sha=file_sha(self.cache), connection=self.connection, connection_sha=connection_sha.hex(),
@@ -717,17 +722,44 @@ $code = if ($exited) { $p.ExitCode } else { $null }
         return self._verified_catalogs[after]
 
     @staticmethod
-    def _check_compile(receipt):
-        if (not isinstance(receipt, dict) or receipt.get("ok", True) is not True
-                or receipt.get("native_compile_verified") is not True
-                or type(receipt.get("errors")) is not int or receipt["errors"] != 0
-                or receipt.get("native_result_may_be_partial") is True):
-            raise RuntimeError("原厂 F4 未验证或存在错误，禁止保存")
+    def _check_compile(receipt, before=None, delta=None):
+        from collections import Counter
+
+        def diagnostics(report):
+            if (not isinstance(report, dict) or report.get("ok", True) is not True
+                    or type(report.get("errors")) is not int or report["errors"] < 0
+                    or report.get("native_result_may_be_partial") is True):
+                raise RuntimeError("原厂 F4 未完整验证，禁止保存")
+            if report["errors"] == 0:
+                if report.get("native_compile_verified") is not True:
+                    raise RuntimeError("原厂 F4 未完整验证，禁止保存")
+                return Counter()
+            rows = report.get("diagnostics")
+            if (not isinstance(rows, list) or (report.get("native_compile_executed") is not True
+                                                and report.get("native_compile_verified") is not True)):
+                raise RuntimeError("未取得原厂 F4 的完整错误明细，禁止保存")
+            result = Counter(json.dumps(row, sort_keys=True) for row in rows
+                             if not isinstance(row, dict) or str(row.get("severity", "")).strip().casefold()
+                             not in ("warning", "info", "警告", "提示", "信息"))
+            if sum(result.values()) != report["errors"]:
+                raise RuntimeError("原厂 F4 错误明细与总数不符，禁止保存")
+            return result
+
+        after = diagnostics(receipt)
+        if before is None:
+            if receipt["errors"]:
+                raise RuntimeError("原厂 F4 存在错误且无原始编译记录，禁止保存")
+            return
+        prior = diagnostics(before)
+        expected = dict(errors_before=before["errors"], errors_after=receipt["errors"], new_errors=0)
+        if (receipt["errors"] > before["errors"] or receipt["errors"] and after - prior
+                or not isinstance(delta, dict)
+                or any(type(delta.get(k)) is not int or delta[k] != v for k, v in expected.items())):
+            raise RuntimeError("原厂 F4 新增错误或前后编译记录不符，禁止保存")
 
     @staticmethod
     def _check_save(receipt, *, data):
-        from .stu_delete_capability import ENGINE_SHA256
-        if receipt.get("engine_sha256") == ENGINE_SHA256:
+        if "channel_obj_ids_verified" in receipt or "ids_reindexed" in receipt:
             from .stu_reindex import verify_save
             verify_save(receipt)
         if (receipt.get("status") != "project_saved" or receipt.get("project_saved") is not True
@@ -764,17 +796,15 @@ $code = if ($exited) { $p.ExitCode } else { $null }
                 or not isinstance(tags, list) or not tags or not isinstance(self.cache, str)
                 or Path(self.cache).suffix.lower() != ".aglink"):
             raise ValueError("Stu 同步需要原厂 aglink_cache 及非空精确选点")
-        selected, names = {}, set()
+        selected = {}
         for item in tags:
             if (not isinstance(item, dict) or item.keys() - {"tag", "var_name", "rw_dir"}
                     or not isinstance(item.get("tag"), str) or not item["tag"].strip() or item["tag"] in selected
                     or "var_name" in item and (not isinstance(item["var_name"], str)
-                                               or not item["var_name"].strip() or item["var_name"].casefold() in names)
-                    or "rw_dir" in item and (type(item["rw_dir"]) is not int or item["rw_dir"] not in (0, 2))):
+                                               or not item["var_name"].strip() or item["var_name"].startswith("$"))
+                    or "rw_dir" in item and (type(item["rw_dir"]) is not int or item["rw_dir"] not in (0, 1, 2))):
                 raise ValueError("Stu 选点名称、方向或唯一性不符")
             selected[item["tag"]] = item
-            if "var_name" in item:
-                names.add(item["var_name"].casefold())
         report = self._call(self.SYNC, driver=self.DRIVER, tags=tags, dry_run=dry_run)
         try:
             self._verified_report = self._check_sync(report, selected, dry_run)
@@ -811,12 +841,8 @@ $code = if ($exited) { $p.ExitCode } else { $null }
                 self._verify_ui(location["image_path"])
         rows = plan.get("channels")
         keys = ("var_name", "rw_dir") if self.policy == "tia" else ("var_name",)
-        if policy.get("expected_cold_open_rw_dir") == 2 and self.policy == "tia" and any(
-                t.get("rw_dir") == 0 for t in selected.values()):
-            raise StuPlanConflict("G2 冷启动会恢复读写方向，无法保持只读方向，请核对权限策略后再同步。")
         if isinstance(rows, list) and any(isinstance(r, dict) and (type(r.get("rw_dir")) is not int
-                or r["rw_dir"] not in (0, 1, 2) or policy.get("expected_cold_open_rw_dir") == 2
-                and r["rw_dir"] != 2) for r in rows):
+                or r["rw_dir"] not in (0, 1, 2)) for r in rows):
             raise RuntimeError("Stu 计划通道读写方向与驱动不符")
         if (not isinstance(rows, list) or len(rows) != len(selected)
                 or not all(isinstance(r, dict) and isinstance(r.get("tag"), str) for r in rows)
@@ -839,7 +865,7 @@ $code = if ($exited) { $p.ExitCode } else { $null }
             raise RuntimeError("Stu 未确认完整内存导入")
         compiled, saved = stages.get("06_compile"), stages.get("07_project_save")
         self._identity(compiled, "compile")
-        self._check_compile(compiled)
+        self._check_compile(compiled, stages.get("04c_compile_before"), stages.get("compile_delta"))
         self._identity(saved, "project-save")
         self._check_save(saved, data=plan.get("planned_variables_created", 1) != 0)
         if any(not isinstance(stages.get(k), dict) or stages[k].get("readback_ok") is not True
@@ -864,15 +890,16 @@ $code = if ($exited) { $p.ExitCode } else { $null }
         if (result.get("read_only") is not True or result.get("write_attempted", False) is not False
                 or not isinstance(record, dict)
                 or any(type(record.get(k)) is not type(v) or record[k] != v for k, v in spec.items())
-                or not isinstance(state, dict) or set(state) != {"target_linker", "first_reference_linker", "status"}
+                or not isinstance(state, dict) or not {"target_linker", "first_reference_linker", "status"} <= state.keys()
                 or not isinstance(state["target_linker"], str)
-                or not (state["target_linker"] == name or state["target_linker"].endswith("." + name))
-                or type(state["status"]) is not int or state["status"] not in (0, 1, 2)
+                or not (state["target_linker"].casefold() == name.casefold()
+                        or state["target_linker"].casefold().endswith("." + name.casefold()))
+                or type(state["status"]) is not int or state["status"] < 0
                 or not isinstance(state["first_reference_linker"], str)
                 or (state["status"] == 0) != (state["first_reference_linker"] == "")
                 or not isinstance(edges, list) or (state["status"] != 0 and not edges)
-                or any(not isinstance(edge, dict) or set(edge) != {"source", "target"}
-                       or not all(isinstance(v, str) and v for v in edge.values()) for edge in edges)):
+                or any(not isinstance(edge, dict) or not all(isinstance(edge.get(k), str) and edge[k]
+                       for k in ("source", "target")) for edge in edges)):
             raise RuntimeError("Stu 引用登记图不完整或目标不符")
         return result
 
@@ -886,15 +913,22 @@ $code = if ($exited) { $p.ExitCode } else { $null }
         state = current["before_reference"]
         edges = current["registered_incoming_edges"]
         consumer = options.get("expected_consumer")
-        expected_edges = [{"source": state["first_reference_linker"], "target": state["target_linker"]}]
-        if (state != options.get("expected_reference")
-                or not (state["status"] == 0 and not edges and consumer is None
-                        or state["status"] == 1 and edges == expected_edges and isinstance(consumer, dict))):
-            raise RuntimeError("引用前像变化或缺少唯一且完整的策略消费者证据，禁止改名")
+        from .stu_delete_proof import under_reference_path
+        expected_edges = options.get("expected_edges")
+        if expected_edges is None:
+            expected_edges = ([{"source": state["first_reference_linker"], "target": state["target_linker"]}]
+                              if state["status"] else [])
+        if (state != options.get("expected_reference") or expected_edges != edges
+                or bool(edges) != bool(state["status"])
+                or bool(edges) != isinstance(consumer, dict)
+                or edges and state["first_reference_linker"] not in {e["source"] for e in edges}
+                or any(not under_reference_path(e["target"], {state["target_linker"].casefold()}) for e in edges)):
+            raise RuntimeError("引用前像变化或缺少完整的登记图与策略消费者证据，禁止改名")
         spec = dict(name=old, native_id=options["var_id"], native_type=options["native_type"],
                     after=name, expected_reference=state)
         if consumer is not None:
-            if (set(consumer) != {"block_id", "block_name", "row_index", "source_sha256_utf16le"}
+            if (not isinstance(consumer, dict)
+                    or not {"block_id", "block_name", "row_index", "source_sha256_utf16le"} <= consumer.keys()
                     or any(type(consumer[k]) is not int or consumer[k] < 0 for k in ("block_id", "row_index"))
                     or not isinstance(consumer["block_name"], str) or not consumer["block_name"].strip()
                     or not isinstance(consumer["source_sha256_utf16le"], str)
@@ -925,27 +959,34 @@ $code = if ($exited) { $p.ExitCode } else { $null }
 
 
 def _add_name(binding: BindingConfig, item: DiffItem, tag: CanonicalTagIR) -> str:
-    """Recompute the exact planned spelling before native ADD."""
+    """Recheck the channel independently of the reviewed alias or naming rule."""
+    from engine.core.naming import alias_error, native_root, reviewed_channel
+
     if item.cleanup_mode == "name_conflict":
         raise ValueError(item.reason or "实时库变量名冲突，请核对 PLC 名称")
     name = item.hmi_var_name
-    if not isinstance(name, str) or not name.strip() or any(ord(c) < 32 for c in name):
-        raise ValueError("实时库变量名为空或含控制字符")
+    if alias_error(name):
+        raise ValueError("实时库变量名为空、受系统保护或含首尾空白或控制字符")
     if type(item.alias_locked) is not bool or item.alias_locked is not tag.alias_locked:
         raise ValueError("新增变量别名锁定状态与 PLC 选点不符")
     if item.alias_locked and name != tag.hmi_var_name:
         raise ValueError("锁定别名与待新增名称不符")
-    rules = binding.hmi_options.get("naming_rules", binding.plc_filter.get("naming_rules"))
-    if native_driver(binding) and not item.alias_locked:
-        root = item.native_channel_path.partition(".")[0] or None
-        if item.native_channel_path and native_path(binding, tag, root) != item.native_channel_path:
-            raise ValueError("实时库变量名对应的原厂通道与选点不符")
-        expected = planned_name(binding, tag, root=root)
-    else:
-        try:
+    pending = binding.hmi_options.get("pending_aliases", {}).get(tag.normalized_key)
+    if pending and (pending["alias_locked"] is not item.alias_locked or pending["hmi_var_name"] != name):
+        raise ValueError("已导入的别名或锁定状态已变化，请重新扫描")
+    driver = native_driver(binding)
+    path = None
+    if driver:
+        root = native_root(item.native_channel_path) if driver == "siemens_s7plus" else None
+        path = reviewed_channel(binding, tag, native_path(binding, tag, root), item.native_channel_path)
+    try:
+        if driver or pending:
+            expected = planned_name(binding, tag, channel_path=path)
+        else:
+            rules = binding.hmi_options.get("naming_rules", binding.plc_filter.get("naming_rules"))
             expected = apply_naming_rules([tag], rules)[0].hmi_var_name
-        except TypeError as exc:
-            raise ValueError("无效的 PLC 变量命名规则") from exc
+    except TypeError as exc:
+        raise ValueError("无效的 PLC 变量命名规则") from exc
     if name != expected:
         raise ValueError(f"实时库变量名须与 PLC 和命名规则一致，应为 {expected}")
     return name
@@ -972,10 +1013,10 @@ class McgsStuAdapter(IHmiTargetAdapter):
 
     @staticmethod
     def from_catalogs(device_catalog: dict, data_catalog: dict, device: str,
-                      *, cpu: str = "") -> list[HmiChannelSnapshot]:
+                      *, cpu: str = "", options=None) -> list[HmiChannelSnapshot]:
         """Join a device-catalog to complete data-catalog records by variable name."""
         devices, rows = device_catalog["devices"], data_catalog["records"]
-        targets = [d for d in devices if d["name"] == device]
+        targets = device_candidates(devices, device, options)
         if (len(targets) != 1 or data_catalog.get("data_count", len(rows)) != len(rows)
                 or device_catalog.get("total_device_count", len(devices)) != len(devices)):
             raise ValueError("设备或变量目录不完整")
@@ -990,14 +1031,18 @@ class McgsStuAdapter(IHmiTargetAdapter):
             if name and var is None:
                 raise ValueError(f"通道绑定的变量不存在 {name}")
             var = var or {}
-            if path == "通讯状态" or ch.get("ch_index") == -2:
-                if (path != "通讯状态" or ch.get("ch_index") != -2 or name != device + "_通讯状态"
-                        or var.get("name") != name or var.get("native_type") != ch.get("var_type")):
+            if ch.get("ch_index") == -2:
+                if name and (var.get("native_type") not in (1, 2) or var.get("native_type") != ch.get("var_type")):
                     raise ValueError("通讯状态槽或原生变量身份不一致")
-            symbolic = path.removeprefix(cpu + ".") if cpu else path
+                continue
+            rooted = re.split(r"\.(?=(?:tags|blocks)\.)", path, maxsplit=1, flags=re.I)
+            symbolic = rooted[1] if len(rooted) > 1 else path
+            if len(rooted) == 1 and cpu and path.casefold().startswith(cpu.casefold() + "."):
+                symbolic = path[len(cpu) + 1:]
             result.append(HmiChannelSnapshot(
                 canonical_key="tia::" + symbolic, symbolic_path=symbolic, hmi_channel_path=path,
-                hmi_var_name=name, hmi_var_id=var.get("native_id"), mcgs_kind=var.get("native_type"),
+                hmi_var_name=var.get("name", name), hmi_var_id=var.get("native_id"),
+                mcgs_kind=var.get("native_type", ch.get("var_type")),
                 rw_dir=ch["rw_dir"], comment=var.get("comment"), references=var.get("references")))
         return result
 
@@ -1006,7 +1051,7 @@ class McgsStuAdapter(IHmiTargetAdapter):
             from .readonly_inventory import read_inventory
             return read_inventory(binding)[0]
         binding = self._native_binding(binding)
-        if binding.plc_platform == "inovance_ifa":
+        if native_driver(binding) == "inovance_freetag":
             from .mcgs_stu_freetag import McgsStuFreeTagBridge
             bridge = McgsStuFreeTagBridge(work_root=self.state_dir)
             return (bridge.read_offline(binding) if binding.hmi_mode == "offline_mcs"
@@ -1047,7 +1092,7 @@ class McgsStuAdapter(IHmiTargetAdapter):
         if reuse and binding.hmi_mode != "online_stu":
             raise ValueError("已核验的变量复用仅适用于在线 Stu 重绑")
         reuse_options = {"reuse": reuse} if reuse else {}
-        if binding.plc_platform == "inovance_ifa":
+        if native_driver(binding) == "inovance_freetag":
             from .mcgs_stu_freetag import McgsStuFreeTagBridge
             if not xml_path:
                 raise ValueError("缺少采集时的 FreeTag XML 证据")

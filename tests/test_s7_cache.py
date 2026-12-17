@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import time
 import tempfile
 from types import SimpleNamespace
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from engine.adapters.hmi import mcgs_stu_batch as batch, mcgs_stu_bridge as stu, s7_cache
@@ -64,7 +66,7 @@ def isolated_sample(work: Path):
     for key in ("project", "project_before", "project_after"):
         capture[key]["path"] = str(project)
     (raw / "collector_receipt.json").write_text(json.dumps(capture, ensure_ascii=False), encoding="utf-8")
-    binding = BindingConfig(name="空白设备验收", hmi_project_path=str(mcs), plc_project_path=str(project),
+    binding = BindingConfig(hmi_device="设备0", name="空白设备验收", hmi_project_path=str(mcs), plc_project_path=str(project),
                             hmi_mode="offline_mcs", plc_cpu=capture["cpu_name"], hmi_driver="siemens_s7plus",
                             s7plus_direction_policy="tia")
     return binding, raw
@@ -81,15 +83,20 @@ class CacheGenerationTests(unittest.TestCase):
         (self.project.parent / "unrelated.txt").write_bytes(b"do not copy")
         self.before = s7_cache._fingerprints(self.project)
         self.output = self.work / "symbols.aglink"
-        self.enterContext(patch.object(s7_cache, "_vendor", return_value=self.work / "trusted"))
+        self.driver = self.work / "trusted"
+        self.driver.mkdir()
+        for component in ("S7Plus-V9.2.ui", "AGLink40.dll", "dependency.dll"):
+            (self.driver / component).write_bytes(component.encode())
+        self.enterContext(patch.object(s7_cache, "_vendor", return_value=self.driver))
         self.compiler = self.enterContext(patch.object(s7_cache, "_build_probe", side_effect=self.build))
         self.calls = []
 
-    def build(self, work, source, pins, name):
-        for file, expected in s7_cache._G2.items():
+    def build(self, work, sources, pins, name):
+        self.assertTrue(set(s7_cache._ROLE_SOURCES).issubset(sources))
+        for file, expected in s7_cache._driver_hashes(self.driver).items():
             self.assertIn(file.encode(), pins)
             self.assertIn(expected.encode(), pins)
-        (work / (name + ".exe")).write_bytes(b"test-only" + source + pins)
+        (work / (name + ".exe")).write_bytes(b"test-only" + b"".join(sources.values()) + pins)
 
     def probe(self, command, work):
         exe, vendor, staged, cache = command
@@ -116,10 +123,16 @@ class CacheGenerationTests(unittest.TestCase):
 
     def test_all_native_extensions_and_saved_snapshot_manifest_round_trip(self):
         raw = self.work / "raw"
-        shutil.copytree(Path(__file__).parent / "fixtures", raw)
+        fixtures = Path(__file__).parent / "fixtures"
+        for name in s7_cache._skill()[0].COLLECTIONS:
+            shutil.copytree(fixtures / name, raw / name)
+        for extra in fixtures.glob("*.json"):
+            shutil.copyfile(extra, raw / extra.name)
         index = {path.relative_to(raw).as_posix(): dict(collection=path.parent.name, name=path.stem, sha256=stu._sha(path))
                  for path in raw.glob("*/*.xml") if path.parent.name in ("db", "types", "tag_tables", "technology")}
-        for suffix, key in s7_cache.TIA_VERSIONS.items():
+        for suffix in (".ap14", ".ap15", ".ap15_1", ".ap16", ".ap17", ".ap18", ".ap19", ".ap20",
+                       ".ap21", ".ap22_1", ".als27", ".ams27_1", ".zap31"):
+            key = s7_cache.tia_version_key(suffix)
             with self.subTest(key=key), patch.object(s7_cache, "_process", side_effect=self.probe), \
                     patch.object(s7_cache, "_cached_paths", return_value=({}, self.work / "map.json")):
                 self.project = self.project.with_suffix(suffix.upper())
@@ -127,7 +140,7 @@ class CacheGenerationTests(unittest.TestCase):
                 self.before = s7_cache._fingerprints(self.project)
                 self.calls.clear()
                 cfg = BindingConfig(plc_project_path=str(self.project))
-                project = dict(path=str(self.project), tia_major_version=int(suffix[3:5]), tia_version_key=key,
+                project = dict(path=str(self.project), tia_major_version=int(re.search(r"\d+", suffix).group()), tia_version_key=key,
                                saved_last_modified_utc="2026-01-01T00:00:00Z", is_modified=False)
                 receipt = dict(ok=True, schema="tia-openness-collector/v1", command="export", project=project,
                                capture=dict(saved_revision_stable=True), cpu_name="CPU", raw_root=str(raw), cache_index=index)
@@ -148,7 +161,8 @@ class CacheGenerationTests(unittest.TestCase):
                 if suffix == ".ap21":
                     expected.append("S7PlusInput.ap20")
                 self.assertEqual(self.calls, expected)
-                (self.project.parent / s7_cache._COMPONENTS[0]).write_bytes(key.encode())
+                changed = self.project if suffix.startswith(".zap") else self.project.parent / s7_cache._COMPONENTS[0]
+                changed.write_bytes(key.encode())
                 with self.assertRaisesRegex(ValueError, "指纹"):
                     s7_cache.prepare_s7(cfg, raw, self.work / "cache", reuse_only=True)
 
@@ -162,18 +176,91 @@ using System.Collections.Generic;
 static class G2Pins { internal static Dictionary<string,string> Files = new Dictionary<string,string>(); }
 static class Check {
     static void Main(string[] args) {
-        foreach (string path in args) System.Console.Write(G2SymbolProbe.IsTiaProject(path) ? '1' : '0');
+        foreach (string path in args) System.Console.Write(!G2SymbolProbe.IsTiaProject(path) ? '0' :
+            G2SymbolProbe.CanRetryAlias(path) ? '2' : '1');
     }
 }
 """)
         exe = self.work / "Check.exe"
         subprocess.run([csc, "/nologo", "/noconfig", "/reference:System.dll", "/reference:System.Web.Extensions.dll",
-                        "/platform:x86", "/main:Check", "/out:" + str(exe), harness, s7_cache._PROBE_SOURCE],
+                        "/reference:System.Core.dll", "/platform:x86", "/main:Check", "/out:" + str(exe),
+                        harness, s7_cache._PROBE_SOURCE,
+                        *(_ROOT / "bridges/mcgs-engineering/assets/stu-native/src" / name for name in s7_cache._ROLE_SOURCES)],
                        cwd=self.work, check=True, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
         names = ["x.AP" + s for s in ("14", "15", "15_1", "16", "17", "18", "19", "20", "21",
                                      "13", "15_0", "15_2", "22", "21.zip", "16_1")]
+        names.extend(["x.als24", "x.AMS23_2", "x.ZaP202", "x.ap21_", "x.ZIP20", "x.ALS_1"])
+        expected = "".join("0" if Path(n).suffix not in s7_cache.TIA_VERSIONS else
+                           "2" if int(re.search(r"\d+", n).group()) >= 21 else "1" for n in names)
         self.assertEqual(subprocess.check_output([exe, *names], cwd=self.work, timeout=10,
-                                                creationflags=subprocess.CREATE_NO_WINDOW), b"111111111000000")
+                                                creationflags=subprocess.CREATE_NO_WINDOW), expected.encode())
+
+    def test_newer_project_error_retries_only_the_isolated_alias(self):
+        project = self.project.with_suffix(".AP24_1")
+        project.write_bytes(b"metadata")
+        calls = []
+
+        def convert(command, work):
+            staged = command[2]
+            calls.append(staged.suffix)
+            if staged.suffix == ".ap24_1":
+                return json.dumps(dict(activation=1, module_verified=True, load="0xFFFA0075"))
+            self.assertEqual(staged.read_bytes(), project.read_bytes())
+            return self.probe(command, work)
+
+        with patch.object(s7_cache, "_process", side_effect=convert):
+            mode = s7_cache._generate(project, s7_cache._fingerprints(project), "mcgs_pro", self.output)
+        self.assertEqual(mode, "alias_ap20")
+        self.assertEqual(calls, [".ap24_1", ".ap20"])
+        self.assertFalse(project.with_suffix(".ap20").exists())
+
+    def test_zip_archive_stages_only_the_chosen_marker_and_its_storage(self):
+        archive = self.project.with_suffix(".zap24")
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("LineA/Unit.AP24", b"metadata")
+            package.writestr("LineA/System/PEData-2.plf", b"storage")
+            package.writestr("LineA/../../outside.txt", b"ignore")
+        before = s7_cache._fingerprints(archive)
+        self.assertEqual(set(before), {archive.name})
+
+        def convert(command, work):
+            staged = command[2]
+            self.assertEqual(staged.suffix, ".ap24")
+            self.assertEqual(staged.read_bytes(), b"metadata")
+            self.assertEqual((staged.parent / "System/PEData-2.plf").read_bytes(), b"storage")
+            self.assertFalse((work / "outside.txt").exists())
+            command[-1].write_bytes(s7_cache._AGLINK + b"data")
+            return json.dumps(dict(activation=0, module_verified=True, load="0x00000000", children=1, save=0, free=0))
+
+        with patch.object(s7_cache, "_process", side_effect=convert):
+            self.assertEqual(s7_cache._generate(archive, before, "mcgs_stu", self.output), "direct_ap24")
+        self.assertEqual(before, s7_cache._fingerprints(archive))
+
+    def test_session_without_pedata_and_variable_project_storage(self):
+        session = self.work / "local" / "Line.ams31"
+        session.parent.mkdir()
+        session.write_bytes(b"session")
+        self.assertEqual(s7_cache._fingerprints(session), {session.name: stu._sha(session)})
+        extra = self.project.parent / "System/PEData-7.plf"
+        extra.write_bytes(b"additional")
+        self.assertEqual(s7_cache._fingerprints(self.project)["System/PEData-7.plf"], stu._sha(extra))
+        self.assertEqual(s7_cache._local(self.work / "local/../PLC" / self.project.name), self.project.resolve())
+        with self.assertRaisesRegex(ValueError, "超出"):
+            s7_cache._private(self.driver, "../PLC/" + self.project.name)
+
+    @unittest.skipUnless(os.name == "nt", "Requires the .NET Framework compiler")
+    def test_standalone_probes_compile_with_role_binding_without_a_driver(self):
+        csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework/v4.0.30319/csc.exe"
+        bridge = _ROOT / "bridges/mcgs-engineering"
+        for name in ("NativeTreeProbe", "NativeChannelProbe", "AgLinkProbe"):
+            with self.subTest(name=name):
+                result = subprocess.run([
+                    csc, "/nologo", "/noconfig", "/utf8output", "/warnaserror", "/reference:System.dll",
+                    "/reference:System.Core.dll", "/platform:x86", "/out:" + str(self.work / (name + ".exe")),
+                    bridge / "scripts/native/s7plus_probes" / (name + ".cs"),
+                    *(bridge / "assets/stu-native/src" / n for n in s7_cache._ROLE_SOURCES)
+                ], cwd=self.work, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", "replace"))
 
     def test_old_project_rejection_never_gets_an_ap20_alias(self):
         project = self.project.with_suffix(".AP15_1")
@@ -186,19 +273,25 @@ static class Check {
 
     def test_probe_digest_reuse_and_tamper_rejection(self):
         root = self.work / "cache"
-        exe, digest = s7_cache._probe(root)
-        self.assertEqual(s7_cache._probe(root), (exe, digest))
+        def compile_probe():
+            return s7_cache._probe(root, components=s7_cache._driver_hashes(self.driver))
+
+        exe, digest = compile_probe()
+        self.assertEqual(compile_probe(), (exe, digest))
         self.compiler.assert_called_once()
-        with patch.dict(s7_cache._G2, {"AGLink40.dll": "0" * 64}):
-            self.assertNotEqual(s7_cache._probe(root)[0], exe)
+        dependency = self.driver / "dependency.dll"
+        original = dependency.read_bytes()
+        dependency.write_bytes(b"patched")
+        self.assertNotEqual(compile_probe()[0], exe)
+        dependency.write_bytes(original)
         source = self.work / "G2SymbolProbe.cs"
         source.write_bytes(s7_cache._PROBE_SOURCE.read_bytes() + b"\n")
         with patch.object(s7_cache, "_PROBE_SOURCE", source):
-            self.assertNotEqual(s7_cache._probe(root)[0], exe)
+            self.assertNotEqual(compile_probe()[0], exe)
         self.assertEqual(self.compiler.call_count, 3)
         exe.write_bytes(b"untrusted")
         with self.assertRaisesRegex(ValueError, "探针缓存"):
-            s7_cache._probe(root)
+            compile_probe()
 
     def test_unverified_companion_never_falls_back_or_publishes(self):
         for change in (dict(activation=-1), dict(activation=True), dict(module_verified=False),
@@ -235,7 +328,7 @@ static class Check {
         self.assertNotRegex(result, r"[\r\n]|private|\.py|Traceback|RuntimeError")
 
     def test_preserve_explicit_detached_evidence(self):
-        config = BindingConfig(hmi_mode="offline_mcs", hmi_options={
+        config = BindingConfig(hmi_device="设备0", hmi_mode="offline_mcs", hmi_options={
             "tia_tags_manifest": "provided.json", "cache_receipt": "receipt.json"})
         self.assertIs(s7_cache.prepare_s7(config, None, None), config)
         with self.assertRaisesRegex(ValueError, "不完整"):
@@ -259,7 +352,7 @@ sys.path.insert(0,sys.argv[2])
 import native_tool
 from engine.adapters.hmi import s7_cache as s
 cache, root = Path(sys.argv[3]), Path(sys.argv[4])
-_,tree = s.native_tree(cache, s._sha(cache), s._vendor('mcgs_stu'), cache.parent/'tree', 'G2_PLC_1', probe_root=root)
+_,tree = s.native_tree(cache, s._sha(cache), s._vendor('mcgs_stu'), cache.parent/'tree', None, probe_root=root)
 paths = ['.'.join(parts) for parts,leaf,_ in tree.iter_members() if leaf is not None]
 print(json.dumps(dict(count=len(paths), sample=paths[:2])))
 """
@@ -280,7 +373,7 @@ print(json.dumps(dict(count=len(paths), sample=paths[:2])))
                     start = time.perf_counter()
                     mode = s7_cache._generate(project, before, "mcgs_stu", output, probe_root=probes)
                     duration = time.perf_counter() - start
-                    self.assertIn(mode, ("direct_ap21", "alias_ap20"))
+                    self.assertIn(mode, ("direct_" + original.suffix[1:].casefold(), "alias_ap20"))
                     self.assertEqual(output.read_bytes()[:8], b"AGLINK\0\0")
                     self.assertFalse(project.with_suffix(".ap20").exists())
                     self.assertEqual(s7_cache._fingerprints(project), before)
@@ -291,15 +384,14 @@ print(json.dumps(dict(count=len(paths), sample=paths[:2])))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     tree = json.loads(result.stdout)
                     self.assertGreater(tree["count"], 0)
-                    if not index:
-                        self.assertTrue(any("数据块_1" in name for name in tree["sample"]))
+                    self.assertTrue(tree["sample"] and all(name.strip() for name in tree["sample"]))
                     evidence = {p.name: (p.stat().st_mtime_ns, stu._sha(p)) for p in probes.glob("*/*.exe")}
                     self.assertEqual(set(evidence), {"G2SymbolProbe.exe", "NativeTreeProbe.exe"})
                     if compiled:
                         self.assertEqual(evidence, compiled)
                     compiled = evidence
                     print(f"G2 sample-{index} {mode} {duration:.3f}s {output.stat().st_size} bytes "
-                          f"G2_PLC_1 {tree['count']} leaves", flush=True)
+                          f"{tree['count']} leaves", flush=True)
 
 
 class CrossScanRenameTests(unittest.TestCase):

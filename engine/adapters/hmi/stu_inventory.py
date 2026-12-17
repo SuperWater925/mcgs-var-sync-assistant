@@ -9,6 +9,7 @@ from threading import Lock
 
 from engine.core.hmi_reference_scanner import VariableReferenceReport, scan_hmi_references
 from engine.core.comments import normalize_comment
+from engine.core.naming import native_driver
 from engine.core.reconciler import (HmiVariableRecord, _system, business_scanned, linked_channel_paths,
                                     validate_cleanup_references)
 from engine.ir.models import DiffAction as Action
@@ -16,7 +17,7 @@ from . import mcgs_stu_bridge
 from .mcgs_stu import StuBridge
 from .mcgs_stu_cleanup import McgsStuCleanupBridge
 from .mcgs_stu_freetag import McgsStuFreeTagBridge
-from .stu_delete_proof import under_reference_path
+from .stu_delete_proof import device_edge, under_reference_path
 
 _DELETES = {Action.DELETE, Action.VISIBILITY_REVOKED, Action.ORPHAN_HMI_VARIABLE}
 _UPDATES = {Action.UPDATE_TYPE, Action.UPDATE_METADATA, Action.UPDATE_ACCESS}
@@ -36,17 +37,17 @@ def _references(binding, sha, *, warm=False):
 
 
 def business_edges(response, device, name, *, verified_binding):
-    """Exempt only the verified device's single edge to its variable or a member."""
+    """Subtract the proven owner edges, never a screen/strategy or sibling device."""
     state = response.get("before_reference", {})
     edges = response["registered_incoming_edges"]
-    source, target = "MCGS.设备窗口." + device, "MCGS.数据对象." + name
-    if (verified_binding and state.get("status") == 1 and state.get("target_linker") == target
-            and state.get("first_reference_linker") == source
-            and len(edges) == 1 and set(edges[0]) == {"source", "target"}
-            and edges[0]["source"] == source
-            and under_reference_path(edges[0]["target"], {target.casefold()})):
-        return ()
-    return tuple(e["source"] for e in edges)
+    target = (state.get("target_linker") or "").casefold()
+    owner = (state.get("first_reference_linker") or "").casefold()
+    if (not verified_binding or not state.get("status") or
+            not (target == name.casefold() or target.endswith("." + name.casefold()))):
+        return tuple(e["source"] for e in edges)
+    return tuple(e["source"] for e in edges if not (
+        device_edge(e["source"], device) and under_reference_path(e["target"], {target})
+        and (e["source"].casefold() == owner or not device_edge(owner, device))))
 
 
 def _candidates(binding, tags, channels, variables, baseline=()):
@@ -56,7 +57,8 @@ def _candidates(binding, tags, channels, variables, baseline=()):
             and t.external_visible is not False and t.external_accessible is not False}
     history = {t.normalized_key: t for t in baseline}
     bound, changed = set(), set()
-    native = binding.plc_platform == "tia_portal" and binding.s7plus_direction_policy == "native"
+    driver = native_driver(binding)
+    native = driver == "siemens_s7plus" and binding.s7plus_direction_policy == "native"
     for ch in channels:
         bound.add(ch.hmi_var_id)
         key = ch.canonical_key.casefold()
@@ -65,7 +67,7 @@ def _candidates(binding, tags, channels, variables, baseline=()):
             changed.add(ch.hmi_var_id)
             continue
         cold_ro = (ch.rw_dir == 2 and tag.access == "RO" and tag.external_writable is not True and
-                   (native or binding.plc_platform == "inovance_ifa" and old and old.rw_dir == 2
+                   (native or driver == "inovance_freetag" and old and old.rw_dir == 2
                     and tag.external_writable is False and old.external_writable is False))
         note = normalize_comment(ch.comment) if ch.comment is not None else old.comment if old else ""
         if ((old and any(getattr(old, k) != getattr(tag, k) for k in
@@ -92,7 +94,7 @@ _TYPE_LOCK = Lock()
 
 def _saved_types(binding, work, sha):
     key = (binding.hmi_project_path, sha, binding.hmi_device, str(binding.hmi_options.get("device_row", 1)),
-           binding.hmi_driver, binding.plc_platform, binding.plc_cpu)
+           binding.hmi_driver, binding.plc_platform, binding.plc_cpu, str(binding.hmi_options.get("full_path")))
     with _TYPE_LOCK:
         if key in _TYPE_CACHE:
             _TYPE_CACHE.move_to_end(key)
@@ -112,7 +114,7 @@ def _saved_types(binding, work, sha):
     return saved
 
 
-def _typed_online(binding, channels, baseline, work, sha):
+def _typed_online(binding, channels, baseline, work, sha, *, unsaved=False):
     """G2 reports data_type=1 for INT, REAL and TIME alike. An unchanged
     name/ID is not proof of the current subtype. FreeTag supplies a specific
     type except for shared code 6 and the capacity of strings.
@@ -130,7 +132,10 @@ def _typed_online(binding, channels, baseline, work, sha):
         if not kind and ch.mcgs_kind == 1 and old and occurrences[ch.hmi_var_id] == 1 and (
                 old.hmi_var_id, old.hmi_var_name, old.mcgs_kind) == identity:
             kind = "Bool"
-        if binding.hmi_project_path and (not kind or kind == "Unknown" or ch.mcgs_kind == 3 and length is None):
+        if unsaved and not kind:
+            kind = "Bool" if ch.mcgs_kind == 1 else "Unknown"
+        if not unsaved and ch.hmi_var_name and binding.hmi_project_path and (
+                not kind or kind == "Unknown" or ch.mcgs_kind == 3 and length is None):
             if saved is None:
                 saved = _saved_types(binding, work, sha)
             actual = saved.get(ch.hmi_channel_path)
@@ -148,13 +153,14 @@ def _typed_online(binding, channels, baseline, work, sha):
 
 def _online(binding, raw, tags, work, sha, baseline):
     records = []
-    if binding.plc_platform == "inovance_ifa":
+    if native_driver(binding) == "inovance_freetag":
         # A fresh export may legitimately omit an old symbol. Validate its
         # replacement against the XML at write time, not while reading it.
         channels = McgsStuFreeTagBridge(work_root=work).read_online(binding, records=records)
     else:
         channels = mcgs_stu_bridge.read_online(binding, raw_root=raw, records=records)
-    channels = _typed_online(binding, channels, baseline, work, sha)
+    unsaved = any(r.get("unsaved_preview") for r in records)
+    channels = _typed_online(binding, channels, baseline, work, sha, unsaved=unsaved)
     variables = []
     for row in records:
         var = HmiVariableRecord(row["name"], row["native_id"], row["native_type"],
@@ -164,6 +170,17 @@ def _online(binding, raw, tags, work, sha, baseline):
         var.is_system = _system(var)
         variables.append(var)
     refs = {}
+    if unsaved:
+        # Disk types and reference graphs cannot attest an unsaved device.
+        by_id = defaultdict(list)
+        for channel in channels:
+            by_id[channel.hmi_var_id].append(channel.hmi_channel_path)
+        for var in variables:
+            paths = tuple(by_id[var.var_id])
+            var.bound_channels = paths
+            refs[var.var_name.casefold()] = VariableReferenceReport(
+                var.var_name, var.var_id, var.is_system, paths, (), False, ("在线工程尚未保存，仅供对比",))
+        return channels, variables, refs
     candidates = _candidates(binding, tags, channels, variables, baseline)
     if candidates:
         if binding.hmi_project_path:
@@ -241,7 +258,7 @@ def snapshot_full(binding, raw, tags, sha, work, *, baseline=()):
     reader = McgsStuCleanupBridge(work_root=work)
     channels, info = mcgs_stu_bridge.read_offline(binding, raw_root=raw, plc_tags=tags, inventory_reader=reader)
     variables = info.get("variables", [])
-    if info.get("project_sha256", sha) != sha or channels and not variables:
+    if info.get("project_sha256", sha) != sha or any(c.hmi_var_name for c in channels) and not variables:
         raise ValueError("通道与实时库清单不完整或工程已变化")
     candidates = _candidates(binding, tags, channels, variables, baseline)
     refs = _candidate_evidence(binding, reader, candidates, sha)
@@ -261,7 +278,7 @@ def _xml(context):
 def native_executor(binding, selected, modes, row, work, allow_static_cleanup):
     """Resolve preflight and commit to the same driver, proofs and selection."""
     mixed = binding.hmi_mode == "offline_mcs" and any(i.action in _EDITS for i in selected)
-    freetag = binding.plc_platform == "inovance_ifa"
+    freetag = native_driver(binding) == "inovance_freetag"
     if not selected or not (mixed or freetag):
         return None
     options = dict(expected_sha256=row["snapshot_sha256"], run_id=row["run_id"])
@@ -300,12 +317,14 @@ def native_executor(binding, selected, modes, row, work, allow_static_cleanup):
             elif item.action in _UPDATES:
                 old = item.old_tag
                 ch = channels.get(old.hmi_channel_path) if old else None
-                if not ch or (not manual and (item.blocked_by_references or item.hmi_references)):
-                    raise ValueError("变更项有业务引用或缺少原通道")
                 var = variables.get(old.hmi_var_id)
-                bound = linked_channel_paths(var, peers[old.hmi_var_id], manual=manual)
-                validate_cleanup_references(var, ch, refs.get(item.hmi_var_name.casefold()),
-                                            bound_channels=bound, manual=manual)
+                if (not ch or not var or var.is_system or ch.hmi_var_id != var.var_id
+                        or var.var_id == inventory.receipt.get("status_variable_id")):
+                    raise ValueError("变更项缺少原通道或变量受保护")
+                if item.action != Action.UPDATE_METADATA and item.new_tag.mcgs_kind != old.mcgs_kind:
+                    bound = linked_channel_paths(var, peers[old.hmi_var_id], manual=manual)
+                    validate_cleanup_references(var, ch, refs.get(item.hmi_var_name.casefold()),
+                                                bound_channels=bound, manual=manual)
             elif (item.action == Action.RENAME_CANDIDATE
                   and modes.get(item.item_id, "cascade_rename") == "cascade_rename"):
                 old = item.old_tag

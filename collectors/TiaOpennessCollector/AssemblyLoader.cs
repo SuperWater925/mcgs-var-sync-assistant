@@ -19,7 +19,7 @@ namespace TiaOpennessCollector
         private readonly bool modular;
         private Type portal, plc;
         private PropertyInfo softwareProperty;
-        private MethodInfo getService;
+        private MethodInfo getService, getUnitProvider;
         private object exportOptions;
         private readonly Lazy<bool> loaded;
 
@@ -31,77 +31,137 @@ namespace TiaOpennessCollector
             loaded = new Lazy<bool>(LoadOnce);
         }
 
-        internal static IEnumerable<AssemblyLoader> Installed()
+        internal static IEnumerable<AssemblyLoader> Installed() => Discover(InstallRoots(), ReadIdentity);
+
+        // Read PE identities first. A newer Portal may ship several older APIs.
+        // Resolve still checks the full CLR reference identity for dependencies.
+        internal static IEnumerable<AssemblyLoader> Discover(IEnumerable<string> roots, Func<string, AssemblyName> read)
         {
-            var automation = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                "Siemens", "Automation");
-            using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-            using (var root = hklm.OpenSubKey(@"SOFTWARE\Siemens\Automation\Openness"))
+            var found = new Dictionary<string, AssemblyLoader>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string folder in roots.SelectMany(ApiLocations))
             {
-                var locations = new Dictionary<string, List<string>>();
-                foreach (var host in TiaRelease.All)
+                if (!seen.Add(folder)) continue;
+                foreach (string part in new[] { Prefix + ".Base", Prefix })
                 {
-                    var folders = locations[host.Key] = new List<string>();
-                    using (var key = root?.OpenSubKey(host.RegistryVersion + @"\PublicAPI"))
-                        ReadLocations(key, folders, 0);
-                    folders.Add(Path.Combine(automation, host.Portal, "PublicAPI"));
+                    var id = read(Path.Combine(folder, part + ".dll"));
+                    if (id?.Name != part || id.Version == null) continue;
+                    var release = TiaRelease.ForApi(id.Version);
+                    if (found.ContainsKey(release.Key)) continue;
+                    var loader = Probe(release, folder, read);
+                    if (loader != null) found.Add(release.Key, loader);
                 }
-                foreach (var release in TiaRelease.All)
+            }
+            return found.Values.OrderByDescending(a => a.Release.Api);
+        }
+
+        private static bool Unavailable(Exception ex) => ex is IOException || ex is UnauthorizedAccessException ||
+            ex is System.Security.SecurityException || ex is ArgumentException || ex is NotSupportedException;
+
+        private static string[] Children(string root, string pattern = "*")
+        {
+            try
+            {
+                return Directory.Exists(root) ? Directory.GetDirectories(root, pattern)
+                    .OrderByDescending(p => p, StringComparer.OrdinalIgnoreCase).ToArray() : Array.Empty<string>();
+            }
+            catch (Exception ex) when (Unavailable(ex)) { return Array.Empty<string>(); }
+        }
+
+        private static IEnumerable<string> InstallRoots()
+        {
+            string configured = Environment.GetEnvironmentVariable("TIA_OPENNESS_DIR");
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                foreach (string entry in configured.Split(Path.PathSeparator))
                 {
-                    // An installation may include older APIs. Check the native host
-                    // first, then newer hosts. Never infer a release from its host.
-                    var hosts = TiaRelease.All.Where(r => r.Api >= release.Api).Reverse();
-                    var candidates = hosts.SelectMany(h => locations[h.Key])
-                        .SelectMany(folder => ApiLocations(folder, release))
-                        .Distinct(StringComparer.OrdinalIgnoreCase);
-                    foreach (string folder in candidates)
+                    string path = Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"'));
+                    if (Directory.Exists(path)) yield return Path.GetFullPath(path);
+                }
+                yield break;
+            }
+
+            var roots = new List<string>();
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                try
+                {
+                    using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
+                    using (var automation = machine.OpenSubKey(@"SOFTWARE\Siemens\Automation"))
                     {
-                        var loader = Probe(release, folder, ReadIdentity);
-                        if (loader == null) continue;
-                        yield return loader;
-                        break;
+                        using (var openness = automation?.OpenSubKey("Openness"))
+                            foreach (string version in SubKeys(openness))
+                                using (var api = TryOpen(openness, version + @"\PublicAPI")) ReadLocations(api, roots);
+                        using (var products = automation?.OpenSubKey("_InstalledSW"))
+                            foreach (string name in SubKeys(products).Where(s => s.StartsWith("TIAP", StringComparison.OrdinalIgnoreCase)))
+                                using (var global = TryOpen(products, name + @"\Global")) ReadLocations(global, roots);
                     }
                 }
+                catch (Exception ex) when (Unavailable(ex)) { Console.Error.WriteLine(view + ": " + ex.Message); }
             }
-        }
-
-        internal static IEnumerable<string> ApiLocations(string folder, TiaRelease release)
-        {
-            var parent = new DirectoryInfo(folder);
-            while (parent != null && !parent.Name.Equals("PublicAPI", StringComparison.OrdinalIgnoreCase))
-                parent = parent.Parent;
-            if (parent != null)
+            foreach (var kind in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
             {
-                var api = Path.Combine(parent.FullName, release.ApiFolder);
-                yield return Path.Combine(api, "net48");
-                yield return api;
+                string baseDir = Environment.GetFolderPath(kind);
+                if (baseDir.Length != 0) roots.AddRange(Children(Path.Combine(baseDir, "Siemens", "Automation"), "Portal*"));
             }
-            yield return Path.Combine(folder, "net48");
-            yield return folder;
+            foreach (string root in roots.Distinct(StringComparer.OrdinalIgnoreCase)) yield return root;
         }
 
-        private static void ReadLocations(RegistryKey key, List<string> folders, int depth)
+        private static string[] SubKeys(RegistryKey key)
+        {
+            try { return key?.GetSubKeyNames() ?? Array.Empty<string>(); }
+            catch (Exception ex) when (Unavailable(ex)) { return Array.Empty<string>(); }
+        }
+
+        private static RegistryKey TryOpen(RegistryKey key, string name)
+        {
+            try { return key.OpenSubKey(name); }
+            catch (Exception ex) when (Unavailable(ex)) { return null; }
+        }
+
+        private static void ReadLocations(RegistryKey key, List<string> folders)
         {
             if (key == null) return;
-            foreach (string name in new[] { Prefix + ".Base", Prefix, "Path", "" })
+            try
             {
-                string path = key.GetValue(name) as string;
-                if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) continue;
-                if (File.Exists(path)) path = Path.GetDirectoryName(path);
-                if (Directory.Exists(path)) folders.Add(path);
+                foreach (string name in key.GetValueNames())
+                {
+                    if (name.Length > 0 && !name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) &&
+                        !name.Equals("Path", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!(key.GetValue(name) is string path)) continue;
+                    path = path.Trim().Trim('"');
+                    if (!Path.IsPathRooted(path)) continue;
+                    if (File.Exists(path)) path = Path.GetDirectoryName(path);
+                    if (Directory.Exists(path)) folders.Add(path);
+                }
             }
-            if (depth == 2) return;
-            foreach (string sub in key.GetSubKeyNames().Where(s => s.Equals("net48", StringComparison.OrdinalIgnoreCase)
-                || Version.TryParse(s, out _)))
-                using (var next = key.OpenSubKey(sub)) ReadLocations(next, folders, depth + 1);
+            catch (Exception ex) when (Unavailable(ex)) { Console.Error.WriteLine(ex.Message); }
+            foreach (string sub in SubKeys(key))
+                using (var child = TryOpen(key, sub)) ReadLocations(child, folders);
+        }
+
+        internal static IEnumerable<string> ApiLocations(string folder)
+        {
+            // Allow an override pointing to the host, PublicAPI, a version folder,
+            // or a concrete target framework. Probe sibling APIs under PublicAPI.
+            var current = new DirectoryInfo(folder);
+            var parent = current;
+            while (parent != null && !parent.Name.Equals("PublicAPI", StringComparison.OrdinalIgnoreCase))
+                parent = parent.Parent;
+            string api = parent?.FullName ?? Path.Combine(current.FullName, "PublicAPI");
+            foreach (string location in new[] { current.FullName, api }.Concat(Children(api)).Concat(Children(current.FullName, "V*")))
+            {
+                foreach (string framework in new[] { "net48", "net472", "netstandard2.0" })
+                    yield return Path.Combine(location, framework);
+                yield return location;
+            }
         }
 
         private static AssemblyName ReadIdentity(string path)
         {
             if (!File.Exists(path)) return null;
             try { return AssemblyName.GetAssemblyName(path); }
-            catch (Exception ex) when (ex is BadImageFormatException || ex is IOException ||
-                                        ex is UnauthorizedAccessException) { return null; }
+            catch (Exception ex) when (ex is BadImageFormatException || Unavailable(ex)) { return null; }
         }
 
         internal static AssemblyLoader Probe(TiaRelease release, string folder, Func<string, AssemblyName> read)
@@ -167,8 +227,14 @@ namespace TiaOpennessCollector
                 ?? api.GetType(Prefix + ".HW.ISoftwareContainer", true);
             softwareProperty = container.GetProperty("Software")
                 ?? throw new MissingMemberException(container.FullName, "Software");
-            getService = api.GetType(Prefix + ".IEngineeringServiceProvider", true)
-                .GetMethod("GetService", Type.EmptyTypes).MakeGenericMethod(container);
+            var service = api.GetType(Prefix + ".IEngineeringServiceProvider", true).GetMethod("GetService", Type.EmptyTypes);
+            getService = service.MakeGenericMethod(container);
+            var unitProvider = step.GetType(Prefix + ".SW.Units.PlcUnitProvider");
+            if (unitProvider != null)
+            {
+                try { getUnitProvider = service.MakeGenericMethod(unitProvider); }
+                catch (ArgumentException ex) { Console.Error.WriteLine("Software units: " + ex.Message); }
+            }
             exportOptions = ExportFlags(api.GetType(Prefix + ".ExportOptions", true));
         }
 
@@ -189,6 +255,12 @@ namespace TiaOpennessCollector
             object service = getService.Invoke(deviceItem, null);
             object software = service == null ? null : softwareProperty.GetValue(service);
             return plc.IsInstanceOfType(software) ? software : null;
+        }
+
+        internal object UnitProvider(object software)
+        {
+            if (getUnitProvider == null || !getUnitProvider.DeclaringType.IsInstanceOfType(software)) return null;
+            return getUnitProvider.Invoke(software, null);
         }
 
         internal void Export(dynamic block, FileInfo output) => block.Export(output, (dynamic)exportOptions);

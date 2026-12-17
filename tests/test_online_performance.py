@@ -25,7 +25,7 @@ class ScanPerformanceTests(unittest.TestCase):
         self.engine = install_fakes(Orchestrator(self.db))
         self.addCleanup(self.engine.close)
         self.project = self.root / "隔离.MCS"
-        self.cfg = self.engine.save_binding(BindingConfig(
+        self.cfg = self.engine.save_binding(BindingConfig(hmi_device="设备0",
             name="仅回放", plc_cpu="PLC_1", plc_project_path=str(self.root / "PLC.ap21"),
             plc_filter={"raw_root": str(Path(__file__).parent / "fixtures")},
             hmi_project_path=str(self.project)))

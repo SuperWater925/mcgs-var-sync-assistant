@@ -7,7 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from engine.adapters.hmi import stu_equivalence as subject
-from engine.core.hmi_reference_scanner import _REQUIRED
+from engine.core.hmi_reference_scanner import _REQUIRED as _CORE
+
+_REQUIRED = _CORE | {"Alarm", "Data", "DDEConnection", "DDEConnectionPoint", "SecurityGroup",
+                     "SecurityUser", "Stgy", "Trigger", "WndControl", "WndUser"}
 
 
 def _image(*, compact=False, changed=None, omitted=None, rows=(2, 2, 3)):
@@ -77,7 +80,7 @@ class StuEquivalenceTests(unittest.TestCase):
 
     def test_repack_and_row_reordering_are_logically_equal(self):
         result = self.compare(_image(compact=True, rows=(3, 2, 2)))
-        self.assertEqual(result["tables_checked"], 12)
+        self.assertEqual(result["tables_checked"], len(_REQUIRED))
         self.assertTrue(result["logical_equivalence_verified"])
         self.assertEqual(result["method"], "jet4")
         self.assertNotEqual(result["before_sha256"], result["after_sha256"])
@@ -103,12 +106,13 @@ class StuEquivalenceTests(unittest.TestCase):
         for rows in ((2, 3), (2, 3, 3)):
             with self.assertRaisesRegex(ValueError, "Trigger"):
                 self.compare(_image(rows=rows))
-        values = [None, "", b"", 0, False, True, 1, "1", b"1"]
+        from datetime import datetime
+        values = [None, "", b"", 0, False, True, 1, "1", b"1", 1.0, datetime(2026, 1, 1)]
         self.assertEqual(len({subject._row_digest(["f"], {"f": v}) for v in values}), len(values))
 
     def test_incomplete_or_malformed_catalogue_and_races_fail_closed(self):
         for invalid in (_image(omitted="SecurityGroup"), b"bad", self.original[:-4096 * 2]):
-            with self.assertRaisesRegex(ValueError, "12 表"):
+            with self.assertRaisesRegex(ValueError, "工程表"):
                 self.compare(invalid)
         with patch.object(subject, "_sha256", return_value="0" * 64):
             with self.assertRaisesRegex(ValueError, "核验期间"):

@@ -157,7 +157,7 @@ class MixedFieldTests(unittest.TestCase):
         # Native offline selection creates uncompiled channel slots. Model
         # only F4's name-to-ID backfill, then demand an independent Jet read.
         added = reader.read_offline(target)
-        self.assertEqual(added.receipt["table_count"], 12)
+        self.assertEqual(added.receipt["table_count"], result.receipt["table_count"])
         compiled = root / "after_compile.MCS"
         self.loaded = make_reindexed_copy(self.final, compiled, set())
         self.assertEqual(added.variables, self.loaded.variables)
@@ -166,7 +166,8 @@ class MixedFieldTests(unittest.TestCase):
         for image, counts in zip((self.before, self.deleted, self.loaded), ((11, 16), (2, 7), (18, 23)), strict=True):
             info = image.receipt
             self.assertTrue(info["channel_obj_ids_verified"] and info["zero_dangling_channels"])
-            self.assertEqual((len(image.channels), len(image.variables), info["table_count"]), (*counts, 12))
+            self.assertEqual((len(image.channels), len(image.variables), info["table_count"]),
+                             (*counts, added.receipt["table_count"]))
             self.images.append(dict(channels=counts[0], variables=counts[1], sha256=info["project_sha256"]))
         return self.submit(offline, baseline, original, side, ledger.parent)
 

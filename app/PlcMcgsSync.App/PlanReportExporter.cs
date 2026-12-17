@@ -196,6 +196,12 @@ public static class PlanReportExporter
         .Replace("*", "\\*").Replace("~", "\\~").Replace("\u0060", "\\\u0060")
         .ReplaceLineEndings("<br>");
 
+    internal static void ExportNames(string path, System.Text.Json.Nodes.JsonArray names) =>
+        WriteFile(path, false, writer => writer.Write(names.ToJsonString(new System.Text.Json.JsonSerializerOptions
+        {
+            WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        })));
+
     private static void WriteFile(string path, bool bom, Action<TextWriter> write)
     {
         var destination = Path.GetFullPath(path);

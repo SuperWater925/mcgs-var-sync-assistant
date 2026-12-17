@@ -30,13 +30,11 @@ internal sealed class ReviewSelection
                 _ => true
             };
 
-        Visible = _rows.Where(row =>
-        {
-            if (Match(row)) return true;
-            row.Selected = false;
-            return false;
-        }).ToArray();
+        Visible = _rows.Where(Match).ToArray();
     }
+
+    public int HiddenSelected => Visible.Length == _rows.Length ? 0 :
+        _rows.Count(row => row.Available && row.Selected) - Visible.Count(row => row.Available && row.Selected);
 
     public ReviewCounts Count()
     {

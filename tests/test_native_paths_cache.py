@@ -81,7 +81,11 @@ class ScanCacheTests(unittest.TestCase):
         for filename in (self.project.name, *cache._COMPONENTS):
             (self.project.parent / filename).write_bytes(b"before")
         self.raw = self.work / "raw"
-        shutil.copytree(Path(__file__).parent / "fixtures", self.raw)
+        fixtures = Path(__file__).parent / "fixtures"
+        for name in cache._skill()[0].COLLECTIONS:
+            shutil.copytree(fixtures / name, self.raw / name)
+        for extra in fixtures.glob("*.json"):
+            shutil.copyfile(extra, self.raw / extra.name)
         self.xml = self.raw / "db/DB_工艺.xml"
         self.index = dict(name="DB_工艺", sha256=cache._sha(self.xml))
         self.capture = dict(ok=True, schema=SCHEMA, command="export", cpu_name="CPU", raw_root=str(self.raw),
@@ -133,6 +137,9 @@ class ScanCacheTests(unittest.TestCase):
             self.assertEqual(build.call_count, 4)
 
     def test_offline_and_online_share_one_map_apply_still_rehashes_all_files(self):
+        for path in self.raw.rglob("*.xml"):
+            self.capture["cache_index"].setdefault(path.relative_to(self.raw).as_posix(),
+                                                   dict(name=path.stem, sha256=cache._sha(path)))
         (self.raw / "collector_receipt.json").write_bytes(cache._encoded(self.capture))
         binding = BindingConfig(plc_project_path=str(self.project), hmi_mode="offline_mcs", plc_cpu="CPU")
 
@@ -145,6 +152,9 @@ class ScanCacheTests(unittest.TestCase):
             return {symbol: "CPU.Blocks." + symbol}
 
         state = self.work / "private"
+        for component in ("S7Plus.ui", "AGLink40.dll"):
+            (self.work / component).write_bytes(component.encode())
+        self.enterContext(patch.object(cache, "_vendor", return_value=self.work))
         with patch.object(cache, "_generate", side_effect=generate) as generate_mock, \
                 patch.object(cache, "_online_paths", side_effect=decode) as probe:
             offline = cache.prepare_s7(binding, self.raw, state)

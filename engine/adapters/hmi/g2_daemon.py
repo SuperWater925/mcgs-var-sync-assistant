@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -11,6 +12,15 @@ import subprocess
 import tempfile
 from threading import Lock, Thread
 from uuid import uuid4
+
+
+def g2_timeout():
+    """Allow long-running native imports on slower virtual/shared storage."""
+    try:
+        seconds = float(os.environ.get("MCGS_G2_TIMEOUT", "120"))
+    except ValueError:
+        return 120.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 120.0
 
 
 def _pump(stream, replies):
@@ -56,13 +66,13 @@ class G2Daemon:
             thread.start()
             self._threads.append(thread)
 
-    def _exchange(self, op, timeout=15, **fields):
+    def _exchange(self, op, timeout=None, **fields):
         request_id = uuid4().hex
         data = json.dumps(dict(fields, id=request_id, op=op), ensure_ascii=False)
         self._child.stdin.write((data + "\n").encode("utf-8"))
         self._child.stdin.flush()
         try:
-            line = self._replies.get(timeout=timeout)
+            line = self._replies.get(timeout=g2_timeout() if timeout is None else timeout)
         except Empty as exc:
             raise TimeoutError("AGLink 常驻探针响应超时") from exc
         try:
@@ -76,6 +86,8 @@ class G2Daemon:
         if (report.get("module_verified") is not True or type(report.get("activation")) is not int
                 or report["activation"] < 0):
             raise ValueError("AGLink 原厂初始化或驱动模块核验失败")
+        for warning in report.get("warnings", ()):
+            logging.warning("G2: %s", warning)
         return report
 
     def request(self, exe, pin, vendor, *, staged=None, output=None):

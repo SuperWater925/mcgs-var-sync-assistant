@@ -24,6 +24,7 @@ class _Catalog:
     channels: dict
     variables: dict
     target: dict
+    peers: tuple = ()
 
     def check(self, other, plan):
         if self != other or plan:
@@ -35,9 +36,8 @@ class ProComments(unittest.TestCase):
     def test_native_length_and_normalization(self):
         self.assertEqual(notes.comment("  中文\r\n\" / 英文 \t"), "中文\n\" / 英文")
         self.assertEqual(notes.comment("🧪" * 2048), "🧪" * 2048)
-        for invalid in ("🧪" * 2048 + "a", "x\0y"):
-            with self.assertRaises(ValueError):
-                notes.comment(invalid)
+        self.assertEqual(notes.comment("🧪" * 2048 + "a"), "🧪" * 2048)
+        self.assertEqual(notes.comment("x\0y"), "xy")
 
     @unittest.skipUnless(native_enabled() and sys.platform == "win32" and all(
         p.is_file() and not p.is_symlink() for p in (sample("PRO_BLANK_PROJECT"), fixtures._MANIFEST,
@@ -51,7 +51,7 @@ class ProComments(unittest.TestCase):
             target = Path(shutil.copyfile(source, work / "注释.MCP"))
             raw = fixtures._RAW
             capture = fixtures._json(raw / "collector_receipt.json")
-            binding = ProBindingConfig(hmi_project_path=str(target), hmi_mode="offline_mcp",
+            binding = ProBindingConfig(hmi_device="设备0", hmi_project_path=str(target), hmi_mode="offline_mcp",
                 plc_project_path=fixtures._json(fixtures._MANIFEST)["project"]["path"], plc_cpu="G2_PLC_1",
                 hmi_options=dict(tia_tags_manifest=str(fixtures._MANIFEST), cache_receipt=str(fixtures._CACHE_RECEIPT)))
             adapter = McgsProAdapter(work)

@@ -25,10 +25,10 @@ internal sealed class EngineLauncher
     private readonly string? _startupName;
     private Task<string>? _exit;
 
-    internal EngineLauncher(string? root, int port, Func<CancellationToken, Task<HealthInfo>> health)
-        : this(health, ct => Task.Run(() => StartAndObserveAsync(root, port, ct), ct))
+    internal EngineLauncher(string? root, StartupOptions options, Func<CancellationToken, Task<HealthInfo>> health)
+        : this(health, ct => Task.Run(() => StartAndObserveAsync(root, options, ct), ct))
     {
-        _startupName = $@"Local\PlcMcgsSync.Start.{port}";
+        _startupName = $@"Local\PlcMcgsSync.Start.{options.Port}";
     }
 
     internal EngineLauncher(Func<CancellationToken, Task<HealthInfo>> health,
@@ -36,40 +36,74 @@ internal sealed class EngineLauncher
     {
         _health = health;
         _start = start;
-        _timeout = timeout ?? TimeSpan.FromSeconds(15);
+        _timeout = timeout ?? TimeSpan.FromSeconds(60);
         _interval = interval ?? TimeSpan.FromMilliseconds(300);
     }
 
-    internal static string ResolvePython(string engineRoot, string? pathEnv = null)
+    internal static string ResolvePython(string engineRoot, string? pathEnv = null, string? requested = null)
     {
-        var bundled = Path.Combine(engineRoot, "runtime", "python", "python.exe");
-        if (File.Exists(bundled)) return Path.GetFullPath(bundled);
-
+        var names = new[] { "python.exe", "python3.exe", "py.exe" };
+        if (!string.IsNullOrWhiteSpace(requested))
+        {
+            requested = requested.Trim('"');
+            if (requested.IndexOfAny(['\\', '/']) >= 0 || Path.IsPathRooted(requested))
+            {
+                var explicitPath = Path.GetFullPath(requested);
+                if (File.Exists(explicitPath)) return explicitPath;
+                throw new InvalidOperationException($"找不到指定的 Python 文件 {explicitPath}");
+            }
+            names = requested.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                ? [requested] : [requested + ".exe", requested];
+        }
+        else
+        {
+            foreach (var subdir in new[] { @"runtime\python", @".venv\Scripts", @"venv\Scripts" })
+            {
+                var bundled = Path.Combine(engineRoot, subdir, "python.exe");
+                if (File.Exists(bundled)) return Path.GetFullPath(bundled);
+            }
+        }
         foreach (var entry in (pathEnv ?? Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
         {
             var directory = entry.Trim().Trim('"');
             if (!Path.IsPathFullyQualified(directory)) continue;
+            foreach (var name in names)
             try
             {
-                var python = Path.GetFullPath(Path.Combine(directory, "python.exe"));
-                if (!python.EndsWith(@"\Microsoft\WindowsApps\python.exe", StringComparison.OrdinalIgnoreCase)
-                    && File.Exists(python)) return python;
+                var python = Path.GetFullPath(Path.Combine(directory, name));
+                if ((requested != null || !python.Contains(@"\Microsoft\WindowsApps\",
+                        StringComparison.OrdinalIgnoreCase) || name == "py.exe") && File.Exists(python)) return python;
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                // Ignore malformed PATH entries and continue looking for a usable interpreter.
+                // Ignore malformed PATH entries and keep looking.
             }
         }
-        throw new InvalidOperationException(@"找不到 Python。请完整解压绿色包，检查 runtime\python\python.exe 是否存在，或安装 Python 3.11 及以上版本并添加到 PATH。");
+        throw new InvalidOperationException(@"找不到 Python。请检查 --python、runtime\python\python.exe、.venv 或 PATH 中的 Python 3.11 及以上版本。");
     }
 
     internal static ProcessStartInfo CreateStartInfo(string engineRoot, int port, string? pathEnv = null) =>
-        new(ResolvePython(engineRoot, pathEnv))
+        CreateStartInfo(engineRoot, new StartupOptions(port), pathEnv);
+
+    internal static ProcessStartInfo CreateStartInfo(string engineRoot, StartupOptions options, string? pathEnv = null)
+    {
+        var start = new ProcessStartInfo(ResolvePython(engineRoot, pathEnv, options.Python))
         {
             WorkingDirectory = engineRoot, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8,
-            ArgumentList = { "-B", "-X", "utf8", "-m", "engine.cli", "serve", "--port", port.ToString(CultureInfo.InvariantCulture) }
+            RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8
         };
+        var args = start.ArgumentList;
+        if (Path.GetFileName(start.FileName).Equals("py.exe", StringComparison.OrdinalIgnoreCase)) args.Add("-3");
+        foreach (var arg in new[] { "-B", "-X", "utf8", "-m", "engine.cli", "serve", "--port",
+                     options.Port.ToString(CultureInfo.InvariantCulture) }) args.Add(arg);
+        if (options.Host != "127.0.0.1")
+        {
+            args.Add("--host");
+            args.Add(options.Host.Trim('[', ']'));
+        }
+        if (options.Db != null) { args.Add("--db"); args.Add(options.Db); }
+        return start;
+    }
 
     internal static bool IsConnectionRefused(Exception error)
     {
@@ -129,11 +163,13 @@ internal sealed class EngineLauncher
         }
     }
 
-    private static async Task<string> StartAndObserveAsync(string? root, int port, CancellationToken token)
+    private static async Task<string> StartAndObserveAsync(string? root, StartupOptions options, CancellationToken token)
     {
+        if (!options.Endpoint.IsLoopback || options.Url != null)
+            throw new ServiceStartException("无法连接指定的服务，请核对地址。", options.Address);
         if (root == null)
             throw new ServiceStartException("找不到本地服务程序，请完整解压绿色包。", "未找到 engine/server.py。");
-        var start = CreateStartInfo(root, port);
+        var start = CreateStartInfo(root, options);
         token.ThrowIfCancellationRequested();
         using var process = new Process { StartInfo = start };
         try

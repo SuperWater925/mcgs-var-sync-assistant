@@ -81,11 +81,12 @@ def shared_bridge_payload(skill, read, *, verify_generated=False):
         raise ValueError('The precompiled bridge differs from the current shared transport contract')
     recorded = source_rows(manifest, 'source_inputs')
     expected = {row['file']: row['sha256'] for row in bridge_source_inputs(skill)}
-    if recorded != expected:
+    if any(recorded.get(name) != digest for name, digest in expected.items()) or any(
+            sha256(bundle._inside(skill, name).read_bytes()) != digest for name, digest in recorded.items()):
         raise ValueError('The precompiled bridge was built from different shared bridge inputs')
 
     generated = source_rows(manifest, 'sources', windows_paths=True)
-    if set(generated) != {f'source/{name}' for name in (*BOOTSTRAP_SOURCES, 'PortableEntry.cs')}:
+    if not {f'source/{name}' for name in (*BOOTSTRAP_SOURCES, 'PortableEntry.cs')}.issubset(generated):
         raise ValueError('The portable bootstrap generated-source list differs')
     if verify_generated:
         for name, digest in generated.items():
@@ -94,9 +95,10 @@ def shared_bridge_payload(skill, read, *, verify_generated=False):
 
     names = {contract[key] for key in ('bridge_file', 'hook_file', 'client_file')}
     entries = manifest.get('artifacts')
-    if (not isinstance(entries, list) or len(entries) != len(names)
+    if (not isinstance(entries, list)
             or any(not isinstance(row, dict) or not isinstance(row.get('file'), str) for row in entries)
-            or {row['file'] for row in entries} != names):
+            or len({row['file'].casefold() for row in entries}) != len(entries)
+            or not names.issubset({row['file'] for row in entries})):
         raise ValueError('The current bridge DLL, hook and client must be present exactly once')
     result = {BRIDGE_MANIFEST: manifest_bytes}
     for row in entries:

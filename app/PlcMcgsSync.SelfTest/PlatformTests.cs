@@ -42,10 +42,11 @@ internal static class PlatformTests
         foreach (var (platform, extensions) in new (string, string)[]
         {
             ("tia_portal", "*.ap*"), ("inovance_ifa", "*.fasln;*.inoapp"),
-            ("tabular_plc", "*.csv;*.tsv;*.xlsx"), ("codesys_plcopen", "*.xml"),
+            ("tabular_plc", "*.csv;*.tsv;*.txt;*.xlsx;*.xlsm"), ("codesys_plcopen", "*.xml"),
             ("mcgs_stu", "*.MCS"), ("mcgs_pro", "*.MCP")
         })
-            Check(PlatformOptions.FileFilter(platform).EndsWith("|" + extensions, StringComparison.Ordinal), platform);
+            Check(PlatformOptions.FileFilter(platform).Contains("|" + extensions, StringComparison.Ordinal) &&
+                PlatformOptions.FileFilter(platform).EndsWith("|*.*", StringComparison.Ordinal), platform);
 
         Check(PlatformOptions.FileFilter(PlatformOptions.Xml).StartsWith("PLC 变量文件（XML）", StringComparison.Ordinal) &&
             PlatformOptions.Hint(PlatformOptions.Xml).Contains("PLC 变量文件（XML）"), "文件选择与说明使用同一 XML 名称");
@@ -76,18 +77,18 @@ internal static class PlatformTests
         Reject(tia with { PlcPlatform = "unknown" }, "PlcPlatform");
         Reject(tia with { PlcProjectPath = "相对路径.ap21" }, "PlcProjectPath");
         Reject(tia with { PlcProjectPath = @"D:\x\*.ap21" }, "PlcProjectPath");
-        Reject(tia with { PlcProjectPath = @"D:\x\foo.apx" }, "PlcProjectPath");
-        Reject(tia with { HmiPlatform = "mcgs_pro" }, "HmiProjectPath");
+        Save(tia, tia with { PlcProjectPath = @"D:\x\foo.apx" });
+        Save(tia, tia with { HmiPlatform = "mcgs_pro" });
         Reject(tia with { HmiPlatform = "other" }, "HmiPlatform");
-        Reject(tia with { HmiProjectPath = @"D:\x\wrong.mcp" }, "HmiProjectPath");
-        Reject(tia with { HmiDevice = "" }, "HmiDevice");
+        Save(tia, tia with { HmiProjectPath = @"D:\x\wrong.mcp" });
+        Save(tia, tia with { HmiDevice = "" });
         Reject(tia with { S7PlusDirectionPolicy = "other" }, "S7PlusDirectionPolicy");
         Reject(tia with { SyncPolicy = "other" }, "SyncPolicy");
 
         var ifaDraft = tia with { PlcPlatform = "inovance_ifa", PlcProjectPath = @"D:\试验\项目.fasln", PlcCpu = "" };
         var ifa = Save(tia, ifaDraft, new(Gvls: " GVL_工艺，GVL_温度; gvl_工艺  ",
             Vendor: "modbus", Prefixes: "忽略"));
-        Check(ifa.PlcCpu == "" && ifa.S7PlusDirectionPolicy == "native", "iFA 支持自动识别且不沿用博图读写权限设置");
+        Check(ifa.PlcCpu == "" && ifa.S7PlusDirectionPolicy == "tia", "iFA 支持自动识别且保留独立的驱动权限设置");
         Check(!PlatformOptions.HasRawRoot(ifa) && !ifa.PlcFilter.ContainsKey("include_containers"), "切换时解除旧工程筛选");
         Check(ifa.PlcFilter["extra"].GetProperty("custom").GetBoolean(), "保留自定义扩展");
         Check(ifa.PlcFilter["include_gvls"].EnumerateArray().Select(x => x.GetString())
@@ -96,12 +97,15 @@ internal static class PlatformTests
             ifa.PlcFilter["ifa_mode"].GetString() == "offline", "默认离线及地址");
         Check(!ifa.PlcFilter.ContainsKey("vendor") && !ifa.PlcFilter.ContainsKey("include_prefixes"), "忽略隐藏输入");
         var online = Save(ifa, ifa, new(UseOpenApi: true, IfaAddress: "http://localhost:9000/"));
-        Check(PlatformOptions.FromBinding(online) == new PlatformOptions(UseOpenApi: true, IfaAddress: "http://localhost:9000"),
+        Check(PlatformOptions.FromBinding(online) == new PlatformOptions(UseOpenApi: true, IfaAddress: "http://localhost:9000/"),
             "启用 OpenApi 并清除 GVL");
         foreach (string path in new[] { @"D:\项目\内容.INOAPP", @"D:\项目\目录", @"D:\项目\目录.v1\" })
             Save(tia, ifaDraft with { PlcProjectPath = path });
-        Reject(ifaDraft with { PlcProjectPath = @"D:\项目\错误.csv" }, "PlcProjectPath");
-        foreach (string address in new[] { "http://127.0.0.1:9001", "http://192.0.2.10:9000", "ftp://localhost:9000" })
+        Save(tia, ifaDraft with { PlcProjectPath = @"D:\项目\错误.csv" });
+        foreach (string address in new[] { "http://127.0.0.1:9001", "http://192.0.2.10:9000", "https://api.example:8443/CaseSensitive/" })
+            Check(Save(tia, ifaDraft, new(UseOpenApi: true, IfaAddress: address)).PlcFilter["ifa_addr"].GetString() == address,
+                "在线地址保留端口和大小写");
+        foreach (string address in new[] { "ftp://localhost:9000", "invalid" })
             Reject(ifaDraft, "IfaAddress", new(UseOpenApi: true, IfaAddress: address));
 
         var table = Save(ifa, ifa with { PlcPlatform = "tabular_plc", PlcProjectPath = @"D:\试验\表.XLSX" },
@@ -111,12 +115,12 @@ internal static class PlatformTests
             "厂商与过滤前缀");
         foreach (string ext in new[] { ".csv", ".tsv" })
             Save(tia, table with { PlcProjectPath = @"D:\现场\数据" + ext });
-        Reject(table with { PlcProjectPath = @"D:\现场\旧表.xls" }, "PlcProjectPath");
+        Save(tia, table with { PlcProjectPath = @"D:\现场\旧表.xls" });
         var xml = Save(table, table with { PlcPlatform = "codesys_plcopen", PlcProjectPath = @"D:\试验\工程.XML" },
             new(Vendor: "codesys", Prefixes: "GVL."));
         Check(xml.PlcFilter["vendor"].GetString() == "codesys" &&
             xml.PlcFilter["include_prefixes"][0].GetString() == "GVL.", "XML 厂商和前缀");
-        Reject(xml with { PlcProjectPath = @"D:\x\wrong.csv" }, "PlcProjectPath");
+        Save(tia, xml with { PlcProjectPath = @"D:\x\wrong.csv" });
 
         var legacy = table with
         {

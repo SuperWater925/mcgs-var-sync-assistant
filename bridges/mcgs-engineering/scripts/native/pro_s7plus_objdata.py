@@ -23,7 +23,6 @@ def _load_format():
 
 
 _format = _load_format()
-_observed_new_record_versions = (struct.pack("<f", 12.0), struct.pack("<f", 13.0))
 
 
 @dataclass(frozen=True)
@@ -107,8 +106,7 @@ def serialize_objdata_blob(original_raw, version, objects):
     validate_objects(objects)
     body = struct.pack("<I", len(objects)) + b"".join(obj.encode() for obj in objects)
     plain = version + struct.pack("<I", len(body)) + body
-    if plain != original and version not in _observed_new_record_versions:
-        raise ValueError("New scalar encoding has no golden example for this ObjData header")
     if plain != original:
-        _format.variables(plain)
+        if _format.pack_variables(_format.variables(plain)) != plain:
+            raise ValueError("Pro ObjData candidate failed format roundtrip")
     return envelope.pack_like(original_raw, plain)

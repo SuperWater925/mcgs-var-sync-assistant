@@ -46,7 +46,7 @@ class UnifiedIntegration(unittest.TestCase):
 
     def binding(self, plc="tia_portal", hmi="mcgs_stu", **changes):
         source = SOURCES[plc]
-        options = dict(plc_platform=plc, hmi_platform=hmi, name=plc + hmi,
+        options = dict(hmi_device="设备0", plc_platform=plc, hmi_platform=hmi, name=plc + hmi,
                        plc_project_path=str(source), plc_cpu="PLC_1",
                        hmi_project_path=str(self.root / ("source.MCP" if hmi == "mcgs_pro" else "source.MCS")))
         if source.is_dir():
@@ -82,9 +82,10 @@ class UnifiedIntegration(unittest.TestCase):
                         self.assertEqual(scan["execution_mode"], "read_only")
                         self.assertGreater(scan["plan"]["summary"]["total_items"], 0)
                         self.assertFalse(scan["real_write_supported"])
-                        for command in (self.engine.apply, self.engine.rollback):
-                            with self.assertRaisesRegex(ValueError, "仅支持只读比对"):
-                                command(bid, scan["run_id"])
+                        with self.assertRaisesRegex(ValueError, "仅支持只读比对"):
+                            self.engine.apply(bid, scan["run_id"])
+                        with self.assertRaises(KeyError):
+                            self.engine.rollback(bid, scan["run_id"])
                         self.assertEqual(self.db.list_backups(bid), [])
                         continue
                     self.assertEqual(scan["execution_mode"], "offline_mcp" if target == "mcgs_pro" else
@@ -113,7 +114,7 @@ class UnifiedIntegration(unittest.TestCase):
             variables.append(HmiVariableRecord(name, i, 2, is_system=i == 54))
             refs[name] = VariableReferenceReport(name, i, i == 54, (), ("画面/温度",) if i == 52 else (), i != 53)
         hmi.store(b, channels, variables, refs)
-        shutil.copyfile(raw / "changed_DB.xml", raw / "db/DB_工艺.xml")
+        shutil.copyfile(raw / "changed_DB.xml.input", raw / "db/DB_工艺.xml")
         return b, self.engine.scan(bid)
 
     def test_one_mixed_commit_per_target_and_exact_rollback(self):
@@ -179,14 +180,14 @@ class UnifiedIntegration(unittest.TestCase):
         initial = next(i for i in self.engine.scan(bid)["plan"]["items"]
                        if i["symbolic_path"] == "DB_工艺.温度设定")
         self.assertEqual((initial["hmi_var_name"], initial["execution_tier"]),
-                         ("设备0_PLC_Blocks_DB_工艺_温度设定", "auto_apply"))
+                         ("设备A_" + "炉" * 35 + "温度设定", "auto_apply"))
         self.assertFalse(self.db.list_backups(bid))
         naming = {"steps": [{"kind": "prefix", "pattern": "DB_工艺.", "replacement": "设备A_"}]}
         b = self.engine.save_binding(replace(b, hmi_options={"naming_rules": naming}))
         first = self.engine.scan(bid, auto_execute_safe=True)
         alias = next(i["hmi_var_name"] for i in first["plan"]["items"]
                      if i["symbolic_path"] == "DB_工艺.温度设定")
-        self.assertEqual(alias, initial["hmi_var_name"])
+        self.assertEqual(alias, "设备A_温度设定")
 
         filters = dict(b.plc_filter, filter_rules={"exclude_regex": ["温度设定$"]})
         self.engine.save_binding(replace(b, plc_filter=filters))
@@ -363,7 +364,7 @@ class UnifiedIntegration(unittest.TestCase):
             self.engine.apply(bid, scan["run_id"], item_ids=[i["item_id"] for i in scan["plan"]["items"]])
         self.assertEqual(self.engine.scan(bid)["plan"]["summary"], scan["plan"]["summary"])
 
-    def test_stale_adoption_and_untrusted_openapi_are_rejected(self):
+    def test_stale_adoption_rejected_and_openapi_watcher_resumed(self):
         b = self.binding()
         bid = b.binding_id
         self.engine.scan(bid, auto_execute_safe=True)
@@ -382,10 +383,12 @@ class UnifiedIntegration(unittest.TestCase):
         self.addCleanup(ipc.close)
         local = self.binding("inovance_ifa", plc_filter={"ifa_mode": "openapi"})
         self.db.set_watch(local.binding_id, True)
-        ipc.resume_watchers()
-        self.assertEqual(ipc.active_watchers, [])
-        with self.assertRaises(ValueError):
+        with patch.object(ipc, "start_watch") as resume:
+            ipc.resume_watchers()
+            resume.assert_called_with(local.binding_id)
+        with patch.object(ipc, "scan", return_value={"ok": True}) as scan:
             dispatch(ipc, "POST", f"/api/bindings/{local.binding_id}/scan", {})
+            scan.assert_called_once()
 
     def test_static_rescan_never_clears_positive_evidence(self):
         from engine.adapters.hmi.mcgs_stu_cleanup import CleanupInventory

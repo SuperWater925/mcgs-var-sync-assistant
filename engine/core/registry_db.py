@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS tag_mappings(
  member_order INTEGER, content_hash TEXT, last_synced_at TEXT, status TEXT, tag_json TEXT NOT NULL,
  PRIMARY KEY(binding_id, normalized_key)
 );
+CREATE TABLE IF NOT EXISTS pending_aliases(
+ binding_id TEXT REFERENCES project_bindings ON DELETE CASCADE, normalized_key TEXT NOT NULL,
+ canonical_key TEXT NOT NULL, symbolic_path TEXT NOT NULL, hmi_var_name TEXT NOT NULL,
+ alias_locked INTEGER NOT NULL, PRIMARY KEY(binding_id, normalized_key)
+);
 CREATE TABLE IF NOT EXISTS block_cache(
  binding_id TEXT REFERENCES project_bindings ON DELETE CASCADE, collection TEXT, block_name TEXT,
  modified_utc TEXT, xml_rel_path TEXT, xml_sha256 TEXT, updated_at TEXT,
@@ -51,6 +56,14 @@ CREATE TABLE IF NOT EXISTS ui_events(
  run_id TEXT, kind TEXT, title TEXT, message TEXT, created_at TEXT
 );
 """
+
+
+class MappingSnapshot(list):
+    """Iterate only synced identities. Pending names cannot stand in for an HMI baseline."""
+
+    def __init__(self, mappings, pending=None):
+        super().__init__(mappings)
+        self.pending_aliases = pending or {}
 
 
 class RegistryDB:
@@ -129,11 +142,19 @@ class RegistryDB:
             raise KeyError(f"找不到记录 {args[-1]}")
         return rows[0]
 
-    @staticmethod
-    def _binding(row):
+    def pending_aliases(self, binding_id):
+        rows = self._all("SELECT normalized_key,canonical_key,symbolic_path,hmi_var_name,alias_locked "
+                         "FROM pending_aliases WHERE binding_id=? ORDER BY rowid", (binding_id,))
+        return {row["normalized_key"]: {**row, "alias_locked": bool(row["alias_locked"])} for row in rows}
+
+    def _binding(self, row):
         row.pop("current_run_id")
         row["plc_filter"] = json.loads(row.pop("plc_filter_json"))
         row["hmi_options"] = json.loads(row.pop("hmi_options_json"))
+        row["hmi_options"].pop("pending_aliases", None)
+        pending = self.pending_aliases(row["binding_id"])
+        if pending:
+            row["hmi_options"]["pending_aliases"] = pending
         row["auto_watch_enabled"] = bool(row["auto_watch_enabled"])
         if row["hmi_mode"] == "simulation":
             row["hmi_mode"] = "auto"
@@ -151,6 +172,8 @@ class RegistryDB:
     def save_binding(self, binding: BindingConfig) -> BindingConfig:
         row = binding.to_dict()
         row["plc_filter_json"] = encode(row.pop("plc_filter"))
+        # Imported names have their own lifecycle; an older form must not replay them.
+        row["hmi_options"].pop("pending_aliases", None)
         row["hmi_options_json"] = encode(row.pop("hmi_options"))
         row["updated_at"] = utc_now()
         with self.transaction() as conn:
@@ -184,20 +207,39 @@ class RegistryDB:
                 raise KeyError(binding_id)
 
     def list_mappings(self, binding_id) -> list[CanonicalTagIR]:
-        rows = self._all("SELECT tag_json FROM tag_mappings WHERE binding_id=? AND status IS NOT 'archived' ORDER BY rowid",
-                         (binding_id,))
-        return [CanonicalTagIR.from_json(row["tag_json"]) for row in rows]
+        with self._lock:
+            rows = self._all("SELECT tag_json FROM tag_mappings WHERE binding_id=? "
+                             "AND status IS NOT 'archived' ORDER BY rowid", (binding_id,))
+            return MappingSnapshot((CanonicalTagIR.from_json(row["tag_json"]) for row in rows),
+                                   self.pending_aliases(binding_id))
 
     def save_mappings(self, binding_id, tags, *, replace_all=False):
         now = utc_now()
+        tags = list(tags)
         with self.transaction() as conn:
             if replace_all:
                 conn.execute("DELETE FROM tag_mappings WHERE binding_id=?", (binding_id,))
+            # An adopted channel can already have the imported spelling. Use
+            # its real ID and path and retain the lock even after a raw reread.
+            pending = self.pending_aliases(binding_id)
+            consumed = set()
+            if pending:
+                for i, tag in enumerate(tags):
+                    alias = pending.get(tag.normalized_key)
+                    if alias and alias["hmi_var_name"].casefold() == tag.hmi_var_name.casefold():
+                        tags[i] = replace(tag, alias_locked=alias["alias_locked"])
+                        consumed.add(tag.normalized_key)
             conn.executemany("""
                 INSERT OR REPLACE INTO tag_mappings VALUES(:binding_id,:canonical_key,:normalized_key,
                  :symbolic_path,:hmi_channel_path,:hmi_var_id,:hmi_var_name,:alias_locked,:canonical_type,
                  :mcgs_kind,:access,:comment,:db_bit_offset,:member_order,:content_hash,:now,'synced',:tag_json)
             """, (dict(vars(t), binding_id=binding_id, now=now, tag_json=t.to_json()) for t in tags))
+
+            # A refresh or restored backup may report a different actual
+            # spelling. Keep the requested alias pending until it is observed.
+            if consumed:
+                conn.executemany("DELETE FROM pending_aliases WHERE binding_id=? AND normalized_key=?",
+                                 ((binding_id, key) for key in consumed))
 
     def delete_mapping(self, binding_id, key):
         with self.transaction() as conn:
@@ -217,16 +259,13 @@ class RegistryDB:
                     raise ValueError("旧变量的绑定记录已变化，请重新点击“仅对比查看”。")
 
     def set_alias(self, binding_id, key, name, locked=True):
-        """Record an alias observed in the HMI. Invalidate plans issued before the edit."""
-        if not name.strip() or any(ord(c) < 32 for c in name):
-            raise ValueError("无效的 MCGS 别名")
+        """Use the same atomic path for synced mappings and future additions."""
+        from .mapping_rules import AliasLockTableIO
         with self.transaction():
-            tags = {t.normalized_key: t for t in self.list_mappings(binding_id)}
-            tag = tags[key.casefold()]
-            if any(t is not tag and name.casefold() == t.hmi_var_name.casefold() for t in tags.values()):
-                raise ValueError("已有同名变量")
-            self.save_mappings(binding_id, [replace(tag, hmi_var_name=name, alias_locked=locked)])
-            self.invalidate(binding_id)
+            plan = AliasLockTableIO.preview(
+                [{"canonical_key": key, "hmi_var_name": name, "alias_locked": locked}],
+                self.list_mappings(binding_id), binding_id=binding_id)
+            AliasLockTableIO.apply(self, binding_id, plan)
 
     def list_blocks(self, binding_id):
         return self._all("SELECT * FROM block_cache WHERE binding_id=? ORDER BY xml_rel_path", (binding_id,))

@@ -32,6 +32,7 @@ namespace McgsInternalBridge {
             readonly SetByteCount resizeBytes;
             readonly PP assignWide;
             readonly S7Channel status;
+            internal S7Channel StatusBinding { get { return status; } }
             readonly string originalHash;
             internal readonly List<S7Channel> Channels;
             internal readonly byte[] Blob;
@@ -180,8 +181,7 @@ namespace McgsInternalBridge {
                 BindRoles(out resize, out resizeBytes);
                 assignWide = api.Shared.Bind<PP>("CStringAssignWide");
                 UiPath = CString(NativeMemory.Add(device, Ui), 65536);
-                Check(String.Equals(Path.GetFileName(UiPath), "Siemens_S7plus_1200_1500_Tag.ui",
-                    StringComparison.OrdinalIgnoreCase), "device UI name differs");
+                Check(ProS7Driver.IsTagDriver(UiPath), "device UI name differs");
                 Check(NativeMemory.I32(device, 0x54) == 0, "target is not a leaf device");
                 status = ReadRow(NativeMemory.Add(device, Status));
                 Channels = ReadRows(device);
@@ -246,8 +246,8 @@ namespace McgsInternalBridge {
             void PrepareRows(IntPtr temporary, List<S7Channel> wanted, int batchSize) {
                 IntPtr first;
                 Check(Count(temporary, out first) == 0, "private factory returned populated device");
-                for (int offset = 0; offset < wanted.Count; offset += batchSize) {
-                    int end = Math.Min(checked(offset + batchSize), wanted.Count);
+                for (int offset = 0; offset < wanted.Count; ) {
+                    int end = offset + Math.Min(batchSize, wanted.Count - offset);
                     resize(NativeMemory.Add(temporary, Vector), end);
                     Check(Count(temporary, out first) == end, "resize returned unexpected row count");
                     for (int i = offset; i < end; ++i) {
@@ -263,6 +263,7 @@ namespace McgsInternalBridge {
                         Marshal.WriteInt32(record, 24, item.Enabled);
                         Marshal.WriteInt32(record, 28, item.Query);
                     }
+                    offset = end;
                 }
             }
 
@@ -293,7 +294,7 @@ namespace McgsInternalBridge {
                 Check(CanPublish, BlockReason);
                 Check(payload != null && payload.Length >= 40 && payload.Length <= 128 * 1024 * 1024,
                     "invalid private configuration extent");
-                Check(batchSize >= 1 && batchSize <= 4500 && additions != null, "invalid channel batch");
+                Check(batchSize >= 1 && additions != null, "invalid channel batch");
                 var wanted = new List<S7Channel>(Channels);
                 if (rebind != null) foreach (var pair in rebind) {
                     var old = Channels[pair.Key];

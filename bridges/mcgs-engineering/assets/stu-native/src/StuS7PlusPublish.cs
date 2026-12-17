@@ -148,7 +148,9 @@ namespace McgsInternalBridge {
                 private const int MaxBytes = 128 * 1024 * 1024;
                 private readonly StuS7PlusRoleBinding roles;
                 private readonly IntPtr controller, fileOwner, aliasObject, originalName, stagedName, pathString;
-                private readonly string originalAlias, originalPath, originalDigest, stagePath, expectedDigest;
+                private readonly string originalPath, originalDigest, stagePath, expectedDigest;
+                private readonly byte[] originalKey, selectedKey;
+                private bool keyChanged;
                 private readonly int expectedLength;
                 private readonly NativeVoid destroy;
                 private readonly S7PlusPublishReadCache read;
@@ -156,7 +158,7 @@ namespace McgsInternalBridge {
                 private bool redirected;
 
                 internal S7PlusCachePublication(StuS7PlusRoleBinding roles, IntPtr controller, byte[] bytes,
-                    string directory, Dictionary<string, object> result) {
+                    string directory, Dictionary<string, object> result, string persisted, string selected) {
                     Require(bytes != null && bytes.Length >= 8 && bytes.Length <= MaxBytes &&
                         BitConverter.ToUInt64(bytes, 0) == 0x00004b4e494c4741UL,
                         "Stu S7Plus raw cache has an invalid AGLINK header or extent.");
@@ -178,13 +180,12 @@ namespace McgsInternalBridge {
                     Require(originalPath.Length == 0 || Path.IsPathRooted(originalPath),
                         "Stu S7Plus raw-cache predecessor path is relative.");
                     originalDigest = File.Exists(originalPath) ? FingerprintCache() : null;
-                    originalAlias = Digest(ReadS7PlusAlias(aliasObject));
+                    originalKey = ReadS7PlusAlias(aliasObject);
+                    Require(DecodeS7PlusKey(originalKey) == persisted, "Stu S7Plus project key changed during planning.");
+                    selectedKey = StuNameComparer.Instance.Equals(persisted, selected) ? originalKey : EncodeS7PlusKey(selected);
                     expectedLength = bytes.Length;
                     expectedDigest = Digest(bytes);
                     var folder = new DirectoryInfo(Path.GetFullPath(directory));
-                    for (var entry = folder; entry != null; entry = entry.Parent)
-                        Require(!entry.Exists || (entry.Attributes & FileAttributes.ReparsePoint) == 0,
-                            "Stu S7Plus publish directory contains a redirected path.");
                     Directory.CreateDirectory(folder.FullName);
                     stagePath = Path.Combine(folder.FullName, Guid.NewGuid().ToString("N") + "_2");
                     var construct = S7PlusPublishBind<S7PlusPublishPointer>(roles.MfcCStringConstruct);
@@ -254,10 +255,16 @@ namespace McgsInternalBridge {
                     }
                 }
 
+                private void SetKey(byte[] bytes) {
+                    StuS7PlusNative.AssignProjectKey(roles, aliasObject, bytes);
+                    Require(Digest(ReadS7PlusAlias(aliasObject)) == Digest(bytes),
+                        "Stu S7Plus PLC project key did not read back.");
+                }
+
                 internal void Check(bool expectRedirected) {
                     Require(redirected == expectRedirected && S7PlusPtr(controller, 0x90) == fileOwner &&
                         S7PlusPtr(controller, roles.DeviceProjectKeyOffset) == aliasObject &&
-                        Digest(ReadS7PlusAlias(aliasObject)) == originalAlias &&
+                        Digest(ReadS7PlusAlias(aliasObject)) == Digest(keyChanged ? selectedKey : originalKey) &&
                         S7PlusPtr(fileOwner, 0) == (expectRedirected ? stagedName : originalName) &&
                         S7PlusPtr(pathString, 0) == (expectRedirected ? originalName : stagedName),
                         "Stu S7Plus native cache owner, filename or PLC display alias changed.");
@@ -271,6 +278,15 @@ namespace McgsInternalBridge {
                     Marshal.WriteIntPtr(fileOwner, stagedName);
                     Marshal.WriteIntPtr(pathString, originalName);
                     redirected = true;
+                    if (selectedKey != originalKey) {
+                        try {
+                            SetKey(selectedKey);
+                            keyChanged = true;
+                        } catch {
+                            SetKey(originalKey);
+                            throw;
+                        }
+                    }
                     VerifyPublished();
                 }
 
@@ -280,12 +296,17 @@ namespace McgsInternalBridge {
                         (File.Exists(originalPath) ? FileDigest(originalPath) : null) == originalDigest,
                         "Stu S7Plus native raw cache or original cache differs.");
                     result["publish_raw_cache_verified"] = true;
-                    result["publish_plc_alias_preserved"] = true;
+                    result["publish_plc_alias_preserved"] = !keyChanged;
+                    result["publish_project_key_verified"] = true;
                 }
 
                 internal void Restore() {
                     if (!redirected) return;
                     Check(true);
+                    if (keyChanged) {
+                        SetKey(originalKey);
+                        keyChanged = false;
+                    }
                     RequireS7PlusWritableWord(fileOwner);
                     Marshal.WriteIntPtr(fileOwner, originalName);
                     Marshal.WriteIntPtr(pathString, stagedName);
@@ -300,7 +321,8 @@ namespace McgsInternalBridge {
                 public void Dispose() {
                     destroy(pathString);
                     Marshal.FreeHGlobal(pathString);
-                    if (!redirected) File.Delete(stagePath);
+                    if (!redirected && File.Exists(stagePath) && FileDigest(stagePath) == expectedDigest)
+                        File.Delete(stagePath);
                     result["publish_staged_cache_retained"] = redirected;
                 }
             }
@@ -308,7 +330,7 @@ namespace McgsInternalBridge {
             private static byte[] ReadS7PlusAlias(IntPtr aliasObject) {
                 int length = StuNativeProfile.Word(aliasObject, 16);
                 int capacity = StuNativeProfile.Word(aliasObject, 20);
-                Require(capacity >= 15 && capacity <= 65535 && length >= 0 && length <= capacity,
+                Require(capacity >= 15 && length >= 0 && length <= capacity && length < Int32.MaxValue,
                     "Stu S7Plus PLC display alias layout is invalid.");
                 IntPtr value = capacity < 16 ? aliasObject : S7PlusPtr(aliasObject, 0);
                 Require(StuNativeProfile.Readable(value, length + 1, false) && Marshal.ReadByte(value, length) == 0,
@@ -318,7 +340,19 @@ namespace McgsInternalBridge {
                 return bytes;
             }
 
-            private string ReadS7PlusLiveProjectKey(DeviceRecord target, StuS7PlusRoleBinding roles) {
+            private static string DecodeS7PlusKey(byte[] bytes) {
+                string value = new UTF8Encoding(false, true).GetString(bytes);
+                Require(value.IndexOf('\0') < 0, "Embedded NUL in the Stu PLC key.");
+                return value;
+            }
+
+            private static byte[] EncodeS7PlusKey(string value) {
+                Require(!String.IsNullOrWhiteSpace(value) && value.IndexOf('\0') < 0, "Invalid Stu PLC key.");
+                return new UTF8Encoding(false, true).GetBytes(value);
+            }
+
+            private string ReadS7PlusLiveProjectKey(DeviceRecord target, StuS7PlusRoleBinding roles,
+                out Dictionary<string, string> aliases) {
                 int size = 0;
                 Require(target.UiModuleHandle == roles.UiModule &&
                     StuNativeProfile.TryReadModuleImageSize(roles.UiModule, out size),
@@ -327,9 +361,8 @@ namespace McgsInternalBridge {
                 Require(roles.DeviceCacheRead != IntPtr.Zero, "Stu S7Plus project-key serializer is unavailable.");
                 var owner = new S7PlusPublishOwner(roles, size, target.WrapperPointer);
                 byte[] bytes = ReadS7PlusAlias(S7PlusPtr(owner.Controller, roles.DeviceProjectKeyOffset));
-                foreach (byte value in bytes)
-                    Require(value >= 0x20 && value <= 0x7e, "Stu S7Plus current PLC project key is not portable ASCII.");
-                return Encoding.ASCII.GetString(bytes);
+                aliases = owner.Tree == IntPtr.Zero ? null : StuS7PlusNative.ReadSavedRoots(roles, owner.Holder);
+                return DecodeS7PlusKey(bytes);
             }
 
             private sealed class S7PlusPublishOwner {
@@ -427,7 +460,7 @@ namespace McgsInternalBridge {
 
                 internal S7PlusPublishLease(StuDocument document, DeviceRecord target, StuS7PlusRoleBinding roles,
                     StuS7PlusNative.DetachedController detached, byte[] rawCache, string cacheStageDir,
-                    Dictionary<string, object> result) {
+                    Dictionary<string, object> result, string persisted, string selected) {
                     this.document = document;
                     this.target = target;
                     this.detached = detached;
@@ -453,9 +486,10 @@ namespace McgsInternalBridge {
                         "Stu S7Plus candidate or null root was already registered.");
                     originalRegistered = original.Tree != IntPtr.Zero && registry.Contains(original.Tree);
                     channelBefore = document.ReadDeviceChannels(target.DataTagPointer, true);
-                    Require(channelBefore.Count == 0 || originalRegistered,
+                    Require(!channelBefore.Exists(row => row.ChIndex != -2) || originalRegistered,
                         "Stu S7Plus existing channels require a registered original tree.");
-                    cache = new S7PlusCachePublication(roles, original.Controller, rawCache, cacheStageDir, result);
+                    cache = new S7PlusCachePublication(roles, original.Controller, rawCache, cacheStageDir, result,
+                        persisted, selected);
                     result["publish_original_tree_materialized"] = original.Tree != IntPtr.Zero;
                     result["publish_original_tree_registered"] = originalRegistered;
                     result["publish_candidate_tree_materialized"] = true;
@@ -537,7 +571,7 @@ namespace McgsInternalBridge {
                     register(candidate.Tree, original.Extra, 1);
                     Require(registry.Contains(candidate.Tree), "Stu S7Plus published tree did not register.");
                     result["publish_new_tree_registered"] = true;
-                    if (channelBefore.Count != 0) {
+                    if (channelBefore.Exists(row => row.ChIndex != -2)) {
                         result["publish_disposition"] = "sync_existing_channels";
                         syncAttempted = true;
                         Require(sync(target.DataTagPointer) && ChannelsMatch(false),
@@ -625,13 +659,15 @@ namespace McgsInternalBridge {
             }
 
             private S7PlusPublishLease PrepareS7PlusPublication(DeviceRecord target, StuS7PlusRoleBinding roles,
-                byte[] inner, byte[] cache, string cacheStageDir, Dictionary<string, object> result) {
+                byte[] inner, byte[] cache, string cacheStageDir, Dictionary<string, object> result,
+                string persisted, string selected) {
                 VerifyFeature(Abi, DeviceFreeTagImportAction);
                 Require(target.IsTagDevice && target.WrapperPointer != IntPtr.Zero && target.ColdLoaded,
                     "Stu S7Plus publication target is not available.");
                 var detached = StuS7PlusNative.OpenDetached(roles, inner);
                 try {
-                    return new S7PlusPublishLease(this, target, roles, detached, cache, cacheStageDir, result);
+                    return new S7PlusPublishLease(this, target, roles, detached, cache, cacheStageDir, result,
+                        persisted, selected);
                 } catch {
                     detached.Dispose();
                     throw;

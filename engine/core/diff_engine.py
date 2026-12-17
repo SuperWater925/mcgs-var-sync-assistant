@@ -233,11 +233,11 @@ def build_plan(baseline_tags: Iterable[Tag], plc_tags: Iterable[Tag],
             safe = True
         references = ch.references if ch else (None if needs_check else [])
         if old:
-            # Raw PLC comparisons can describe an isolated comment update
-            # before usage is known. The inventory join still requires proof.
-            eligible = not references if action == Action.UPDATE_METADATA else ch is not None and references == []
-            safe = (safe and eligible and not protected_name(name)
-                    and not (ch and (ch.hmi_channel_path or ch.symbolic_path).endswith(("通讯状态", "通信状态"))))
+            preserves_identity = (action == Action.UPDATE_METADATA or
+                                  action in (Action.UPDATE_ACCESS, Action.UPDATE_TYPE) and new
+                                  and old.mcgs_kind == new.mcgs_kind)
+            eligible = action == Action.UPDATE_METADATA or ch is not None and (preserves_identity or references == [])
+            safe = safe and eligible and not protected_name(name)
         items.append(DiffItem(
             item_id=f"diff_{len(items) + 1:03d}", action=action,
             execution_tier="auto_apply" if safe and policy == "option_a" else "require_confirm",

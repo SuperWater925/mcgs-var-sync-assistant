@@ -23,7 +23,7 @@ class RouteTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.project = self.root / "现场.MCS"
         self.project.write_bytes(b"test target")
-        self.binding = BindingConfig(hmi_project_path=str(self.project))
+        self.binding = BindingConfig(hmi_device="设备0", hmi_project_path=str(self.project))
         self.processes = self.enterContext(patch.object(route, "_stu_processes", return_value={}))
         self.transport, self.owner_query = route._ps, route._peer_has_handle
         self.cli = self.enterContext(patch.object(route, "_ps", side_effect=self.receipt))
@@ -125,8 +125,7 @@ class RouteTests(unittest.TestCase):
             route.verify_stu_reuse(chosen, self.root, digest)
         self.peer.return_value = False
         self.connect(11, self.project)
-        with self.assertRaisesRegex(ValueError, "其他实例"):
-            route.verify_stu_reuse(chosen, self.root, digest)
+        self.assertEqual(route.verify_stu_reuse(chosen, self.root, digest), chosen)
         del self.processes.return_value[11]
         self.connect(42, self.project, created=3456)
         with self.assertRaisesRegex(ValueError, "身份变化"):
@@ -223,7 +222,7 @@ class RouteTests(unittest.TestCase):
     def test_pro_scope_native_identity_and_offline_fallback(self):
         project = self.root / "现场.MCP"
         project.write_bytes(b"Pro")
-        self.binding = BindingConfig(hmi_platform="mcgs_pro", hmi_project_path=str(project))
+        self.binding = BindingConfig(hmi_device="设备0", hmi_platform="mcgs_pro", hmi_project_path=str(project))
         self.assertEqual(self.resolve().hmi_mode, "offline_mcp")
         with self.assertRaisesRegex(ValueError, "打开"):
             self.resolve(hmi_mode="online_pro")
@@ -289,7 +288,7 @@ class ProDiscoveryTests(unittest.TestCase):
         self.target.write_bytes(b"Pro")
         self.lock = self.target.with_suffix(".ldb")
         self.lock.write_bytes(b"busy")
-        self.binding = BindingConfig(hmi_platform="mcgs_pro", hmi_project_path=str(self.target))
+        self.binding = BindingConfig(hmi_device="设备0", hmi_platform="mcgs_pro", hmi_project_path=str(self.target))
         self.running = {41: 1234}
         self.opened = {41: self.target}
         self.discover_pro = route._pro_processes
@@ -321,6 +320,11 @@ class ProDiscoveryTests(unittest.TestCase):
 
     def resolve(self, mode="auto", **opts):
         return route.resolve_route(replace(self.binding, hmi_mode=mode, hmi_options=opts), self.work)
+
+    def test_worker_reports_different_project_as_no_match(self):
+        self.catalog.side_effect = RuntimeError("PRO_OTHER_PROJECT")
+        self.assertIsNone(route._online_pro(self.binding, Path(self.binding.hmi_project_path),
+                                             self.work / "connections"))
 
     def test_single_process_reuses_receipt_but_always_checks_current_document(self):
         cfg = self.resolve()

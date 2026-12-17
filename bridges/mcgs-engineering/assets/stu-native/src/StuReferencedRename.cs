@@ -142,10 +142,11 @@ namespace McgsInternalBridge {
                 return graph.Where(edge => UnderReferencePath(edge.Target, target)).ToList();
             }
 
-            private static void RequireExactConsumer(ReferenceRecord before, List<ReferenceEdge> incoming) {
+            private static void RequireExactConsumers(ReferenceRecord before, List<ReferenceEdge> incoming) {
                 Require((before.Status == 0 && incoming.Count == 0) ||
-                    (before.Status == 1 && incoming.Count == 1 && incoming[0].Target == before.Path && incoming[0].Source == before.First),
-                    "The original Stu rename requires zero incoming edges or one exact verified Prog consumer edge.");
+                    (before.Status != 0 && incoming.Any(e => e.Source == before.First) &&
+                     incoming.All(e => e.Target == before.Path)),
+                    "The Stu reference summary does not match the registered Prog edges.");
             }
 
             private void VerifyReferenceGraph(List<ReferenceEdge> before, string oldPath, string replacement) {
@@ -239,31 +240,38 @@ namespace McgsInternalBridge {
             }
 
             private sealed class RenameStrategyScope {
-                internal StrategySelection Consumer;
+                internal readonly List<StrategySelection> Consumers = new List<StrategySelection>();
+                internal readonly Dictionary<IntPtr, string> Wanted = new Dictionary<IntPtr, string>();
                 internal List<object> Preserved;
-                internal string Wanted;
+                internal bool Batch;
             }
 
             private RenameStrategyScope CaptureRenameStrategy(List<StrategyBlock> blocks, IntPtr frame,
-                Dictionary<string, object> options, ReferenceRecord before, string name, string replacement, bool page) {
-                object raw;
-                bool explicitConsumer = options.TryGetValue("expected_consumer", out raw);
-                Require((before.Status == 0 && !explicitConsumer) || (before.Status == 1 && explicitConsumer),
-                    "Stu rename supports no registered consumer or one explicitly selected Prog consumer.");
+                Dictionary<string, object> options, List<ReferenceEdge> incoming, string name, string replacement, bool page) {
                 var result = new RenameStrategyScope();
-                if (explicitConsumer) {
+                object value;
+                result.Batch = options.TryGetValue("expected_consumers", out value);
+                var selectors = result.Batch ? value as System.Collections.IList :
+                    options.TryGetValue("expected_consumer", out value) ? new object[] { value } : new object[0];
+                Require(selectors != null, "Expected a list of Stu Prog selectors.");
+                var sources = new HashSet<string>(StringComparer.Ordinal);
+                var programs = new HashSet<IntPtr>();
+                foreach (object raw in selectors) {
                     var selector = StuNativeProfile.Map(raw);
                     Require(selector.Count == 4 && selector.ContainsKey("block_id") && selector.ContainsKey("block_name") &&
                         selector.ContainsKey("row_index") && selector.ContainsKey("source_sha256_utf16le"),
                         "Use the full original Prog consumer and exact source SHA-256.");
                     var consumer = SelectStrategyProgram(blocks, StuNativeProfile.Number(selector["block_id"]),
                         NativeEngineeringDeliveryLayout.Value(selector, "block_name"), StuNativeProfile.Number(selector["row_index"]));
-                    Require(ReferencePath(consumer.Block.Object) == before.First &&
+                    sources.Add(ReferencePath(consumer.Block.Object));
+                    Require(programs.Add(consumer.Program) &&
                         StrategySourceHash(consumer.Source) == NativeEngineeringDeliveryLayout.Value(selector, "source_sha256_utf16le"),
                         "The selected Prog identity or exact source does not match the registered Stu consumer.");
                     RequireClosedStrategyEditor(frame, consumer.Block);
-                    result.Consumer = consumer;
+                    result.Consumers.Add(consumer);
                 }
+                Require(sources.SetEquals(incoming.Select(e => e.Source)),
+                    "The selected strategy blocks do not cover exactly the registered consumers.");
 
                 foreach (var block in blocks) {
                     var rows = StrategyMembers(block.Complete, "strategy_block_rows");
@@ -283,30 +291,36 @@ namespace McgsInternalBridge {
                             matches++;
                             return replacement;
                         });
-                        if (result.Consumer != null && program == result.Consumer.Program) {
+                        if (programs.Contains(program)) {
                             Require(matches > 0, "The Stu consumer lacks the verified direct page or variable reference in Prog.");
-                            result.Wanted = expected;
-                        } else Require(matches == 0, "A second Stu Prog contains the old direct reference: " + block.Name);
+                            result.Wanted.Add(program, expected);
+                        } else Require(matches == 0, "An unselected Stu Prog contains the old direct reference: " + block.Name);
                     }
                 }
-                result.Preserved = StrategyPreservationProof(blocks, result.Consumer == null ? (IntPtr?)null : result.Consumer.Program);
+                Require(result.Wanted.Count == programs.Count, "Missing Stu strategy program.");
+                result.Preserved = StrategyProjection(blocks, programs);
                 return result;
             }
 
             private void VerifyRenameStrategy(RenameStrategyScope expectation, Dictionary<string, object> receipt) {
                 var current = ReadStrategyBlocks();
-                var old = expectation.Consumer;
-                Require(EqualPayload(expectation.Preserved, StrategyPreservationProof(current, old == null ? (IntPtr?)null : old.Program)),
+                var programs = new HashSet<IntPtr>(expectation.Wanted.Keys);
+                Require(EqualPayload(expectation.Preserved, StrategyProjection(current, programs)),
                     "The original Stu name change altered a different strategy or condition.");
-                if (old == null) return;
-                var actual = SelectStrategyProgram(current, old.Block.Id, old.Block.Name, old.Index);
-                Require(actual.Row == old.Row && actual.Program == old.Program && actual.Source == expectation.Wanted,
-                    "The original Stu Prog did not retain exactly the intended identifier changes.");
-                receipt["strategy_consumer"] = new Dictionary<string, object> {
-                    {"block_id", old.Block.Id}, {"block_name", old.Block.Name}, {"row_index", old.Index},
-                    {"source_before_sha256_utf16le", StrategySourceHash(old.Source)},
-                    {"source_after_sha256_utf16le", StrategySourceHash(actual.Source)}
-                };
+                var rows = new List<Dictionary<string, object>>();
+                foreach (var old in expectation.Consumers) {
+                    var actual = SelectStrategyProgram(current, old.Block.Id, old.Block.Name, old.Index);
+                    Require(actual.Row == old.Row && actual.Program == old.Program && actual.Source == expectation.Wanted[old.Program],
+                        "The original Stu Prog did not retain exactly the intended identifier changes.");
+                    rows.Add(new Dictionary<string, object> {
+                        {"block_id", old.Block.Id}, {"block_name", old.Block.Name}, {"row_index", old.Index},
+                        {"source_linker", ReferencePath(actual.Block.Object)},
+                        {"source_before_sha256_utf16le", StrategySourceHash(old.Source)},
+                        {"source_after_sha256_utf16le", StrategySourceHash(actual.Source)}
+                    });
+                }
+                if (expectation.Batch) receipt["strategy_consumers"] = rows;
+                else if (rows.Count == 1) receipt["strategy_consumer"] = rows[0];
             }
 
             internal void ApplyPageReference(string action, IntPtr mainWindow, object rawOptions, Dictionary<string, object> receipt) {
@@ -316,7 +330,7 @@ namespace McgsInternalBridge {
                 try {
                     VerifyFeature(Abi, action);
                     var options = StuNativeProfile.Map(rawOptions);
-                    Require(options.Count == (editing ? 4 + (options.ContainsKey("expected_consumer") ? 1 : 0) : 2) &&
+                    Require(options.Count == (editing ? 4 + (options.ContainsKey("expected_consumer") || options.ContainsKey("expected_consumers") ? 1 : 0) : 2) &&
                         options.ContainsKey("page_id") && options.ContainsKey("page") &&
                         (!editing || options.ContainsKey("after") && options.ContainsKey("expected_reference")),
                         "Stu page rename needs the exact page, replacement name and current registered reference.");
@@ -335,7 +349,7 @@ namespace McgsInternalBridge {
                         !String.Equals(prior, replacement, StringComparison.OrdinalIgnoreCase),
                         "The new Stu page name must be distinct and fit the original 32-character field without dots or control characters.");
                     before.RequireExpected(options["expected_reference"]);
-                    RequireExactConsumer(before, incoming);
+                    RequireExactConsumers(before, incoming);
                     string newPath = ReplacementPath(before, prior, replacement);
                     Require(ReadReference(newPath).Status == 0 &&
                         !graph.Any(edge => UnderReferencePath(edge.Source, newPath) || UnderReferencePath(edge.Target, newPath)),
@@ -347,7 +361,7 @@ namespace McgsInternalBridge {
                     workbench = OpenAuthoringWorkbench(mainWindow, receipt, "authoring_user_list_index", "user_window_workbench", out frame);
                     CheckRenameRoot();
                     var blocks = ReadStrategyBlocks();
-                    var strategies = CaptureRenameStrategy(blocks, frame, options, before, prior, replacement, true);
+                    var strategies = CaptureRenameStrategy(blocks, frame, options, incoming, prior, replacement, true);
                     var documents = CaptureRenameWindows(pages);
                     IntPtr document = documents[id];
                     RequireEmptyPageProtection(document);
@@ -396,7 +410,7 @@ namespace McgsInternalBridge {
                 try {
                     VerifyFeature(Abi, action);
                     var options = StuNativeProfile.Map(rawOptions);
-                    Require(options.Count == (editing ? 5 + (options.ContainsKey("expected_consumer") ? 1 : 0) : 3) &&
+                    Require(options.Count == (editing ? 5 + (options.ContainsKey("expected_consumer") || options.ContainsKey("expected_consumers") ? 1 : 0) : 3) &&
                         options.ContainsKey("name") &&
                         options.ContainsKey("native_id") && options.ContainsKey("native_type") &&
                         (!editing || options.ContainsKey("after") && options.ContainsKey("expected_reference")),
@@ -415,10 +429,10 @@ namespace McgsInternalBridge {
                     if (!editing) return;
 
                     string replacement = NativeEngineeringDeliveryLayout.Value(options, "after");
-                    Require(kind >= 1 && kind <= 3 && VariableRenameName.IsMatch(replacement),
+                    Require(kind >= 1 && kind <= 3 && ValidStuName(replacement),
                         "The Stu variable rename requires an existing scalar and a valid original identifier.");
                     before.RequireExpected(options["expected_reference"]);
-                    RequireExactConsumer(before, incoming);
+                    RequireExactConsumers(before, incoming);
                     string newPath = ReplacementPath(before, prior, replacement);
                     Require(ReadReference(newPath).Status == 0 &&
                         !graph.Any(edge => UnderReferencePath(edge.Source, newPath) || UnderReferencePath(edge.Target, newPath)),
@@ -441,7 +455,7 @@ namespace McgsInternalBridge {
                     Abi.CheckSlot(service, "data_service", 11, "data_refresh_after_rename");
                     Abi.CheckSlot(service, "data_service", 40, "set_data_module_dirty");
                     var strategies = ReadStrategyBlocks();
-                    var strategyScope = CaptureRenameStrategy(strategies, frame, options, before, prior, replacement, false);
+                    var strategyScope = CaptureRenameStrategy(strategies, frame, options, incoming, prior, replacement, false);
 
                     workbench.Activate();
                     RequireStrategyProjectClean(frame, strategies, receipt);

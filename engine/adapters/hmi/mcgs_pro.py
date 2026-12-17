@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Literal
 
 from engine.ir.models import BindingConfig, HmiChannelSnapshot
 from .base import Execution, HmiCapabilities, IHmiTargetAdapter
@@ -14,11 +13,11 @@ class ProBindingConfig(BindingConfig):
     """Compatibility constructor with Pro defaults for direct bridge users."""
 
     hmi_platform: str = "mcgs_pro"
-    hmi_mode: Literal["auto", "offline_mcp", "online_pro"] = "auto"
+    hmi_mode: str = "auto"
 
     def __post_init__(self):
-        if self.hmi_platform != "mcgs_pro" or self.hmi_mode not in ("auto", "offline_mcp", "online_pro"):
-            raise ValueError("无效的 McgsPro 平台或 hmi_mode")
+        if self.hmi_platform != "mcgs_pro":
+            raise ValueError("无效的 McgsPro 平台")
         super().__post_init__()
 
 
@@ -39,6 +38,8 @@ class McgsProAdapter(IHmiTargetAdapter):
         if not self._can_write(binding):
             return HmiCapabilities("mcgs_pro")
         return HmiCapabilities("mcgs_pro", add=True, update=True,
+                               change_path=binding.hmi_mode in ("auto", "offline_mcp"),
+                               cascade_rename=binding.hmi_mode in ("auto", "offline_mcp"),
                                offline_transaction=binding.hmi_mode in ("auto", "offline_mcp"),
                                online_f4=binding.hmi_mode in ("auto", "online_pro"))
 
@@ -75,7 +76,7 @@ class McgsProAdapter(IHmiTargetAdapter):
             raise ValueError("dry_run 必须为布尔值")
         from .mcgs_pro_bridge import execute_real
         binding = self._native_binding(binding)
-        result = execute_real(binding, list(items), dry_run=dry_run, raw_root=raw_root,
+        result = execute_real(binding, list(items), rename_modes=rename_modes, dry_run=dry_run, raw_root=raw_root,
                               expected_sha256=expected_sha256, backup=backup, run_id=run_id,
                               runner=self.runner)
         return replace(result, channels=_channels(result.channels),

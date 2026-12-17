@@ -10,7 +10,7 @@ namespace TiaOpennessCollector
     internal sealed class Options
     {
         internal string Command, Project, OutDir, Cpu, CacheIndex;
-        internal bool AllowHeadless, ForceFull;
+        internal bool AllowHeadless, AllowUnsaved, ForceFull;
         internal TiaRelease Release;
 
         private static CollectorException Invalid(string message) => new CollectorException("INVALID_ARGUMENT", message);
@@ -23,21 +23,26 @@ namespace TiaOpennessCollector
             var seen = new HashSet<string>();
             for (int i = 1; i < args.Length; i++)
             {
-                string arg = args[i];
+                int separator = args[i].IndexOf('=');
+                string arg = separator < 0 ? args[i] : args[i].Substring(0, separator);
                 if (!seen.Add(arg)) throw Invalid("Duplicate option: " + arg);
                 if (result.Command == "list-sessions") throw Invalid("Unexpected option: " + arg);
                 bool export = result.Command == "export";
-                if (arg == "--attach") continue; // Always prefer an exact match.
-                if (arg == "--allow-headless-open") { result.AllowHeadless = true; continue; }
-                if (arg == "--force-full" && export) { result.ForceFull = true; continue; }
-                if (++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--"))
-                    throw Invalid("Missing value or invalid option: " + arg);
+                if (separator < 0)
+                {
+                    if (arg == "--attach") continue; // Always prefer an exact match.
+                    if (arg == "--allow-headless-open") { result.AllowHeadless = true; continue; }
+                    if (arg == "--allow-unsaved") { result.AllowUnsaved = true; continue; }
+                    if (arg == "--force-full" && export) { result.ForceFull = true; continue; }
+                }
+                string value = separator >= 0 ? args[i].Substring(separator + 1) : ++i < args.Length ? args[i] : null;
+                if (string.IsNullOrWhiteSpace(value)) throw Invalid("Missing value: " + arg);
                 switch (arg)
                 {
-                    case "--project": result.Project = Path.GetFullPath(args[i]); break;
-                    case "--out-dir" when export: result.OutDir = Path.GetFullPath(args[i]); break;
-                    case "--cpu" when export: result.Cpu = args[i]; break;
-                    case "--cache-index" when export: result.CacheIndex = Path.GetFullPath(args[i]); break;
+                    case "--project": result.Project = Path.GetFullPath(value); break;
+                    case "--out-dir" when export: result.OutDir = Path.GetFullPath(value); break;
+                    case "--cpu" when export: result.Cpu = value; break;
+                    case "--cache-index" when export: result.CacheIndex = Path.GetFullPath(value); break;
                     default: throw Invalid("Unknown option: " + arg);
                 }
             }
@@ -46,17 +51,16 @@ namespace TiaOpennessCollector
             if (result.Command == "export" && result.OutDir == null) throw Invalid("Missing --out-dir.");
             result.Release = TiaRelease.ForProject(result.Project);
             if (result.Release == null)
-                throw Invalid("Expected a V14 SP1 to V21 TIA project (.ap14, .ap15, .ap15_1 or .ap16 through .ap21).");
+                throw Invalid("Expected .ap, .als, .ams or .zap followed by a numeric TIA version.");
             if (!File.Exists(result.Project)) throw new CollectorException("PROJECT_NOT_FOUND", result.Project);
             if (result.OutDir != null)
             {
                 string source = Path.GetDirectoryName(result.Project);
-                if (Isolation.Overlaps(result.OutDir, source))
+                bool archive = Path.GetExtension(result.Project).StartsWith(".zap", StringComparison.OrdinalIgnoreCase);
+                if (archive ? Isolation.Overlaps(result.OutDir, result.Project) :
+                    Isolation.Overlaps(result.OutDir, source) ||
+                    Isolation.Overlaps(result.OutDir, Path.GetDirectoryName(Isolation.Canonical(result.Project))))
                     throw Invalid("The export directory must be separate from the TIA project directory.");
-                Isolation.RejectLinks(source);
-                Isolation.RejectLinks(result.OutDir);
-                if ((File.GetAttributes(result.Project) & FileAttributes.ReparsePoint) != 0)
-                    throw Invalid("A linked project file cannot be used for export.");
             }
             return result;
         }
@@ -131,6 +135,17 @@ namespace TiaOpennessCollector
             }
         }
 
+        internal static Cpu SelectCpu(IEnumerable<Cpu> cpus, string selector)
+        {
+            bool Matches(string value) => string.Equals(selector, value, StringComparison.OrdinalIgnoreCase);
+            var matches = cpus.Where(c => string.IsNullOrWhiteSpace(selector) || Matches(c.Name) ||
+                Matches(c.PlcName) || Matches(c.DeviceName) || Matches(c.QualifiedName)).ToArray();
+            if (matches.Length == 0) throw new CollectorException("CPU_NOT_FOUND", selector ?? "No PLC software found.");
+            if (matches.Length > 1) throw new CollectorException("CPU_AMBIGUOUS",
+                "Select one CPU with --cpu: " + string.Join(", ", matches.Select(c => c.QualifiedName ?? c.Name)));
+            return matches[0];
+        }
+
         internal static string Capture(TiaSessionClient session, Options options, Stopwatch watch, long connected)
         {
             var cpus = session.FindCpus();
@@ -142,11 +157,8 @@ namespace TiaOpennessCollector
                     access_mode = session.AccessMode, project = session.InspectSnapshot(),
                     cpus = cpus.Select(c => c.Describe()).ToArray(), elapsed_ms = watch.ElapsedMilliseconds });
             }
-            var matches = cpus.Where(c => options.Cpu == null ||
-                string.Equals(c.Name, options.Cpu, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (matches.Length == 0) throw new CollectorException("CPU_NOT_FOUND", options.Cpu ?? "No PLC software found.");
-            if (matches.Length > 1) throw new CollectorException("CPU_AMBIGUOUS", "Select one CPU with --cpu.");
-            var response = IncrementalExporter.Run(session, matches[0], options, watch);
+            var cpuToExport = SelectCpu(cpus, options.Cpu);
+            var response = IncrementalExporter.Run(session, cpuToExport, options, watch);
             Console.Error.WriteLine("connect_ms={0} collection_ms={1}", connected, watch.ElapsedMilliseconds - connected);
             return response;
         }

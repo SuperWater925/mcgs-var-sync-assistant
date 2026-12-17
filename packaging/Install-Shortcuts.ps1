@@ -12,10 +12,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $root 'scripts\Start-PlcMcgsSync.ps1'
-$app = Join-Path $root 'app\PlcMcgsSync.App\bin\Release\net8.0-windows\PlcMcgsSync.App.exe'
+. "$PSScriptRoot\Portable-Inventory.ps1"
+$app = if (-not $Uninstall) { Join-Path (Get-DesktopOutput $root -AllowDebug) 'PlcMcgsSync.App.exe' }
 $powerShellExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 # 隐藏 PowerShell 控制台。登录启动另给脚本传 -Minimized，由桌面端控制托盘模式。
-$launchArgs = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}"' -f $launcher
+$launchArgs = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $launcher
 
 $override = $null
 if ($PSBoundParameters.ContainsKey('TargetDir')) {
@@ -58,17 +59,22 @@ foreach ($def in $definitions) {
 }
 
 function Test-OwnedShortcut($Shell, $Item, [string]$Path, [switch]$LegacyStartup) {
-    # 旧版登录链接只缺少 -Minimized，仍须精确匹配本安装的标识、路径和全部旧参数。
-    if ($LegacyStartup -and $Item.kind -ne 'Startup') { return $false }
-    $expectedArgs = if ($LegacyStartup) { $launchArgs } else { $Item.arguments }
+    # 旧版快捷方式使用 RemoteSigned 或缺少 -Minimized，仍须精确匹配本安装的标识、路径和全部旧参数。
+    $expectedArgs = @($Item.arguments)
+    if ($LegacyStartup) {
+        $expectedArgs = @($Item.arguments.Replace('ExecutionPolicy Bypass','ExecutionPolicy RemoteSigned'))
+        if ($Item.kind -eq 'Startup') {
+            $expectedArgs += $launchArgs,$launchArgs.Replace('ExecutionPolicy Bypass','ExecutionPolicy RemoteSigned')
+        }
+    }
     if (-not [IO.File]::Exists($Path) -or
-        ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        (Get-Item -LiteralPath $Path -Force).LinkType -in 'SymbolicLink','Junction') { return $false }
     $link = $Shell.CreateShortcut($Path)
     try {
         return ($link.Description -eq $Item.description -and
                 $link.TargetPath -eq $Item.targetPath -and
                 $link.WorkingDirectory -eq $Item.workingDirectory -and
-                $link.Arguments -eq $expectedArgs)
+                $link.Arguments -in $expectedArgs)
     } finally {
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link)
     }

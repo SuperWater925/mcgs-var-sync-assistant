@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, fields, replace
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import json
 import os
 import re
@@ -23,7 +23,7 @@ if __name__ == "__main__":
 from engine.bridge_paths import bridge_root
 from engine.adapters.hmi.mcgs_stu import StuBridge
 from engine.adapters.hmi.mcgs_stu_bridge import RealExecution, _path, _check_backup, _publish, _released, _empty_archive
-from engine.adapters.hmi.mcgs_stu_freetag import DRIVER, _run, _ps, _sha, _symbol, _check_types
+from engine.adapters.hmi.mcgs_stu_freetag import _run, _ps, _sha, _symbol, _check_types, _table_count
 from engine.adapters.hmi.stu_bindings import binding_matches as _binding_matches, freetag_validation, status_id
 from engine.adapters.plc.inovance_ifa import normalize_iec
 from engine.adapters.plc.simaticml import _TYPES
@@ -43,8 +43,6 @@ CASCADE = "cascade_rename"
 KEEP = "keep_hmi_alias"
 OBJ = ("System", "ObjData", "lbContext")
 PROOFS = ("before_roundtrip_exact", "after_roundtrip_exact", "inverse_exact", "tail_preserved")
-TABLES = {"Alarm", "Data", "DDEConnection", "DDEConnectionPoint", "SecurityGroup", "SecurityUser",
-          "Stgy", "System", "Trigger", "WndControl", "WndDevice", "WndUser"}
 
 
 def _require(ok, message):
@@ -64,45 +62,31 @@ class CleanupInventory(JsonModel):
         self.variables = [HmiVariableRecord(**v) if isinstance(v, dict) else v for v in self.variables]
 
 
-def _peer(data, ft):
-    """Accept the measured unbound Smart200 child only. Parse, but never rewrite it."""
-    c = ft.BinaryCursor(data)
-    def header(cls):
-        _require(c.u16() == 65535 and c.u16() == 0 and c.read(c.u16()) == cls, "未知并列设备")
-        c.read_mfc_string()
-        return c.read_mfc_string().value
+def _identifier_patterns(names):
+    return {key: re.compile(r"(?<![\w$])" + re.escape(key) + r"(?!\w)") for key in names if key}
 
-    header(b"CDevHalTcpip")
-    c.read(18)
-    _require(c.u16() == 1 and "Smart200" in header(b"CDeviceDllPlc"), "未验证的并列设备型号")
-    c.read(20)
-    _require(c.read_mfc_string().value.lower().endswith("smart200_ex.ui"), "并列设备驱动不符")
-    c.read(13)
-    def channel():
-        c.read_mfc_string()
-        alias = c.read_mfc_string().value
-        c.read_mfc_string()
-        c.read_mfc_string()
-        obj_id, kind, bound, enabled, pad = struct.unpack("<IIiIB", c.read(17))
-        _require(not alias and not obj_id and not bound and kind in (1, 2, 3),
-                 "并列设备存在未核实绑定，禁止清理")
 
-    channel()
-    count = c.u32()
-    _require(count <= c.remaining // 21, "并列设备通道数越界")
-    for _ in range(count):
-        channel()
-    c.read(c.u32())  # private PLC payload, preserved verbatim
-    c.read(6)
-    c.read_mfc_string()
-    c.read_mfc_string()
-    c.read(16)
-    _require(not c.remaining, "并列设备归档存在未解析尾部")
-    return count
+def _matching_names(raw, patterns):
+    """Decode each field once per encoding, even for a large deletion batch."""
+    remaining = set(patterns)
+    for encoding, offsets in (("utf-16le", (0, 1)), ("utf-8", (0,)), ("gb18030", (0,))):
+        for offset in offsets:
+            if not remaining:
+                return
+            text = raw[offset:].decode(encoding, errors="replace").casefold()
+            for key in tuple(remaining):
+                if key in text and patterns[key].search(text):
+                    remaining.remove(key)
+                    yield key
+
+
+def _contains_name(raw, name):
+    return any(_matching_names(raw, _identifier_patterns([name.casefold()])))
 
 
 class _Archive:
-    """Full byte preimage, including the device next to the S7Plus root in R8."""
+    """One editable span and the exact preimage of every surrounding device."""
+
     def __init__(self, wd, od, request, native, s7, ft):
         self.native, self.s7, self.ft = native, s7, ft
         self.wd, self.od = wd, od
@@ -113,92 +97,108 @@ class _Archive:
         self.driver = request["driver"]
         self.leaves = {}
         self.empty_symbols = False
+        self.full_path = request.get("full_path")
         if self.driver == S7:
-            plain = native.unwrapped(wd)
-            cur = ft.BinaryCursor(plain)
-            cur.read(13)
-            cur.read_mfc_string()
-            count = cur.u16()
-            _require(count in (1, 2), "不支持此设备组合")
-            self.prefix = plain[:cur.pos]
+            self.window = ft.StuWindow.parse(wd)
+            leaf = self.window.select(request["device"], self.full_path,
+                                      predicate=lambda x: s7.is_s7plus_ui(x.ui_path.value))
+            self.leaf = leaf
+            header = self.window.header
+            self.prefix = struct.pack("<IBd", *header[:3]) + header[3].encode() + b"\x01\x00"
             try:
-                self.device = d = s7.S7PlusDevice.parse(cur)
-            except s7.CodecError as error:
-                if count != 1 or str(error) != "unrecognized AGLINK cache signature":
+                payload = s7.DriverPayload.parse(leaf.payload)
+                self.device = d = s7.S7PlusDevice(
+                    0, leaf.name, leaf.driver, leaf.fields, leaf.ui_path, *leaf.parameters, leaf.status,
+                    tuple(leaf.channels), payload, int.from_bytes(leaf.trailer, "little"))
+            except s7.CodecError:
+                if leaf.channels:
                     raise
-                self.device = d = _empty_archive(s7, wd).device
+                token = struct.pack("<HHH", 0xffff, 0, len(leaf.kind)) + leaf.kind
+                body = b"".join((token, leaf.name.encode(), leaf.driver.encode(), leaf.fields, leaf.ui_path.encode(),
+                                  struct.pack("<IIBI", *leaf.parameters), leaf.status.encode(),
+                                  struct.pack("<II", 0, len(leaf.payload)), leaf.payload, leaf.trailer or bytes(2)))
+                self.device = d = _empty_archive(s7, self.prefix + body).device
                 self.empty_symbols = True
-                cur.read(cur.remaining)
-            self.peer = cur.read(cur.remaining)
-            if count == 2:
-                self.peer_count = _peer(self.peer, ft)
-            else:
-                _require(not self.peer, "S7Plus 设备尾部异常")
-            # Verify the standard one-device envelope too. The stock parser
-            # intentionally rejects a document with a second top-level driver.
-            single = self.prefix[:-2] + b"\x01\x00" + d.encode()
-            if not self.empty_symbols:
-                s7.audit_s7plus_archive(single, od)
-            _require(not d.driver.private_map, "存在未支持的 S7Plus 私有映射")
-            _require(self.empty_symbols or not request.get("cpu")
-                     or [p.name for p in d.driver.project_list] == [request["cpu"]],
-                     "原生 CPU 与绑定不一致")
-            self.name = d.name.value
-            self.status = d.status
+            if not self.empty_symbols and request.get("cpu"):
+                s7.select_root(d.driver.tree, request["cpu"])
+            self.name, self.status = d.name.value, d.status
             for parts, typ, _ in (() if self.empty_symbols else d.driver.tree.iter_members()):
                 path = ".".join(parts)
                 _require(path not in self.leaves, "重复的设备符号路径")
                 self.leaves[path] = (parts, typ)
-            self.protected = d.driver.encode(), self.peer, d.status.encode()
         else:
             _require(self.driver == FT, "不支持的驱动")
-            self.device = d = ft.WndDeviceArchive.parse(wd)
-            _require(d.driver_name.value.casefold() == DRIVER.casefold()
-                     and PureWindowsPath(d.ui_path.value).name.casefold() == DRIVER.casefold() + ".ui",
-                     "FreeTag 驱动不符")
+            self.device = d = ft.WndDeviceArchive.parse(wd, request["device"], self.full_path)
+            self.window, self.leaf = d.window, d.leaf
             self.name, self.status = d.dev_name.value, d.system_channel
             _check_types(ft, d.type_tree)
             d.validate(self.objects)
-            self.protected = d.parent_tail.encode(), d.system_channel.encode()
             self.leaves = {leaf.plc_tag: (None, leaf) for leaf in d.type_tree.flatten()}
-        _require(self.name == request["device"] and self.encode() == wd, "设备或 WndDevice 字节回环不符")
+        self.full_path = self.leaf.path
+        if len(self.window.leaves) > 1 or self.leaf.parent:
+            self.peer = self.window.plain[:self.leaf.start] + self.window.plain[self.leaf.end:]
+        self.protected = (d.driver.encode() if self.driver == S7 else d.parent_tail.encode(),
+                          self.peer, self.status.encode())
+        _require(self.encode() == wd, "设备或 WndDevice 字节回环不符")
         self.channels = list(d.channels)
         self.by_path = {}
         self.bound = defaultdict(list)
-        for index, ch in enumerate(self.channels):
+        self.protected_ids = set()
+        self.peer_ids = set()
+        indices = set()
+        for ch in self.channels:
             path = ch.plc_tag.value
-            _require(path and path not in self.by_path and ch.ch_index == index
+            _require(path and path not in self.by_path and ch.ch_index >= 0 and ch.ch_index not in indices
                      and self.leaves.get(path, (None, None))[1] is not None,
                      f"设备通道序号重复、路径缺失或为占位符 {path}")
+            indices.add(ch.ch_index)
             self.by_path[path] = ch
+            if not ch.hmi_name.value and (ch.obj_id, ch.bound_flag) in ((0, 0), (0xffffffff, -1)):
+                continue
             obj = self.names.get(ch.hmi_name.value.casefold())
-            _require(_binding_matches(ch, obj)
-                     and ch.rw_dir in (0, 1, 2), f"原始绑定无法核实 {path}")
+            _require(_binding_matches(ch, obj) and ch.rw_dir in (0, 1, 2), f"原始绑定无法核实 {path}")
             self.bound[obj.id].append(path)
-        self.protected_ids = set()
+        self._protect_peers(self.window, self.leaf)
         self.other_windows = {}
         ident = status_id(self.status, self.names)
         if ident is not None:
             self.protected_ids.add(ident)
             self.bound[ident].append(self.status.plc_tag.value or "通讯状态")
 
+    def _protect_peers(self, window, selected=None):
+        for leaf in window.leaves:
+            if leaf is selected:
+                continue
+            self.peer_count += len(leaf.channels)
+            for ch in (leaf.status, *leaf.channels):
+                name = ch.hmi_name.value
+                ids = set()
+                if name and (obj := self.names.get(name.casefold())):
+                    ids.add(obj.id)
+                if ch.obj_id not in (0, 0xffffffff) and ch.obj_id in self.ids:
+                    ids.add(ch.obj_id)
+                for ident in ids:
+                    if ch is leaf.status or getattr(ch, "ch_index", None) == -2:
+                        self.protected_ids.add(ident)
+                    else:
+                        self.peer_ids.add(ident)
+                    self.bound[ident].append(f"{'/'.join(leaf.path)}:{ch.plc_tag.value}")
+
     def encode(self):
         if self.driver == FT:
             return self.device.encode()
-        plain = self.prefix + self.device.encode() + self.peer
-        return self.wd if self.native.unwrapped(self.wd) == plain else self.native.wrapped_like(self.wd, plain)
+        return self.window.replace(self.leaf, self.device.status, self.device.channels, self.device.driver.encode())
 
     def variable(self, obj):
         name = obj.name.value
-        system = (obj.kind not in (1, 2, 3) or name.startswith(("$", "!", "@"))
-                  or name in {"InputSTime", "InputETime", "InputUser1", "InputUser2"}
-                  or obj.id in self.protected_ids or name.endswith(("通讯状态", "通信状态")))
+        system = (obj.kind not in (1, 2, 3) or name.startswith("$") or getattr(obj, "is_system", False)
+                  or obj.id in self.protected_ids)
         return HmiVariableRecord(name, obj.id, obj.kind, obj.comment.value, system, tuple(self.bound[obj.id]))
 
     def channel(self, ch, indexes=None):
         path = ch.plc_tag.value
         parts, leaf = self.leaves[path]
-        obj = self.names[ch.hmi_name.value.casefold()]
+        obj = self.names.get(ch.hmi_name.value.casefold())
         if self.driver == S7:
             matches = self.s7._match_manifest(parts, *indexes) if indexes else []
             _require(len(matches) <= 1, f"PLC 标识无法唯一解析 {path}")
@@ -212,51 +212,30 @@ class _Archive:
             _require(kind == ch.obj_kind, "FreeTag 变量类型与驱动不符")
             key = "ifa::" + symbol
         return HmiChannelSnapshot(canonical_key=key, symbolic_path=symbol, hmi_channel_path=path,
-                                  hmi_var_id=obj.id, hmi_var_name=obj.name.value, mcgs_kind=obj.kind,
-                                  canonical_type=canonical, string_length=length, comment=obj.comment.value,
+                                  hmi_var_id=obj.id if obj else None, hmi_var_name=obj.name.value if obj else "",
+                                  mcgs_kind=ch.obj_kind, canonical_type=canonical, string_length=length,
+                                  comment=obj.comment.value if obj else None,
                                   rw_dir=ch.rw_dir, access=("RO", "WO", "RW")[ch.rw_dir], references=None)
 
     def audit(self, export, row):
         report = self.native.audit(export)
-        errors = report["unsupported"]
-        if getattr(self, "empty_symbols", False):
-            # The installed codec requires a populated cache. The alternative
-            # parser has proved the full empty document and exact byte inverse.
-            _require(errors == [dict(table="WndDevice", key=row, driver=S7,
-                                     reason="unrecognized AGLINK cache signature")],
-                     "空白设备以外的归档审计失败")
-        elif self.peer:
-            # Only this exact stock diagnostic is superseded by the full
-            # dual-device decoder above. Other errors remain fatal.
-            _require(errors == [dict(table="WndDevice", key=row, driver=S7, reason="unsupported device count: 2")]
-                     or (not errors and report["supported_archives_roundtrip"]), "非目标设备或其他归档不支持")
-        else:
-            checks = [record for record in report[
-                "s7plus_devices_checked" if self.driver == S7 else "freetag_devices_checked"]
-                if record["row_key"] == row]
-            _require(not errors and report["supported_archives_roundtrip"] is True and len(checks) == 1
-                     and checks[0]["roundtrip_equal"] is True and checks[0]["channel_count"] == len(self.channels),
-                     "独立驱动审计失败")
-        _require(report["object_count"] == len(self.objects) and report["input_sha256"] == export.index["sha256"]
-                 and not report.get("opaque_devices_preserved"), "ObjData 数量、归档身份或未知设备驱动无法核实")
+        # The generic audit may report a device as opaque. Its complete
+        # channel envelope is verified separately here for every window.
+        _require(report["object_count"] == len(self.objects) and report["input_sha256"] == export.index["sha256"],
+                 "ObjData 数量或归档身份无法核实")
         rows = {key for table, key in export.rows if table == "WndDevice"}
         _require(rows == set(export.fp["fingerprints"]["WndDevice"]) and row in rows, "设备行清单不完整")
-        # The binding permits editing exactly one device. Decode every sibling
-        # window too, protecting its status and user links against global edits.
         for key in sorted(rows - {row}):
-            matches = [(driver, rec) for driver, records in (
-                (S7, report["s7plus_devices_checked"]), (FT, report["freetag_devices_checked"]))
-                for rec in records if rec["row_key"] == key]
-            _require(len(matches) == 1, f"无法完整核实设备行 {key}，禁止修改实时库")
-            driver, rec = matches[0]
-            other = _Archive(export.blob("WndDevice", key, "lbObjects"), self.od,
-                             dict(driver=driver, device=rec["device_name"]), self.native, self.s7, self.ft)
-            self.other_windows[key] = other
-            for ident, paths in other.bound.items():
-                if paths:
-                    self.protected_ids.add(ident)
-                    self.bound[ident].extend(f"{other.name}:{path}" for path in paths)
+            window = self.ft.StuWindow.parse(export.blob("WndDevice", key, "lbObjects"))
+            self.other_windows[key] = window
+            self._protect_peers(window)
         return report
+
+    def _windows(self):
+        yield self
+        for other in self.other_windows.values():
+            if isinstance(other, _Archive):
+                yield other
 
     def verify_compiled_ids(self):
         """Check the actual WndDevice tail, before channel() resolves aliases.
@@ -264,19 +243,23 @@ class _Archive:
         S7Plus and FreeTag share DeviceChannel. A fresh, uncompiled import
         may have (0, 0) on disk; that suffices for inventory but does not
         prove v2 persisted an F4 binding. Only the separate status slot may
-        use the factory sentinel. Unbound Smart200 peers were checked in _peer.
+        use the factory sentinel. Unbound channels have no object ID to attest.
         """
         checked = 0
-        for window in (self, *self.other_windows.values()):
+        for window in self._windows():
             status = window.status
-            _require(status.ch_index == -2 and (not status.hmi_name.value or
-                     (status.bound_flag == -1 and status.obj_id != 0)), "通讯状态槽序号或绑定异常")
+            # Older archives store a separate status field with index 0.
+            # Its structural position is authoritative on disk.
+            _require(not status.hmi_name.value or status.bound_flag == -1,
+                     "通讯状态槽绑定异常")
             # Also checks the alias/kind for a named 0xffffffff status.
             status_id(status, self.names)
             for ch in window.channels:
+                if not ch.hmi_name.value and (ch.obj_id, ch.bound_flag) in ((0, 0), (0xffffffff, -1)):
+                    continue
                 obj = self.names.get(ch.hmi_name.value.casefold())
-                _require(obj and obj.name.value == ch.hmi_name.value and obj.kind == ch.obj_kind
-                         and ch.bound_flag == -1 and 0 < ch.obj_id < 0xffffffff and ch.obj_id == obj.id,
+                _require(obj and obj.name.value.casefold() == ch.hmi_name.value.casefold() and obj.kind == ch.obj_kind
+                         and ch.bound_flag == -1 and 0 <= ch.obj_id < 0xffffffff and ch.obj_id == obj.id,
                          f"设备 {window.name} 通道 {ch.plc_tag.value} 未编译或原始变量编号与实时库不一致")
                 checked += 1
         return dict(channel_obj_ids_verified=True, compiled_channel_count=checked,
@@ -289,21 +272,37 @@ class _Archive:
         _require(not removed.intersection(self.ids) and not names.intersection(self.names),
                  "实时库仍有待删对象或复用了刚删除的名称、ID")
         checked = 0
-        for window in (self, *self.other_windows.values()):
+        for window in self._windows():
             for ch in (window.status, *window.channels):
                 name = ch.hmi_name.value
-                if not name and ch is window.status:
+                if not name and (ch.obj_id, ch.bound_flag) in ((0, 0), (0xffffffff, -1)):
                     continue
                 obj = self.names.get(name.casefold())
                 _require(_binding_matches(ch, obj, status=ch is window.status)
                          and obj.id not in removed and name.casefold() not in names,
                          f"设备 {window.name} 仍有悬空通道或 ID 错配：{ch.plc_tag.value}")
                 checked += 1
+        # A peer can be an opaque driver. Its common envelope, IDs and
+        # names are known even when its private binding flags are not.
+        renamed = {r["var_id"] for r in proof["renamed_variables"] if r["old_name"] != r["new_name"]}
+        affected = removed | renamed
+        names.update(r["old_name"].casefold() for r in proof["renamed_variables"] if r["var_id"] in renamed)
+        for window in (self.window, *self.other_windows.values()):
+            if isinstance(window, _Archive):
+                continue
+            for leaf in window.leaves:
+                if leaf is self.leaf:
+                    continue
+                for ch in (leaf.status, *leaf.channels):
+                    _require((ch.obj_id in (0, 0xffffffff) or ch.obj_id not in affected)
+                             and ch.hmi_name.value.casefold() not in names, "其他设备仍绑定待删除或改名的变量")
         for change in proof["renamed_variables"]:
             ident, new = change["var_id"], change["new_name"]
             ch = self.by_path.get(change["new_path"])
             _require(ch and ch.hmi_name.value == self.ids[ident].name.value == new
-                     and self.bound[ident] == [change["new_path"]], "级联改名后通道、变量名或 ID 不符")
+                     and sorted(self.bound[ident]) == sorted(change.get("bound_paths", [change["new_path"]]))
+                     and all(self.by_path[p].hmi_name.value == new for p in self.bound[ident]),
+                     "级联改名后通道、变量名或 ID 不符")
         return dict(zero_dangling_channels=True, dangling_channel_count=0, checked_channel_bindings=checked)
 
     def references(self, export, variables, audit):
@@ -315,35 +314,13 @@ class _Archive:
         if not variables:
             return {}
         names = {v.var_name.casefold(): v for v in variables}
+        patterns = _identifier_patterns(names)
         hits = defaultdict(set)
         unknown = []
         gaps = defaultdict(set)
-        if audit.get("opaque_plugins_preserved"):
-            unknown.append("opaque_plugins")
-        # The same spelling is expected in a PLC address, the imported symbol
-        # tree and its detached AGLink payload. None are HMI variable uses.
-        # Local typed channel edges are accounted for by ID + exact name in
-        # self.bound. A longer peer name must not count as a business use of
-        # its prefix (e.g. Static_10 vs Static_1). Keep opaque fields intact.
-        originals = self.device.channels
-        original_driver = self.device.driver if self.driver == S7 else None
-        try:
-            projected = [replace(c, hmi_name=self.ft.MfcString.new("")) for c in self.channels]
-            if self.driver == S7:
-                import copy
-                self.device.channels = tuple(replace(c, plc_tag=self.ft.MfcString.new("")) for c in projected)
-                # _Archive validates every path against this tree, rejects
-                # private maps and proves a byte-exact roundtrip before scanning.
-                self.device.driver = copy.deepcopy(original_driver)
-                self.device.driver.cache = b""
-                self.device.driver.tree = self.s7.SymbolTree("", ())
-            else:
-                self.device.channels = projected
-            device_data = self.native.unwrapped(self.encode())
-        finally:
-            self.device.channels = originals
-            if self.driver == S7:
-                self.device.driver = original_driver
+        # Device edges were joined by alias and ID during archive parsing.
+        # Neither the PLC symbol store nor a driver's private binary state
+        # is a script reference to a similarly named HMI variable.
         ids = {v.var_id: key for key, v in names.items()}
         # Omit only the defining CString of each verified ObjData row.
         # Preserve comments, alarms and grouped members for business scanning.
@@ -361,8 +338,6 @@ class _Archive:
                     hits[key].add(f"ObjData/变量组/{obj.name.value}")
         id_columns = {"Alarm": ("iDataObjID", "iRelatePointID"), "Data": ("iDataID", "ArgvObjID"),
                       "DDEConnection": ("iDataID",), "DDEConnectionPoint": ("iDataID",)}
-        needles = {key: tuple(v.var_name.encode(charset).lower() for charset in
-                              ("utf-16le", "gb18030", "utf-8")) for key, v in names.items()}
         for (table, row), record in export.rows.items():
             for column in id_columns.get(table, ()):
                 if column not in record:
@@ -378,8 +353,8 @@ class _Archive:
                     continue
                 if (table, row, field) == OBJ:
                     raw = obj_data
-                elif table == "WndDevice" and row not in self.other_windows and field == "lbObjects":
-                    raw = device_data
+                elif table == "WndDevice" and field == "lbObjects":
+                    continue
                 elif isinstance(value, dict) and "file" in value:
                     raw = self.native.unwrapped(export.blob(table, row, field))
                 elif isinstance(value, str):
@@ -389,14 +364,12 @@ class _Archive:
                 else:
                     unknown.append(f"{table}/{row}/{field}")
                     continue
-                raw = raw.lower()
-                for key, patterns in needles.items():
-                    if any(pattern in raw for pattern in patterns):
-                        hits[key].add(f"{table}/{row}/{field}")
+                for key in _matching_names(raw, patterns):
+                    hits[key].add(f"{table}/{row}/{field}")
         return {key: dict(var_name=v.var_name, var_id=v.var_id, is_system=v.is_system,
                           device_channels=list(v.bound_channels), external_references=sorted(hits[key]),
                           scan_complete=not unknown and not gaps[key], uncovered_areas=sorted(set(unknown) | gaps[key]),
-                          project_sha256=export.index["sha256"], scope="offline_static_12_tables")
+                          project_sha256=export.index["sha256"], scope="offline_static_tables")
                 for key, v in names.items()}
 
     def s7_path(self, tag):
@@ -423,7 +396,7 @@ class _Archive:
             _require(not tag.hmi_channel_path or tag.hmi_channel_path == new, "新缓存与改绑目标路径不同")
         else:
             new = self.s7_path(tag) if self.driver == S7 else tag.hmi_channel_path or tag.symbolic_path
-        _require(new and new.casefold() not in {p.casefold() for p in self.by_path}
+        _require(new and new.casefold() not in {p.casefold() for p in self.by_path if p not in changing}
                  and tag.mcgs_kind == ch.obj_kind and tag.eligibility == "eligible"
                  and tag.external_accessible is not False and tag.external_visible is not False
                  and tag.access == ("RO", "WO", "RW")[ch.rw_dir]
@@ -435,7 +408,8 @@ class _Archive:
             leaves = symbols["leaves"] if symbols else self.leaves
             dest, target = leaves.get(new, (None, None))
             _require(tag.platform == "tia_portal" and tag.canonical_key == "tia::" + tag.symbolic_path
-                     and dest and target and dest[0] == parts[0] and dest[1] in ("Blocks", "Tags")
+                     and dest and target and dest[0].casefold() == parts[0].casefold()
+                     and dest[1].casefold() in ("blocks", "tags")
                      and typ == target and (target.access == ch.rw_dir
                                             or symbols and target.access == 2 and ch.rw_dir == 0)
                      and ("[" in old) == ("[" in new), "S7Plus 同源树未证实改绑路径或类型")
@@ -447,32 +421,41 @@ class _Archive:
             _check_types(self.ft, updated)
             rows = updated.flatten()
             leaves = {r.plc_tag: r for r in rows}
-            _require(len(leaves) == len(rows) and old not in leaves,
-                     "新符号 XML 重复或仍包含旧路径")
-            leaf = self.leaves[old][1]
-            other = leaves.get(new)
-            _require(other and (other.type_name, other.tcode, other.is_array_elem) ==
-                     (leaf.type_name, leaf.tcode, leaf.is_array_elem) and access[new] == ch.rw_dir
-                     and tag.string_length == self.channel(ch).string_length, "FreeTag 目标符号不匹配")
-            siblings = {name: value[1] for name, value in self.leaves.items()
-                        if name != old and name not in changing
-                        and name.rsplit(".", 1)[0] == old.rsplit(".", 1)[0]}
-            _require(all(p in leaves and leaves[p].type_name == item.type_name
-                         and leaves[p].tcode == item.tcode for p, item in siblings.items()),
-                     "FreeTag 源容器的其他符号不完整或类型发生变化")
+            _require(len(leaves) == len(rows), "新符号 XML 包含重复路径")
+            hits = [path for path in leaves if _symbol(path) == tag.symbolic_path]
+            _require(len(hits) == 1, "FreeTag 改绑目标缺失或不唯一")
+            new = hits[0]
+            other = leaves[new]
+            _require(other.hmi_kind == ch.obj_kind and access[new] == ch.rw_dir and
+                     normalize_iec(other.type_name) == (tag.canonical_type, tag.mcgs_kind, tag.string_length),
+                     "FreeTag 目标符号不匹配")
         return new
 
     def _ft_scalar(self, path):
-        parts = path.split(".")
-        _require(len(parts) == 3 and "[" not in path and "]" not in path,
-                 "禁止拆分 FreeTag 数组或共享结构体成员")
+        """Resolve a scalar field, including structure and FB array elements."""
         node = self.device.type_tree
         table = node.by_name()
         record = table[node.root_name]
-        for part in parts:
-            field, = [fld for fld in record.fields if fld.name == part]
+        remaining = path
+        while remaining:
+            # Application names and group names can themselves contain
+            # dots. Match real declared fields before splitting paths.
+            candidates = [fld for fld in record.fields if remaining == fld.name or
+                          remaining.startswith((fld.name + ".", fld.name + "["))]
+            _require(len(candidates) == 1, "FreeTag 结构字段缺失或无法唯一定位")
+            field = candidates[0]
+            indices, _, remaining = remaining[len(field.name):].partition(".")
+            _require(re.fullmatch(r"(?:\[-?\d+(?:,-?\d+)*\])*", indices), "FreeTag 数组下标格式无效")
             record = table[field.type_name]
-        _require(record.kind == 0, "只允许 FreeTag 独立标量")
+            values = [int(i) for i in re.findall(r"-?\d+", indices)]
+            while record.kind == 1:
+                dims = record.dims
+                _require(dims and len(values) >= len(dims) and
+                         all(lo <= i <= hi for i, (lo, hi) in zip(values, dims)), "FreeTag 数组下标越界")
+                values = values[len(dims):]
+                record = table[record.elem_type]
+            _require(not values, "FreeTag 数组维数不符")
+        _require(record.kind == 0, "目标不是 FreeTag 标量")
         return field
 
     def project(self, operations, xml, *, symbols=None, updates=()):
@@ -484,19 +467,26 @@ class _Archive:
         remove, drop, rename = set(), set(), {}
         renames, aliases = [], {}
         reserved = set(self.names)
-        changing = {p for op in operations for p in op["variable"].bound_channels}
+        for op in operations:
+            if op["mode"] == CASCADE:
+                reserved.discard(op["variable"].var_name.casefold())
+        changing = {p for op in operations for p in (
+            op["variable"].bound_channels if op["mode"] in (DELETE, ORPHAN)
+            else (op["channel"].hmi_channel_path,))}
         _require(changing.isdisjoint(updated_channels), "同一通道不能同时更新与删除或改绑")
         changing.update(updated_channels)
         for op in operations:
             var, channel, mode = op["variable"], op["channel"], op["mode"]
-            _require(var.var_id not in self.protected_ids, "受保护的设备或通讯状态存在关联，不能修改")
+            _require(not self.variable(self.ids[var.var_id]).is_system
+                     and (mode == REBIND or var.var_id not in self.peer_ids),
+                     "受保护的设备或通讯状态存在关联，不能修改")
             if mode in (DELETE, ORPHAN):
                 remove.add(var.var_id)
                 # A nominal orphan can still have links. Derive the full set
                 # from the decoded archive, never from a supplied primary path.
                 for path in self.bound[var.var_id]:
                     ch = self.by_path.get(path)
-                    _require(ch and ch.hmi_name.value == var.var_name and path not in drop,
+                    _require(ch and ch.hmi_name.value.casefold() == var.var_name.casefold() and path not in drop,
                              "设备关联不能安全联删，禁止删除实时库变量")
                     if self.driver == FT:
                         self._ft_scalar(path)
@@ -512,19 +502,19 @@ class _Archive:
                 from engine.core.naming import native_name
                 driver = "inovance_freetag" if self.driver == FT else "siemens_s7plus"
                 alias = native_name("mcgs_stu", driver, self.name, new)
-                _require(self.bound[var.var_id] == [path], "级联改名存在其他设备关联")
-                _require(alias.casefold() == var.var_name.casefold() or alias.casefold() not in reserved,
+                _require(path in self.bound[var.var_id] and all(p in self.by_path for p in self.bound[var.var_id]),
+                         "级联改名存在其他设备关联")
+                _require(alias.casefold() not in reserved,
                          f"实时库变量名称冲突：{alias}")
                 reserved.add(alias.casefold())
                 renames.append(dict(var_id=var.var_id, old_name=var.var_name, new_name=alias,
-                                    old_path=path, new_path=new))
+                                    old_path=path, new_path=new,
+                                    bound_paths=[new if p == path else p for p in self.bound[var.var_id]]))
                 if alias != var.var_name:
                     aliases[var.var_id] = alias
-            if self.driver == FT:
-                field = self._ft_scalar(path)
-                _require(path.rsplit(".", 1)[0] == new.rsplit(".", 1)[0]
-                         and "[" not in new and "]" not in new, "FreeTag 只能同容器改名")
-                field.name = new.rsplit(".", 1)[1]
+        if self.driver == FT and rename:
+            tree, _ = self.ft.parse_symbolconfiguration_xml(xml)
+            self.ft.merge_from_xml_tree(self.device.type_tree, tree, set(rename.values()))
         # Group membership is encoded by name, not ID. Only a manual grant
         # for this exact variable may change its incoming group links.
         manual = {op["variable"].var_id for op in operations if op.get("manual") is True}
@@ -556,8 +546,9 @@ class _Archive:
         for c in self.channels:
             path = c.plc_tag.value
             if path not in drop:
-                alias = aliases.get(self.names[c.hmi_name.value.casefold()].id)
-                expected.append(replace(updated_channels.get(path, c), ch_index=len(expected),
+                obj = self.names.get(c.hmi_name.value.casefold())
+                alias = aliases.get(obj.id) if obj else None
+                expected.append(replace(updated_channels.get(path, c),
                                         hmi_name=self.ft.MfcString.new(alias) if alias else c.hmi_name,
                                         plc_tag=self.ft.MfcString.new(rename[path]) if path in rename else c.plc_tag))
         if self.driver == S7:
@@ -567,11 +558,14 @@ class _Archive:
                 self.device.driver.cache = symbols["cache"]
                 self.device.driver.tree = symbols["tree"]
         else:
-            if drop:
-                _require(self.device.type_tree.remove_scalar_tags(drop) == len(drop), "FreeTag 删除数量不符")
-            self.device.channels = expected
+            # A structure definition or array shape can be shared by many
+            # channels. Remove the selected bindings, never their siblings.
+            flags = {leaf.plc_tag: leaf.is_array_elem for leaf in self.device.type_tree.flatten()}
+            self.device.channels = expected = [
+                replace(ch, is_array_elem=flags[ch.plc_tag.value]) if ch.plc_tag.value in rename.values() else ch
+                for ch in expected]
         after_wd = self.encode()
-        verify = _Archive(after_wd, after_od, dict(driver=self.driver, device=self.name),
+        verify = _Archive(after_wd, after_od, dict(driver=self.driver, device=self.name, full_path=self.full_path),
                           self.native, self.s7, self.ft)
         if symbols:
             driver = verify.device.driver
@@ -581,6 +575,10 @@ class _Archive:
             # payloads before the normal record and archive inverse checks.
             driver.cache, driver.tree = previous_cache, previous_tree
             verify.protected = driver.encode(), verify.peer, verify.status.encode()
+        if self.driver == FT:
+            _require(all(verify.leaves.get(path) == self.leaves[path] for path in self.by_path
+                         if path not in drop and path not in rename and path not in updated_channels),
+                     "修改共享结构将影响其他通道的数据类型")
         _require(verify.protected == self.protected and len(verify.channels) == len(expected)
                  and all(a.encode() == b.encode() for a, b in zip(verify.channels, expected, strict=True)),
                  "非目标通道、绑定或驱动尾部发生改变")
@@ -593,7 +591,8 @@ class _Archive:
         it = iter(verify.channels)
         for ch in self.channels:
             recovered.append(ch if ch.plc_tag.value in drop else
-                             replace(next(it), ch_index=ch.ch_index, plc_tag=ch.plc_tag, hmi_name=ch.hmi_name))
+                             replace(next(it), ch_index=ch.ch_index, plc_tag=ch.plc_tag, hmi_name=ch.hmi_name,
+                                     is_array_elem=ch.is_array_elem))
             if ch.plc_tag.value in updated_channels:
                 recovered[-1] = undo_channel(recovered[-1], ch)
         if self.driver == FT:
@@ -617,7 +616,7 @@ class _Archive:
             updated_group_ids=sorted(groups),
             unchanged_variable_records=len(survivors) - len(aliases) - len(groups) - sum(
                 obj.encode() != self.ids[key].encode() for key, obj in updated_objects.items()),
-            unchanged_channel_bindings=len(expected) - len(aliases), peer_unchanged=True, variable_ids_unchanged=True,
+            unchanged_channel_bindings=len(expected) - sum(len(self.bound[k]) for k in aliases), peer_unchanged=True, variable_ids_unchanged=True,
             channel_count=len(expected), variable_count=len(survivors))
 
 
@@ -627,11 +626,11 @@ def _verify_delta(applied, compared, expected, before, after):
         "all_written_values_reread_equal")), "ACE 未证明原行保留、字段回读及白名单")
     _require(applied["input_sha256"] == compared["left_sha256"] == before
              and applied["output_sha256"] == compared["right_sha256"] == after and before != after,
-             "事务与 12 表独立审计的摘要不符")
+             "事务与 全表独立审计的摘要不符")
     changes = compared["changes"]
     actual = {(d["table"], str(d["key"]), d["field"]): (d["before"], d["after"])
               for d in changes if d["action"] == "field_changed"}
-    _require(actual == expected and compared["count"] == len(changes) == len(expected), "12 表出现越界差异")
+    _require(actual == expected and compared["count"] == len(changes) == len(expected), "全表出现越界差异")
 
 
 def _get(record, key):
@@ -640,7 +639,7 @@ def _get(record, key):
 
 def _authorize(mode, var, ch, ref, sha, device=None, *, manual=False):
     _require(var and _get(ref, "project_sha256") in (None, sha), "引用证据与工程前像不符")
-    linked = var.bound_channels if mode in (DELETE, ORPHAN) else None
+    linked = var.bound_channels if mode in (DELETE, ORPHAN, REBIND, UPDATE, CASCADE) else None
     if mode in (CASCADE, UPDATE) or (linked and (not ch or len(linked) > 1)):
         _require(_get(ref, "project_sha256") == sha, "级联操作缺少同一工程前像的完整引用核验")
     # The Jet scanner reports 'device:path'. Preserve duplicate edges and
@@ -652,18 +651,18 @@ def _authorize(mode, var, ch, ref, sha, device=None, *, manual=False):
                                           "scan_complete", "uncovered_areas")}
         ref["device_channels"] = [e.removeprefix(device + ":") for e in edges]
     if mode == UPDATE:
-        _require(ch and var.bound_channels == (ch.hmi_channel_path,) and edges,
-                 "变量有其他关联通道或缺少通道绑定证据，禁止修改")
+        _require(ch and ch.hmi_channel_path in var.bound_channels and edges,
+                 "更新缺少原通道绑定证据")
     if mode == CASCADE:
         _require(manual or business_scanned(ref),
                  "缺少完整引用证据，请先核对引用或切换在线级联改名（data-rename-referenced）")
-        _require(ch and not ch.alias_locked and var.bound_channels == (ch.hmi_channel_path,) and edges,
-                 "别名锁定、设备通道共享或缺少完整的设备关联证据，禁止级联改名")
+        _require(ch and not ch.alias_locked and ch.hmi_channel_path in var.bound_channels and edges,
+                 "别名锁定或缺少完整的设备关联证据，禁止级联改名")
         _require(manual or (not ch.references and _get(ref, "external_references") in ([], ())),
                  "该变量被画面/策略引用或引用不明确，请切换在线级联改名（data-rename-referenced）或先核对引用")
-    if mode == REBIND:
-        # Existing business consumers are permitted only for a path-only edit.
-        # Preserve both the native ID and the exact old variable name.
+    if mode in (REBIND, UPDATE):
+        # Consumers retain the same variable ID and alias. Verify every
+        # binding, but do not treat existing business usage as a deletion.
         _require(isinstance(_get(ref, "external_references"), (tuple, list)), "缺少改绑引用清单")
         ref = {k: _get(ref, k) for k in ("var_id", "var_name", "device_channels", "is_system",
                                          "scan_complete", "uncovered_areas")}
@@ -736,9 +735,9 @@ def _run_archive(request, skill, native, s7, ft):
         export = native.Export(info["export_directory"])
         fp = export.fp["fingerprints"]
         _require(info.get("source_unchanged") is True and info["project_family"] == "Stu"
-                 and info["table_count"] == 12 and set(fp) == TABLES and row in fp["WndDevice"]
+                 and _table_count(export, info["table_count"]) and row in fp["WndDevice"]
                  and _sha(file) == digest == info["sha256"] == export.index["sha256"],
-                 "需要可完整核实的 Stu 12 表和指定的设备窗口")
+                 "需要可完整核实的 Stu 核心表和指定的设备窗口")
         archive = _Archive(export.blob(*device_field), export.blob(*OBJ), request, native, s7, ft)
         audit = archive.audit(export, row)
         return info, export, archive, audit
@@ -758,11 +757,11 @@ def _run_archive(request, skill, native, s7, ft):
         audit = archive.audit(export, row) if targeted else {}
     else:
         # Even dry-run writes use the provider baseline. A Jet inventory
-        # never supplies preimages for the transaction or the 12-table audit.
+        # never supplies preimages for the transaction or the full-table audit.
         base, export, archive, audit = baseline(source, "before", sha)
     receipt = dict(project_sha256=sha, source_sha256=sha, driver=archive.driver, device_name=archive.name,
                    device_row=row, checked_device_rows=sorted([row, *archive.other_windows]),
-                   table_count=12, channel_count=len(archive.channels), empty_symbol_store=archive.empty_symbols,
+                   table_count=_table_count(export), channel_count=len(archive.channels), empty_symbol_store=archive.empty_symbols,
                    variable_count=len(archive.objects), peer_channels=archive.peer_count,
                    peer_sha256=native.sha(archive.peer) if archive.peer else None,
                    simulated=False, execution_mode="offline_mcs_cleanup", committed=False,
@@ -859,7 +858,7 @@ def _run_archive(request, skill, native, s7, ft):
     _verify_delta(applied, compared, expected, sha, after)
     _require(actual.wd == wd and actual.od == od and actual.peer == archive.peer
              and actual.other_windows.keys() == archive.other_windows.keys()
-             and all(actual.other_windows[key].wd == previous.wd for key, previous in archive.other_windows.items())
+             and all(actual.other_windows[key].original == previous.original for key, previous in archive.other_windows.items())
              and len(actual.objects) == proof["variable_count"] and len(actual.channels) == proof["channel_count"],
              "独立导出与候选字节不相等")
     receipt.update(actual.verify_links(proof))
@@ -898,10 +897,11 @@ def _run_archive(request, skill, native, s7, ft):
                  "新增对象或绑定未通过独立回读")
     for path, old in archive.by_path.items():
         if path in proof["removed_paths"]:
-            _require(path not in actual.by_path, "清理后仍有原通道")
+            _require(path not in actual.by_path or path in proof["changed_paths"].values(), "清理后仍有原通道")
             continue
         ch = actual.by_path[proof["changed_paths"].get(path, path)]
-        ident = archive.names[old.hmi_name.value.casefold()].id
+        obj = archive.names.get(old.hmi_name.value.casefold())
+        ident = obj.id if obj else None
         if ident in changed:
             tag = changed[ident].new_tag
             snapshot = actual.channel(ch)
@@ -911,7 +911,7 @@ def _run_archive(request, skill, native, s7, ft):
             ch = undo_channel(ch, old)
         _require(ch.hmi_name.value == aliases.get(ident, old.hmi_name.value)
                  and replace(ch, plc_tag=old.plc_tag, ch_index=old.ch_index,
-                             hmi_name=old.hmi_name).encode() == old.encode(),
+                             is_array_elem=old.is_array_elem, hmi_name=old.hmi_name).encode() == old.encode(),
                  "落盘后既有通道绑定漂移")
     receipt.update(committed=True, project_sha256=after, changes=compared["changes"],
                    independent_readback=True, all_unlisted_fields_unchanged=True,
@@ -934,15 +934,18 @@ class McgsStuCleanupBridge:
 
     @staticmethod
     def _target(binding):
-        _require(binding.hmi_platform == "mcgs_stu" and binding.plc_platform in ("tia_portal", "inovance_ifa")
-                 and binding.hmi_device.strip(), "仅允许已选定的 Stu S7Plus / FreeTag 设备")
+        _require(binding.hmi_platform == "mcgs_stu", "需要 Stu 设备")
         return _path(binding.hmi_project_path)
 
     def _stage(self, folder, binding, target, expected, *, operations=(), dry_run=True, xml_path=None,
                reference_names=(), plc_tags=(), mixed=None, require_compiled_ids=False):
         row = str(binding.hmi_options.get("device_row", 1))
-        _require(re.fullmatch(r"[1-9][0-9]*", row) and binding.hmi_mode != "online_stu", "离线绑定或设备行无效")
-        driver = S7 if binding.plc_platform == "tia_portal" else FT
+        _require(re.fullmatch(r"[0-9]+", row) and binding.hmi_mode != "online_stu", "离线绑定或设备行无效")
+        from engine.adapters.hmi.driver_registry import evaluate_driver_compatibility
+        actual_driver = evaluate_driver_compatibility(
+            binding.plc_platform, binding.hmi_platform, binding.hmi_driver, binding.hmi_mode)["resolved_driver"]
+        _require(actual_driver in ("siemens_s7plus", "inovance_freetag"), "此设备不提供 S7Plus 或 FreeTag 归档")
+        driver = S7 if actual_driver == "siemens_s7plus" else FT
         output = folder / "source.MCS"
         shutil.copyfile(target, output)
         _require(_sha(output) == expected, "工程复制时前像改变")
@@ -957,7 +960,7 @@ class McgsStuCleanupBridge:
                 dict(plc_tag=t.symbolic_path, symbol_parts=t.symbol_parts, gvl=t.container_name,
                      container_kind=t.container_kind) for t in plc_tags if t.symbol_parts])
         request = dict(skill=str(self.skill), row=row, sha=expected, device=binding.hmi_device, driver=driver,
-                       cpu=binding.plc_cpu, operations=operations, dry_run=dry_run, xml=bool(xml_path),
+                       cpu=binding.plc_cpu, full_path=binding.hmi_options.get("full_path"), operations=operations, dry_run=dry_run, xml=bool(xml_path),
                        reference_names=list(reference_names), manifest=manifest, mixed=mixed,
                        require_compiled_ids=require_compiled_ids)
         if self.warm_read and not operations and not mixed and dry_run is True:
@@ -967,8 +970,8 @@ class McgsStuCleanupBridge:
             result = _run([sys.executable, "-I", "-B", "-X", "utf8", Path(__file__).resolve()],
                           cwd=folder, payload=json.dumps(request))
         info = result if operations or mixed else result["receipt"]
-        _require(info["source_sha256"] == expected == _sha(target) and info["device_name"] == binding.hmi_device
-                 and info["driver"] == driver and info["device_row"] == row and info["table_count"] == 12
+        _require(info["source_sha256"] == expected == _sha(target) and (not binding.hmi_device or info["device_name"].casefold() == binding.hmi_device.casefold())
+                 and info["driver"] == driver and info["device_row"] == row and info["table_count"] >= 2
                  and info["roundtrip_equal"] is True and info["simulated"] is False
                  and info["native_compile_verified"] is False, "清理前像、设备或回执归属不符")
         return result
@@ -987,7 +990,8 @@ class McgsStuCleanupBridge:
                 _require(info.get("channel_obj_ids_verified") is True
                          and info.get("zero_dangling_channels") is True
                          and type(info.get("compiled_channel_count")) is int
-                         and info["compiled_channel_count"] >= len(inventory.channels),
+                         and info["compiled_channel_count"] >= sum(
+                             c.hmi_var_id is not None for c in inventory.channels),
                          "未取得落盘通道原始编号的独立核验结果")
             self.last_receipt = inventory.receipt
             return inventory
@@ -1094,7 +1098,7 @@ class McgsStuCleanupBridge:
                 _require(all(receipt.get(k) is True for k in (
                     "independent_readback", "all_original_rows_preserved",
                     "all_unlisted_fields_unchanged", "all_written_values_reread_equal"))
-                    and _released(target), "缺少 12 表证明或文件已被占用")
+                    and _released(target), "缺少 全表证明或文件已被占用")
                 _publish(target, work / "candidate.MCS", expected_sha256, receipt["project_sha256"], backup,
                          rotated_at_close=rotated_at_close)
                 receipt.update(backup_id=backup["backup_id"], published=True,
@@ -1144,7 +1148,7 @@ class McgsStuCleanupBridge:
         target = self._target(binding)
         _require(type(dry_run) is bool and _sha(target) == expected_sha256 and alias_locked is False
                  and not _system(variable) and variable.mcgs_kind in (1, 2, 3)
-                 and isinstance(new_name, str) and new_name.strip() == new_name and new_name
+                 and isinstance(new_name, str) and new_name.strip() == new_name and new_name and not new_name.startswith("$")
                  and not any(ord(c) < 32 for c in new_name)
                  and new_name.casefold() != variable.var_name.casefold(),
                  "前像、锁定状态或新变量名无效")

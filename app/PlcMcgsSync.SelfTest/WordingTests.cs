@@ -18,8 +18,8 @@ internal static class WordingTests
         {
             ("HTTP 409 · 目标工程已变更", "目标工程已变更"),
             ("HTTP 400 · {\"message\":\"请检查HMI工程\"}", "请检查触摸屏工程"),
-            ("HTTP 409 · Conflict", "当前状态不允许此操作，请刷新后重试。"),
-            ("HTTP 503 · Service Unavailable", "本地服务暂时不可用，请重新连接。"),
+            ("HTTP 409 · Conflict", "当前状态不允许此操作，请刷新后重试。 Conflict"),
+            ("HTTP 503 · Service Unavailable", "本地服务暂时不可用，请重新连接。 Service Unavailable"),
             ("sqlite3.OperationalError: database is locked", "同步记录正在使用中，请稍后重试。"),
             ("HTTP 409 · ObjData和WndDevice不一致", "触摸屏变量表和触摸屏设备设置不一致"),
             ("SHA-256 摘要不一致，请回滚", "文件校验码不一致，请恢复"),
@@ -42,7 +42,7 @@ internal static class WordingTests
             Check(Display.Friendly(source) == expected, source);
 
         Check(Display.FriendlyError("Failed to connect to 127.0.0.1:18765").Contains("重新连接"), "隐藏服务地址");
-        Check(Display.FriendlyError("Unhandled failure").Contains("诊断信息"), "未识别的英文异常");
+        Check(Display.FriendlyError("Unhandled failure").Contains("Unhandled failure"), "未识别的英文异常");
         Check(Display.FriendlyError("PROJECT_UNSAVED").Contains("保存工程"), "保存后再试");
         Check(Display.ReferenceLocation("page=DB.HMI / control=温度=1") == "画面 DB.HMI / 控件 温度=1",
             "不翻译画面和控件名称");

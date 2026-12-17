@@ -42,11 +42,19 @@ internal sealed class ContractTransport(string authority = EngineApiClient.Defau
         {
             var body = request.Content ?? throw new Exception(route + " 缺少 JSON 请求体");
             var media = body.Headers.ContentType;
+            if (media?.MediaType == "text/csv")
+            {
+                var data = await body.ReadAsByteArrayAsync(ct);
+                if (expected.Body != Convert.ToBase64String(data)) throw new Exception(route + " 名称表字节不一致");
+            }
+            else
+            {
             if (media?.MediaType != "application/json" || media.CharSet != "utf-8" || body.Headers.ContentLength is null)
                 throw new Exception(route + " 请求头应包含 UTF-8 JSON 类型及长度");
             var actual = await body.ReadAsStringAsync(ct);
             if (!JsonNode.DeepEquals(JsonNode.Parse(expected.Body), JsonNode.Parse(actual)))
                 throw new Exception($"{route} 请求体不一致\n预期 {expected.Body}\n实际 {actual}");
+            }
         }
         Count++;
         return new HttpResponseMessage(expected.Code)

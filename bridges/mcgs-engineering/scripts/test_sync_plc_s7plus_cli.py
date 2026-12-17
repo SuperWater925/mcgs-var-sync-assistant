@@ -448,6 +448,20 @@ class OfflineCliTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual([stage for stage, _ in self.commands], ["baseline", "sync-tags-offline"])
 
+    def test_force_replaces_only_verified_candidate_and_keeps_source(self):
+        self.output.write_bytes(b"previous output")
+        self.invoke(self.siemens("--import-all", "--out", str(self.output), "--force"))
+        self.assertNotEqual(self.applied, self.output)
+        self.assertEqual(self.output.read_bytes(), b"fake committed output")
+        self.assertEqual(cli.sha256_file(self.hmi), self.source_sha)
+
+    def test_overwrite_does_not_publish_candidate_on_audit_failure(self):
+        self.output.write_bytes(b"previous output")
+        self.options["apply_unconfirmed"] = True
+        with self.assertRaises(RuntimeError):
+            self.invoke(self.siemens("--import-all", "--out", str(self.output), "--overwrite"))
+        self.assertEqual(self.output.read_bytes(), b"previous output")
+
     def test_existing_output_rejected_before_any_stage(self):
         self.output.write_bytes(b"prior project")
         with self.assertRaises(FileExistsError):
@@ -484,11 +498,20 @@ class OfflineCliTests(unittest.TestCase):
     def test_legacy_flags_cannot_change_siemens_semantics(self):
         self.invalid(self.siemens("--dry-run", "--bind-mode=native-import"), "invalid with --driver")
 
+    def test_zero_device_row_reuse_and_prefix_are_forwarded(self):
+        self.invoke(self.siemens("--dry-run", "--device-row", "0", "--device-name=-Line",
+                                  "--var-prefix", "Zone_", "--reuse-existing-obj"))
+        command = self.commands[1][1]
+        self.assertEqual(value(command, "--device-row"), "0")
+        self.assertIn("--device-name=-Line", command)
+        self.assertIn("--var-prefix=Zone_", command)
+        self.assertIn("--reuse-existing-obj", command)
+
     def test_invalid_device_row_rejected_before_baseline(self):
-        self.invalid(self.siemens("--dry-run", "--device-row", "abc"), "positive WndDevice")
+        self.invalid(self.siemens("--dry-run", "--device-row", "abc"), "nonnegative WndDevice")
 
     def test_wrong_tia_source_extension_rejected(self):
-        self.invalid(self.siemens("--dry-run", source=["--tia-project", str(self.xml)]), "isolated .ap20")
+        self.invalid(self.siemens("--dry-run", source=["--tia-project", str(self.xml)]), "TIA project")
 
     def test_mismatched_baseline_hash_stops_after_baseline(self):
         self.options["baseline_sha"] = "0" * 64
@@ -590,7 +613,8 @@ class NativeS7PlusDispatchTests(unittest.TestCase):
             cache = Path(temp) / "symbols.aglink"
             cache.write_bytes(b"AGLINK stable")
             tree = SimpleNamespace(root="root", by_name=lambda: {
-                "root": SimpleNamespace(members=[SimpleNamespace(type_name="G2_PLC_1")]),
+                "root": SimpleNamespace(members=[SimpleNamespace(type_name="Unit-1", name="Line")]),
+                "Unit-1": SimpleNamespace(kind=2),
             })
             selected = SimpleNamespace(tree=tree, cache=cache.read_bytes(), provenance={})
             output = Path(temp) / "patch"

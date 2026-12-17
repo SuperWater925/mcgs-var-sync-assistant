@@ -11,6 +11,7 @@ namespace McgsInternalBridge {
             foreach (IntPtr root in api.Devices())
                 pending.Push(new KeyValuePair<IntPtr,List<string>>(root, new List<string>()));
             IntPtr found = IntPtr.Zero;
+            string matchedName = null;
             var seen = new HashSet<IntPtr>();
             while (pending.Count > 0) {
                 var pair = pending.Pop();
@@ -30,13 +31,13 @@ namespace McgsInternalBridge {
                         NativeMemory.Ptr(child,0x9c) == api.Document, "Inconsistent device tree.");
                     pending.Push(new KeyValuePair<IntPtr,List<string>>(child,path));
                 }
-                if (name != options.Device) continue;
-                if (options.Uid != null && (Json(path) != Json(options.PathNames) ||
-                    CString(NativeMemory.Add(p,0x118),65536) != options.Uid)) continue;
-                NativeMemory.Require(found == IntPtr.Zero && count == 0, "Ambiguous or non-leaf S7Plus device.");
+                if (count != 0 || !options.MatchesDevice(path, CString(NativeMemory.Add(p,0x118),65536))) continue;
+                NativeMemory.Require(found == IntPtr.Zero, "Ambiguous S7Plus device. Specify the full device path.");
+                matchedName = name;
                 found = p;
             }
             NativeMemory.Require(found != IntPtr.Zero, "Missing S7Plus device.");
+            options.MatchedDevice = matchedName;
             return found;
         }
 
@@ -85,8 +86,10 @@ namespace McgsInternalBridge {
                 data = new S7PlusData(e,c,project);
                 if (original.Blob.Length != 0 || original.Channels.Count != 0)
                     payload = new S7Payload(original.Blob,original.Channels);
+                if (payload != null && payload.InferredCpu)
+                    payload.VerifyCache(original.UiPath,original.Channels);
                 report = new Row {
-                    {"abi_profile_sha256",AbiProfileSha},{"device",options.Device},{"uid",original.UiPath},
+                    {"abi_profile_sha256",AbiProfileSha},{"device",options.MatchedDevice},{"uid",original.UiPath},
                     {"module_id",1},{"ok",true},{"read_only",true},{"write_attempted",false},
                     {"saved",false},{"tree_published",false},{"bindings_verified",false},
                     {"native_result_may_be_partial",false},{"host_location",original.Evidence},
@@ -97,6 +100,8 @@ namespace McgsInternalBridge {
                     {"apply_available",false},{"operation_phase","preimage"},{"status","device_preimage"}
                 };
                 report["frontend_fingerprint"] = original.FrontendFingerprint;
+                report["status_variable_name"] = original.StatusBinding.Variable;
+                report["status_variable_id"] = unchecked((uint)original.StatusBinding.Id);
             }
 
             internal Row Preimage() { return report; }
@@ -145,15 +150,34 @@ namespace McgsInternalBridge {
 
             internal Row Plan(bool write) {
                 if (!options.HasSource) return Probe();
-                source = ProS7Driver.Read(original.UiPath,options.Project,options.Cache,null,report);
+                source = ProS7Driver.Read(original.UiPath,options.Project,options.Cache,null,report,payload == null ? null : payload.Tree);
                 plan = new S7Plan(options,source.Channels,original.Channels,data.Variables.Values);
+                var statusName = original.StatusBinding.Variable;
+                if (!String.IsNullOrEmpty(statusName)) {
+                    foreach (var channel in plan.Added)
+                        NativeMemory.Require(!String.Equals(channel.Variable,statusName,StringComparison.OrdinalIgnoreCase),
+                            "Cannot bind a new channel to a device status variable.");
+                    foreach (var channel in plan.Rebind.Values)
+                        NativeMemory.Require(!String.Equals(channel.Variable,statusName,StringComparison.OrdinalIgnoreCase),
+                            "Cannot rebind a channel to a device status variable.");
+                }
                 if (plan.Valid && original.Channels.Count != 0) {
                     var probe = new Row();
                     var prior = ProS7Driver.ProbeChannels(original.UiPath,payload.Inner,probe);
                     plan.RequireCompatibleExisting(original.Channels,payload.Indices,prior,source.Channels);
                 }
                 report["root_aliases"] = source.RootAliases;
-                foreach (string key in source.RootAliases.Keys) report["live_project_key"] = key;
+                var selectedRoots = new List<string>();
+                foreach (var pair in source.RootAliases) {
+                    string prefix = pair.Value + ".";
+                    if (source.RootAliases.Count == 1 || plan.Rows.Exists(r => {
+                        string tag = (string)r["tag"];
+                        return tag.StartsWith(prefix + "Blocks.", StringComparison.OrdinalIgnoreCase)
+                            || tag.StartsWith(prefix + "Tags.", StringComparison.OrdinalIgnoreCase);
+                    })) selectedRoots.Add(pair.Key);
+                }
+                report["selected_project_keys"] = selectedRoots;
+                if (selectedRoots.Count == 1) report["live_project_key"] = selectedRoots[0];
                 report["tags_count"] = plan.Tags;
                 report["blocks_count"] = plan.Blocks;
                 report["udts_skipped"] = plan.UdtsSkipped;
@@ -171,7 +195,7 @@ namespace McgsInternalBridge {
                 string reason = null;
                 if (!plan.Valid) reason = "Empty selection, unresolved conflicts or unsupported type/direction.";
                 else if (payload == null) reason = "An initialized Pro G2 configuration is required.";
-                else if (!source.RootAliases.ContainsKey(payload.Cpu)) reason = "PLC identity changed.";
+                else if (original.Channels.Count > 0 && !source.RootAliases.ContainsKey(payload.Cpu)) reason = "PLC identity changed.";
                 else {
                     replacement = payload.Build(source,plan.Final);
                     changed = Hash(replacement) != payloadHash || plan.Added.Count != 0 || plan.Rebind.Count != 0;
@@ -255,9 +279,16 @@ namespace McgsInternalBridge {
                     report["operation_phase"] = "create_variables";
                     data.BeginWrite();
                     int made = 0;
+                    var createdIds = new Dictionary<string,int>(StringComparer.Ordinal);
                     foreach (var item in plan.Created) {
                         item.Id = data.Create(item.Variable,item.Kind);
+                        createdIds.Add(item.Variable,item.Id);
                         report["variables_created"] = ++made;
+                    }
+                    foreach (var row in plan.Final) {
+                        int shared;
+                        if (row.Id == -1 && row.Variable.Length != 0 && createdIds.TryGetValue(row.Variable,out shared))
+                            row.Id = shared;
                     }
                     report["operation_phase"] = "publish";
                     NativeOperationTrace.BeforeMutation("pro-s7plus-publish");

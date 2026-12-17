@@ -53,9 +53,14 @@ namespace TiaOpennessCollector
                 {
                     if (root.TryGetValue("cpu_name", out var cpu) && !Paths.Equals(cpu as string, receipt.cpu_name))
                         sameSource = false;
-                    if (root.TryGetValue("project", out var p) && p is Dictionary<string, object> project &&
-                        project.TryGetValue("path", out var source) && !Paths.Equals(source as string, receipt.project.path))
+                    if (root.TryGetValue("device_name", out var device) && !Paths.Equals(device as string, receipt.device_name))
                         sameSource = false;
+                    if (root.TryGetValue("project", out var p) && p is Dictionary<string, object> project)
+                    {
+                        if (project.TryGetValue("path", out var source) && !Paths.Equals(source as string, receipt.project.path))
+                            sameSource = false;
+                        if (project.TryGetValue("is_modified", out var dirty) && dirty is true) sameSource = false;
+                    }
                     root = (Dictionary<string, object>)inner;
                 }
                 foreach (var row in root)
@@ -83,35 +88,52 @@ namespace TiaOpennessCollector
         internal static string Run(TiaSessionClient session, Cpu cpu, Options options, Stopwatch watch)
         {
             var before = session.Snapshot();
-            if (before.is_modified)
+            if (before.is_modified == true && !options.AllowUnsaved)
                 throw new CollectorException("PROJECT_UNSAVED", "An unsaved project cannot supply a stable export.");
             session.ReadInventory(cpu);
             var receipt = new Receipt { project = before, project_before = before, access_mode = session.AccessMode,
-                raw_root = options.OutDir, cpu_name = cpu.Name };
-            return Collect(cpu, options, receipt, watch, () => TiaSessionClient.ReadTags(cpu),
-                () => TiaSessionClient.ReadTechnology(cpu), session.Snapshot);
+                raw_root = options.OutDir, cpu_name = cpu.Name, device_name = cpu.DeviceName, plc_name = cpu.PlcName ?? cpu.Name };
+            receipt.warnings.AddRange(cpu.Warnings);
+            if (before.is_modified == true) receipt.warnings.Add("Unsaved changes: preview only. Cache reuse disabled.");
+            if (!before.is_modified.HasValue) receipt.warnings.Add("IsModified is unavailable in this API.");
+            ProjectInfo Snapshot()
+            {
+                var state = session.Snapshot();
+                if (session.BackgroundActivity) receipt.warnings.Add("PEData changed without a change to the project or save clock.");
+                return state;
+            }
+            return Collect(cpu, options, receipt, watch, () => TiaSessionClient.ReadTags(cpu,
+                new HashSet<string>(receipt.cache_index.Values.Where(e => e.collection == "tag_tables").Select(e => e.name))),
+                () => TiaSessionClient.ReadTechnology(cpu), Snapshot);
         }
 
         internal static string Collect(Cpu cpu, Options options, Receipt receipt, Stopwatch watch,
             Func<object> tags, Func<object> technology, Func<ProjectInfo> snapshot)
         {
             string root = options.OutDir;
-            Isolation.RejectLinks(root);
             Directory.CreateDirectory(root);
-            using (var guard = new FileStream(Path.Combine(root, ".collector.lock"), FileMode.CreateNew,
+            var lockPath = Path.Combine(root, ".collector.lock");
+            Isolation.RequireChild(root, lockPath);
+            using (var guard = new FileStream(lockPath, FileMode.OpenOrCreate,
                 FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
             using (var batch = new OutputBatch(root))
             {
                 foreach (string dir in Collections)
                 {
                     string path = Path.Combine(root, dir);
-                    Isolation.RejectLinks(path);
+                    Isolation.RequireChild(root, path);
                     Directory.CreateDirectory(path);
-                    if (Directory.EnumerateDirectories(path).Any())
-                        throw new CollectorException("UNMANAGED_CACHE", "Nested collection directory: " + path);
                 }
                 string previous = Path.Combine(root, ReceiptName);
-                var owned = ReadIndex(previous, receipt, out bool sameSource);
+                Isolation.RequireChild(root, previous);
+                bool sameSource = false;
+                Dictionary<string, CacheEntry> owned;
+                try { owned = ReadIndex(previous, receipt, out sameSource); }
+                catch (CollectorException ex) when (options.ForceFull && ex.Code == "INVALID_CACHE_INDEX")
+                {
+                    owned = new Dictionary<string, CacheEntry>(Paths);
+                    receipt.warnings.Add("Ignoring the damaged cache index during full export.");
+                }
                 var cache = owned;
                 if (!options.ForceFull && options.CacheIndex != null && !Paths.Equals(options.CacheIndex, previous))
                 {
@@ -123,10 +145,11 @@ namespace TiaOpennessCollector
                     string rel = RelativePath(block);
                     if (receipt.cache_index.ContainsKey(rel)) throw new CollectorException("NAME_COLLISION", rel);
                     string existing = Path.Combine(root, rel);
+                    Isolation.RequireChild(root, existing);
                     string digest;
-                    if (!options.ForceFull && sameSource && block.Modified != null &&
+                    if (!options.ForceFull && receipt.project_before.is_modified != true && sameSource && block.Modified != null &&
                         cache.TryGetValue(rel, out var old) && old.collection == block.Collection && old.name == block.Name &&
-                        old.modified_utc == block.Modified && File.Exists(existing) &&
+                        old.unit_name == block.Unit && old.modified_utc == block.Modified && File.Exists(existing) &&
                         Paths.Equals(old.sha256, digest = FileHash(existing)))
                     {
                         receipt.reused_count++;
@@ -142,11 +165,21 @@ namespace TiaOpennessCollector
                         }
                         catch (Exception ex)
                         {
-                            throw new CollectorException("EXPORT_FAILED", block.Name + ": " + ex.GetBaseException().Message, ex);
+                            var reason = ex.GetBaseException();
+                            var error = new CollectorException("EXPORT_FAILED", block.Name + ": " + reason.Message, ex);
+                            // Local storage failures or a disconnected session are not block-specific.
+                            if ((reason is IOException && !(reason is FileNotFoundException)) ||
+                                SessionPool<TiaSessionClient>.ConnectionLost(error)) throw error;
+                            batch.Discard(rel);
+                            receipt.skipped_blocks.Add(new { collection = block.Collection, name = block.Name,
+                                unit_name = block.Unit, kind = block.Kind, reason = reason.Message });
+                            receipt.warnings.Add("Skipped " + block.Collection + "/" + error.Message);
+                            continue;
                         }
                         receipt.exported_count++;
                     }
                     receipt.cache_index.Add(rel, new CacheEntry { collection = block.Collection, name = block.Name,
+                        source_name = block.SourceName ?? block.Name, unit_name = block.Unit,
                         modified_utc = block.Modified, sha256 = digest });
                 }
 
@@ -155,9 +188,11 @@ namespace TiaOpennessCollector
                     {
                         string rel = dir + "/" + Path.GetFileName(file);
                         if (receipt.cache_index.ContainsKey(rel)) continue;
-                        if (!owned.ContainsKey(rel) && !cache.ContainsKey(rel))
+                        bool unknown = !owned.ContainsKey(rel) && !cache.ContainsKey(rel);
+                        if (unknown && !options.ForceFull)
                             throw new CollectorException("UNMANAGED_CACHE", "Unrecognized XML: " + rel);
-                        batch.Remove(rel);
+                        if (unknown) receipt.warnings.Add("Unindexed XML retained under .recovered-*: " + rel);
+                        batch.Remove(rel, preserve: unknown);
                         receipt.removed_count++;
                     }
 
@@ -168,11 +203,15 @@ namespace TiaOpennessCollector
                 if (receipt.project_before.saved_last_modified_utc != after.saved_last_modified_utc ||
                     receipt.project_before.is_modified != after.is_modified)
                     throw new CollectorException("PROJECT_CHANGED", "Project revision changed during export.");
+                string[] Names(string collection) => receipt.cache_index.Values
+                    .Where(entry => entry.collection == collection).Select(entry => entry.source_name).ToArray();
                 receipt.capture = new {
+                    // The saved revision clock did not move. A dirty working
+                    // tree is still preview-only and must never seed reuse.
                     saved_revision_stable = true,
-                    db_inventory = cpu.In("db").Select(b => b.Name).ToArray(),
-                    tag_table_inventory = cpu.In("tag_tables").Select(b => b.Name).ToArray(),
-                    udt_inventory = cpu.In("types").Select(b => b.Name).ToArray()
+                    preview_only = after.is_modified == true,
+                    complete = receipt.skipped_blocks.Count == 0,
+                    db_inventory = Names("db"), tag_table_inventory = Names("tag_tables"), udt_inventory = Names("types")
                 };
                 receipt.elapsed_ms = watch.ElapsedMilliseconds;
                 string json = Json.Codec.Serialize(receipt);

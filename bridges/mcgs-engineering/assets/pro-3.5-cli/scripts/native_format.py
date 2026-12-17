@@ -235,7 +235,7 @@ class VariableRecords(list):
         self.group_id_member_spans = group_id_member_spans if group_id_member_spans is not None else {}
 
 
-def _variables(blob,group_strings=False,alarm_bytes=40,alarm_tail=0,record_tail=0):
+def _variables(blob,group_strings=False,alarm_bytes=40,alarm_tail=0,record_tail=0,*,reverse_strings=False):
     if len(blob)<12 or u32(blob,4) != len(blob)-8:
         raise ValueError('Unsupported variable document')
     count=u32(blob,8); pos=12; rows=[]; alarm_spans={}; group_member_spans={}; empty_group_spans={}
@@ -268,6 +268,11 @@ def _variables(blob,group_strings=False,alarm_bytes=40,alarm_tail=0,record_tail=
                 else:
                     pos+=4*n
                     group_id_member_spans[native_id]=(member_start,pos)
+            elif group_index == 1 and reverse_strings:
+                # Pro 13 can store the second vector as variable-length MFC
+                # strings even on scalars. Keep its exact bytes in extension.
+                for _ in range(n):
+                    _,pos=string(blob,pos)
             else:pos+=4*n
             if pos>len(blob):raise ValueError('Variable group vector exceeds record extent')
             if group_index==0:
@@ -294,7 +299,7 @@ def _variables(blob,group_strings=False,alarm_bytes=40,alarm_tail=0,record_tail=
     return VariableRecords(rows, blob[:4], alarm_spans, group_member_spans, empty_group_spans, group_id_member_spans)
 
 
-def _variables_preserving_alarm_layout(blob, group_strings=False, record_tail=0):
+def _variables_preserving_alarm_layout(blob, group_strings=False, record_tail=0, *, reverse_strings=False):
     """Locate opaque alarm extensions through whole-document record framing.
 
     No alarm internals are edited or synthesized. Every candidate must resolve
@@ -338,7 +343,12 @@ def _variables_preserving_alarm_layout(blob, group_strings=False, record_tail=0)
                 try:
                     groups=u32(blob,group_start)
                     if groups>count:continue
-                    text_pos=group_start+4+groups*4
+                    text_pos=group_start+4
+                    if reverse_strings:
+                        for _ in range(groups):
+                            _,text_pos=string(blob,text_pos)
+                    else:
+                        text_pos+=groups*4
                     _,next_pos=string(blob,text_pos);next_pos+=record_tail
                     if next_pos>len(blob):continue
                     if remaining==1 and next_pos!=len(blob):continue
@@ -364,11 +374,13 @@ def variables(blob):
     # Pick a complete, unique parse of all records; do not infer from a
     # software release number or rewrite any alarm/member bytes.
     candidates=[];errors=[]
-    for strings in (False,True):
+    from itertools import product
+    layouts = tuple(product((False,True), repeat=2))
+    for strings, reverse in layouts:
         for record_tail in (0,12):
             for alarm_bytes,alarm_tail in ((40,0),(52,4)):
                 try:
-                    rows=_variables(blob,strings,alarm_bytes,alarm_tail,record_tail)
+                    rows=_variables(blob,strings,alarm_bytes,alarm_tail,record_tail,reverse_strings=reverse)
                     equivalent=next((other for other in candidates if rows==other),None)
                     if equivalent is None:candidates.append(rows)
                     else:
@@ -381,10 +393,10 @@ def variables(blob):
                             })
                 except (ValueError,UnicodeError,struct.error,IndexError) as exc:errors.append(str(exc))
     if not candidates:
-        for strings in (False,True):
+        for strings, reverse in layouts:
             for record_tail in (0,12):
                 try:
-                    rows=_variables_preserving_alarm_layout(blob,strings,record_tail)
+                    rows=_variables_preserving_alarm_layout(blob,strings,record_tail,reverse_strings=reverse)
                     if not any(rows==other for other in candidates):candidates.append(rows)
                 except (ValueError,UnicodeError,struct.error,IndexError) as exc:errors.append(str(exc))
     if len(candidates)!=1:

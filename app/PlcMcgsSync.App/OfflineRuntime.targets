@@ -22,24 +22,33 @@
                                and !Exists('%(ResolvedRuntimePack.PackageDirectory)/data/RuntimeList.xml')" />
     </ItemGroup>
     <PropertyGroup>
+      <_RuntimeShell Condition="'$(RuntimeShell)' != ''">$(RuntimeShell)</_RuntimeShell>
+      <_RuntimeShell Condition="'$(_RuntimeShell)' == '' and Exists('$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe')">$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe</_RuntimeShell>
+      <_RuntimeShell Condition="'$(_RuntimeShell)' == ''">pwsh</_RuntimeShell>
       <_ManifestRoot>$(IntermediateOutputPath)desktop-runtime</_ManifestRoot>
     </PropertyGroup>
     <Exec Condition="'@(_MissingPack)' != ''" ConsoleToMSBuild="true" StandardOutputImportance="Low" UseUtf8Encoding="Always"
-          Command="pwsh -NoProfile -NonInteractive -File &quot;$(MSBuildThisFileDirectory)DesktopRuntime.ps1&quot; -DotnetRoot &quot;$(NetCoreRoot).&quot; -OutputDirectory &quot;$(_ManifestRoot)&quot;">
-      <Output TaskParameter="ConsoleOutput" PropertyName="_DesktopVersion" />
+          Command="&quot;$(_RuntimeShell)&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)DesktopRuntime.ps1&quot; -DotnetRoot &quot;$(NetCoreRoot).&quot; -OutputDirectory &quot;$(_ManifestRoot)&quot;">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_RuntimeVersions" />
     </Exec>
+    <PropertyGroup Condition="'$(_RuntimeVersions)' != ''">
+      <_DesktopVersion>$(_RuntimeVersions.Split('|')[0])</_DesktopVersion>
+      <_CoreVersion>$(_RuntimeVersions.Split('|')[1])</_CoreVersion>
+    </PropertyGroup>
     <Message Condition="'$(_DesktopVersion)' != ''" Importance="high"
-             Text="Offline win-x64 publish using installed .NET Desktop Runtime $(_DesktopVersion)." />
+             Text="Offline win-x64 publish using installed .NET Desktop Runtime $(_DesktopVersion) and .NET $(_CoreVersion)." />
     <ItemGroup Condition="'$(_DesktopVersion)' != ''">
       <FileWrites Include="$(_ManifestRoot)/*/data/RuntimeList.xml" />
       <ResolvedRuntimePack Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App' or
                                       '%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.WindowsDesktop.App'">
         <PackageDirectory>$(_ManifestRoot)/%(ResolvedRuntimePack.FrameworkName)</PackageDirectory>
-        <NuGetPackageVersion>$(_DesktopVersion)</NuGetPackageVersion>
+        <NuGetPackageVersion Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.WindowsDesktop.App'">$(_DesktopVersion)</NuGetPackageVersion>
+        <NuGetPackageVersion Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'">$(_CoreVersion)</NuGetPackageVersion>
       </ResolvedRuntimePack>
       <RuntimeFramework Condition="'%(RuntimeFramework.Identity)' == 'Microsoft.NETCore.App' or
                                    '%(RuntimeFramework.Identity)' == 'Microsoft.WindowsDesktop.App'">
-        <Version>$(_DesktopVersion)</Version>
+        <Version Condition="'%(RuntimeFramework.Identity)' == 'Microsoft.WindowsDesktop.App'">$(_DesktopVersion)</Version>
+        <Version Condition="'%(RuntimeFramework.Identity)' == 'Microsoft.NETCore.App'">$(_CoreVersion)</Version>
       </RuntimeFramework>
     </ItemGroup>
   </Target>

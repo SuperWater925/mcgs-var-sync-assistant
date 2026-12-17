@@ -39,7 +39,7 @@ class AdoptionTests(unittest.TestCase):
             self.addCleanup(db.close)
             engine = install_fakes(Orchestrator(db))
             self.addCleanup(engine.close)
-            b = engine.save_binding(BindingConfig(
+            b = engine.save_binding(BindingConfig(hmi_device="设备0",
                 name="复用绑定", plc_cpu="PLC_1", plc_project_path=str(root / "test.ap21"),
                 hmi_project_path=str(root / "test.mcs")))
             bid = b.binding_id
@@ -88,7 +88,7 @@ class IsolatedFlow(unittest.TestCase):
         self.side = Path(str(self.target) + ".bak")
         shutil.copyfile(source, self.target)
         shutil.copyfile(self.target, self.side)
-        b = self.engine.save_binding(BindingConfig(name="副本", hmi_mode="offline_mcs", plc_cpu="G2_PLC_1",
+        b = self.engine.save_binding(BindingConfig(hmi_device="设备0", name="副本", hmi_mode="offline_mcs", plc_cpu="G2_PLC_1",
             hmi_project_path=str(self.target), plc_project_path=str(self.root / "fixture.ap21")))
         # Replay canonical PLC snapshots. Deletion does not consume a new
         # symbol tree. The live driver, archive, reference scan and ACE

@@ -292,7 +292,7 @@ def connection_task_directory(local_cache, key, process_key):
     fallback = Path(tempfile.gettempdir()).resolve() / ('m-' + user_key) / identifier
     if (fallback / 'connection.json').is_file() or fits(fallback):
         return fallback
-    raise ValueError('The native queue path would exceed .NET limits. Use a shorter local TEMP directory for a new connection.')
+    return fallback  # Long-path-aware hosts can use it; report actual native I/O errors.
 
 
 def reusable_engine_scope(asset, actual, bootstrap, selected, expected_sha, wanted, transport_sha):
@@ -696,7 +696,7 @@ def migrate_legacy_skill_backups(scan_root, destination, transaction_root):
         records.append(record)
         try:
             # Junctions and symlinks must never redirect a migration out of this root.
-            if (candidate.is_symlink() or getattr(candidate.lstat(), 'st_file_attributes', 0) & 0x400
+            if (candidate.is_symlink() or getattr(candidate.lstat(), 'st_reparse_tag', 0) == 0xA0000003
                     or not candidate.is_dir() or candidate.resolve().parent != scan_root):
                 record['reason'] = 'not_a_plain_direct_child_directory'
                 continue
@@ -729,7 +729,8 @@ def migrate_legacy_skill_backups(scan_root, destination, transaction_root):
 
 
 def install_skill(root, destination=None, *, family='pro'):
-    destination = Path(destination or Path.home() / '.codex/skills/mcgs-engineering').expanduser().resolve()
+    selected = destination or os.getenv('MCGS_ENGINEERING_ROOT') or bundle_helper().default_cache().parent / 'skill'
+    destination = Path(selected).expanduser().resolve()
     if destination.is_dir() and ((destination / '.system').is_dir() or any(
             (child / 'SKILL.md').is_file() for child in destination.iterdir() if child.is_dir())):
         child_destination = destination / 'mcgs-engineering'
@@ -748,7 +749,8 @@ def install_skill(root, destination=None, *, family='pro'):
         stu = stu_business_engine(root, info)
         if stu is None or not delivery.matches(root, info, contract, helper):
             raise ValueError('The bundle needs the matching precompiled Stu engine before installing')
-        location['packaged_stu_engine_sha256'] = digest(stu)
+        location['packaged_stu_engine_sha256'] = location['stu_engine_sha256'] = digest(stu)
+        location['stu_engine_source_sha256'] = contract['stu_engine_source_sha256']
     if helper.is_portable(info):
         # The self-contained directory travels with the copy. Keep both
         # families' validated pins and never point back at the old location.

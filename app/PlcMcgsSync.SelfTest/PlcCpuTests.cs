@@ -37,7 +37,7 @@ internal static class PlcCpuTests
             var options = new PlatformOptions();
             Check(options.Prepare(new BindingInfo(), draft, out var valid) == null && valid.PlcCpu == "",
                 platform + " 新建时允许留空");
-            object filter = platform == "inovance_ifa" ? new { ifa_mode = "offline" } : new { };
+            object filter = platform == "inovance_ifa" ? new { ifa_mode = "offline", ifa_addr = PlatformOptions.LocalAddress } : new { };
             var request = JsonSerializer.Serialize(new
             {
                 name = "自动识别", plc_platform = platform, plc_project_path = draft.PlcProjectPath,
@@ -69,19 +69,19 @@ internal static class PlcCpuTests
         };
         var optionsTia = new PlatformOptions();
         Check(optionsTia.PrepareCpuInspection(original, PlatformOptions.Tia, $" \"{path}\" ", out var source) == null &&
-            source.PlcProjectPath == path && source.PlcFilter.Count == 1 &&
+            source.PlcProjectPath == path && !source.PlcFilter.ContainsKey("--collector-path") && !source.PlcFilter.ContainsKey("raw_root") &&
             source.PlcFilter["include_containers"][0].GetString() == "DB_工艺" && original.PlcFilter.Count == 3,
-            "无需填写工程名称和触摸屏设置即可查找 CPU，不提交工具和回放路径，不改变原工程设置");
+            "无需填写工程名称和触摸屏设置即可查找 CPU，不提交服务私有采集器和回放路径，不改变原工程设置");
         Check(optionsTia.PrepareCpuInspection(original, PlatformOptions.Tia, "x.ap21", out _)?.Field ==
             nameof(BindingInfo.PlcProjectPath), "查找 CPU 前核对工程路径");
         var optionsIfa = new PlatformOptions(Gvls: "GVL_A, GVL_B", UseOpenApi: true);
         Check(optionsIfa.PrepareCpuInspection(original, PlatformOptions.Ifa, @"D:\自检\工程.v1\", out var offline) == null &&
-            offline.PlcFilter.Count == 2 && offline.PlcFilter["ifa_mode"].GetString() == "offline" &&
+            offline.PlcFilter["ifa_addr"].GetString() == PlatformOptions.LocalAddress && offline.PlcFilter["ifa_mode"].GetString() == "openapi" &&
             offline.PlcFilter["include_gvls"].GetArrayLength() == 2 && optionsIfa.UseOpenApi,
-            "iFA 查找 CPU 仅使用离线文件夹和当前全局变量表，保留监控采集设置");
+            "iFA 查找 CPU 使用配置的接口地址和当前全局变量表，保留监控采集设置");
         var optionsCsv = new PlatformOptions(Vendor: "modbus", Prefixes: "泵");
         Check(optionsCsv.PrepareCpuInspection(original, PlatformOptions.Table, @"D:\自检\变量.csv", out var table) == null &&
-            table.PlcFilter.Count == 2 && table.PlcFilter["vendor"].GetString() == "modbus" &&
+            !table.PlcFilter.ContainsKey("--collector-path") && table.PlcFilter["vendor"].GetString() == "modbus" &&
             table.PlcFilter["include_prefixes"][0].GetString() == "泵", "从变量表查找时使用当前厂商和变量名开头");
         const string attach = """
             {"plc_platform":"tia_portal","plc_project_path":"D:\\自检\\温控.ap21","allow_headless_open":false,"plc_filter":{}}

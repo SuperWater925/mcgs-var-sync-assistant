@@ -106,11 +106,30 @@ class NativeInplace(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "其他设备"):
             self.validate(self.detach)
 
+    def test_detach_retained_alias_proves_only_selected_physical_rows(self):
+        path, name, ident, kind, rw = self.channels[0]
+        peer = (path + ".Peer", name, ident, kind, rw)
+        self.before[0].append(peer)
+        self.before[2].append(("Peer", "custom", [dict(var_name=name)]))
+        self.indices[peer[0]] = 30
+        vectors = {path: 31, peer[0]: 78}
+        for chosen in ([self.channels[0]], [self.channels[0], peer]):
+            receipt = detach_receipt(self.device, chosen, self.indices, self.before)
+            for row in receipt["removed_channels"]:
+                row["vector_index"] = vectors[row["tag_name"]]
+            validate_detach(receipt, self.device, chosen, self.indices, self.before,
+                            retained={ident}, vectors=vectors)
+            receipt["removed_channels"][0]["vector_index"] += 1
+            with self.assertRaises(ValueError):
+                validate_detach(receipt, self.device, chosen, self.indices, self.before,
+                                retained={ident}, vectors=vectors)
+
     def test_dotnet_identifier_categories_and_utf16(self):
-        for name in ["A", "_", "中文_123", "e\u0301", "_\u0661", "字" * 64]:
+        for name in ["A", "_", "中文_123", "e\u0301", "_\u0661", "字" * 256,
+                     "𠀀" * 128, "𐐀", "Ⅷ", "a²", "a" * 65, "设备0_通讯状态"]:
             self.assertTrue(valid_name(name), name)
-        for name in [None, "", "a" * 65, "1x", "a\n", "a.b", "a²", "\u0301a", "𠀀", "𐐀",
-                     "a\ud800", "Ⅷ", "a\u200d", "a b"]:
+        for name in [None, "", "a" * 257, "1x", "a\n", "a.b", "\u0301a", "𠀀" * 128 + "a",
+                     "a\ud800", "a\u200d", "a b"]:
             self.assertFalse(valid_name(name), repr(name))
 
     def test_exact_zero_consumer_rename_does_not_pin_old_sha_after_saving(self):
@@ -122,8 +141,8 @@ class NativeInplace(unittest.TestCase):
         self.assertEqual([call[0] for call in b.mock_calls], ["pin", "references", "pin", "_call"])
 
     def test_before_failures_never_reach_write(self):
-        for arg in [dict(old_name="InputUser1"), dict(new_name="设备0_通讯状态"), dict(new_name="AAAA"),
-                    dict(new_name="a b"), dict(new_name="X" * 65), dict(index=True), dict(native_id=-1),
+        for arg in [dict(old_name="$InputUser1"), dict(new_name="$通讯状态"), dict(new_name="AAAA"),
+                    dict(new_name="a b"), dict(new_name="X" * 257), dict(index=True), dict(native_id=-1),
                     dict(kind=True), dict(index=2), dict(native_id=8)]:
             b = self.bridge()
             with self.subTest(arg=arg), self.assertRaises(ValueError):

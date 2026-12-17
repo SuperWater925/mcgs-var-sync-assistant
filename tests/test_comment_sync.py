@@ -74,7 +74,7 @@ assert cli.data_create_batch_specification('create.json')['items'][0]['comment']
             root = Path(tmp).resolve()
             connection = root / "fixture.json"
             connection.write_text("{}", encoding="utf-8")
-            bridge = notes._Notes.from_binding(BindingConfig(
+            bridge = notes._Notes.from_binding(BindingConfig(hmi_device="设备0",
                 hmi_project_path=str(root / "copy.MCS"), hmi_mode="online_stu",
                 hmi_options={"connection": str(connection)}), work_dir=root)
             def reply(argv, *, cwd, **kw):
@@ -93,9 +93,9 @@ assert cli.data_create_batch_specification('create.json')['items'][0]['comment']
     def test_unicode_boundaries(self):
         self.assertEqual(checked_comment(" a\r\n中\r🌡 \r"), "a\n中\n🌡")
         self.assertEqual(checked_comment("🌡" * 16384), "🌡" * 16384)
-        for bad in ("🌡" * 16384 + "字", "a\0b", "\ud800"):
-            with self.assertRaises(ValueError):
-                checked_comment(bad)
+        self.assertEqual(checked_comment("🌡" * 16384 + "字"), "🌡" * 16384)
+        self.assertEqual(checked_comment("a\0b"), "ab")
+        self.assertEqual(checked_comment("\ud800"), "?")
 
     def test_only_text_representation_can_differ_between_disk_and_catalog(self):
         disk = ([], {3: ("A", 2, "第一行\r\n第二行")})

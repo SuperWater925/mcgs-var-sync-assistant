@@ -8,7 +8,12 @@ namespace McgsInternalBridge {
     // Only the UI module selected by the canonical Pro device is eligible. No
     // methods are called on its live wrapper, cache, selection or document.
     internal static class ProS7Driver {
-        private const string DriverName = "Siemens_S7plus_1200_1500_Tag.ui";
+        internal static bool IsTagDriver(string path) {
+            return !String.IsNullOrEmpty(path) && Path.GetExtension(path).Equals(".ui", StringComparison.OrdinalIgnoreCase)
+                && System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(path), @"s7[ _.-]*(?:plus|\+)",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+                        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        }
         private const uint SearchLoadDirectory = 0x100;
         private const uint SearchApplicationDirectory = 0x200;
         private const uint SearchSystem32 = 0x800;
@@ -28,7 +33,7 @@ namespace McgsInternalBridge {
 
         private static string SelectedImage(string path) {
             if (String.IsNullOrEmpty(path) ||
-                !String.Equals(Path.GetFileName(path), DriverName, StringComparison.OrdinalIgnoreCase))
+                !IsTagDriver(path))
                 throw new InvalidDataException("Expected the selected Siemens S7Plus tag UI.");
             string program;
             using (var editor = Process.GetCurrentProcess())
@@ -78,7 +83,7 @@ namespace McgsInternalBridge {
         }
 
         internal static ProS7Native.DetachedResult Read(string uiPath, string projectFile, string cacheFile,
-            string cacheOut, Dictionary<string, object> receipt) {
+            string cacheOut, Dictionary<string, object> receipt, ProS7TypeTree baseline = null) {
             if (IntPtr.Size != 4) throw new InvalidOperationException("The Pro S7Plus interface requires x86.");
             string image = SelectedImage(uiPath);
             receipt["driver_path"] = image;
@@ -116,7 +121,7 @@ namespace McgsInternalBridge {
                         byte[] cache = source.Read();
                         receipt["tia_project_alias_used"] = source.AliasUsed;
                         receipt["cache_sha256"] = ProS7Source.Sha256(cache);
-                        var result = ProS7Native.Build(roles, cache, source.StageDirectory, 0);
+                        var result = ProS7Native.Build(roles, cache, source.StageDirectory, 0, baseline);
                         receipt["aglink_loaded"] = true;
                         receipt["aglink_status"] = 0;
                         receipt["native_parser_records"] = result.NativeParserRecords;

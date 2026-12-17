@@ -15,21 +15,21 @@ internal static class Display
     public const string CleanupDescription = "同时删除设备通道和触摸屏变量";
     public static bool IsCleanup(string? action) => action is OrphanAction or "DELETE" or "VISIBILITY_REVOKED";
 
-    // Compare a suspicious suffix with the PLC source. Only the engine knows the
-    // device and driver needed to construct a native real-time database name.
     public static string PlcName(string path)
     {
         if (string.IsNullOrEmpty(path)) return "";
-        if (path.StartsWith("PLC.Tags.", StringComparison.OrdinalIgnoreCase))
-            path = path.Split('.', 4)[^1];
-        // Preserve underscores and array indices when checking the PLC path.
+        var branch = Regex.Match(path, @"\.(Tags|Blocks)\.", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (branch.Success && branch.Groups[1].Value.Equals("tags", StringComparison.OrdinalIgnoreCase))
+        {
+            var table = path[(branch.Index + branch.Length)..];
+            var prefix = Regex.Match(table, @"^(?:""(?:[^""]|"""")+""|[^.]+)\.");
+            if (prefix.Success && prefix.Length < table.Length) path = table[prefix.Length..];
+        }
         var result = new StringBuilder(path.Length);
         bool separator = false;
         foreach (var rune in path.TrimEnd(']', ')', '）').EnumerateRunes())
         {
-            bool legal = rune.Value is '_' or >= '0' and <= '9' or >= 'a' and <= 'z' or >= 'A' and <= 'Z'
-                or >= 0x3400 and <= 0x4dbf or >= 0x4e00 and <= 0x9fff or >= 0xf900 and <= 0xfaff
-                or >= 0x20000 and <= 0x2fa1f or >= 0x30000 and <= 0x323af;
+            bool legal = rune.Value == '_' || Rune.IsLetterOrDigit(rune);
             if (legal) result.Append(rune.ToString());
             else if (!separator) result.Append('_');
             separator = !legal;
@@ -101,6 +101,8 @@ internal static class Display
     private static readonly Regex RefCount = new(@"有\s*(\d+)\s*处(?:画面/策略|业务)?引用");
     private static readonly Regex Abbreviations = new(@"(?<![a-zA-Z0-9_.])(DB|UDT|HMI|F4)(?![a-zA-Z0-9_.])");
 
+    internal static Uri EngineEndpoint { get; set; } = new(EngineApiClient.DefaultUrl);
+
     internal static string Friendly(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return "";
@@ -133,15 +135,16 @@ internal static class Display
             return "找不到工程文件，请检查工程路径。";
         if (message.Contains("EXPORT_FAILED", StringComparison.Ordinal))
             return "无法导出 PLC 变量，请检查工程后重试。";
-        if (message.Contains("trying to start process", StringComparison.OrdinalIgnoreCase) ||
-            message.Contains("Win32Exception", StringComparison.Ordinal))
-            return "无法启动本地服务，请检查安装文件。";
-        if (message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
-            message.Contains("HttpClient.Timeout", StringComparison.OrdinalIgnoreCase))
-            return "等待本地服务超时，请检查连接后重试。";
-        if (message.Contains("127.0.0.1:") || message.Contains("localhost:", StringComparison.OrdinalIgnoreCase) ||
-            message.Contains("connection refused", StringComparison.OrdinalIgnoreCase))
+        // A service response can include a downstream endpoint (e.g. iFA).
+        // Only a transport error for our endpoint indicates a lost engine connection.
+        bool local = !http.Success && Regex.IsMatch(message,
+            $@"(?<![\w.]){Regex.Escape(EngineEndpoint.Host)}:{EngineEndpoint.Port}(?!\d)", RegexOptions.IgnoreCase);
+        if (local && (message.Contains("refused", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("failed to connect", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("拒绝", StringComparison.OrdinalIgnoreCase)))
             return "无法连接本地服务，请点击「重新连接」。";
+        if (local && message.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+            return "等待本地服务超时，请检查连接后重试。";
         if (message.Contains("SQLite", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("sqlite3.", StringComparison.OrdinalIgnoreCase))
             return "无法读写同步记录，请检查文件是否被占用或没有访问权限。";
@@ -159,9 +162,9 @@ internal static class Display
         if (message.Any(c => c is >= '\u3400' and <= '\u9fff')) return message;
         if (message.Contains("is denied", StringComparison.OrdinalIgnoreCase) ||
             message.Contains("permission denied", StringComparison.OrdinalIgnoreCase))
-            return "没有访问权限，请检查文件是否允许读写。";
+            return $"没有访问权限，请检查文件是否允许读写。{message}";
         if (!http.Success && !message.Contains("Exception") && !message.Contains("Error:")) return message;
-        return http.Groups[1].Value switch
+        var summary = http.Groups[1].Value switch
         {
             "400" or "422" => "请检查工程设置后重试。",
             "401" or "403" => "没有操作权限，请检查访问权限。",
@@ -171,6 +174,7 @@ internal static class Display
             "502" or "503" => "本地服务暂时不可用，请重新连接。",
             _ => "操作未完成，请查看诊断信息。"
         };
+        return message.Length == 0 ? summary : $"{summary} {message}";
     }
 
     // Only exceptions get a fallback. Keep original comments and variable names intact.
@@ -178,13 +182,13 @@ internal static class Display
     {
         var text = Friendly(raw);
         if (text.Contains("being used by another process", StringComparison.OrdinalIgnoreCase))
-            return "文件已被其他程序占用，请关闭那里的文件后再试。";
+            return $"文件已被其他程序占用，请关闭那里的文件后再试。{text}";
         if (text.Contains("could not find", StringComparison.OrdinalIgnoreCase) ||
             text.Contains("no such file", StringComparison.OrdinalIgnoreCase))
-            return "找不到文件或文件夹，请检查文件位置。";
+            return $"找不到文件或文件夹，请检查文件位置。{text}";
         if (text.Contains("not enough space", StringComparison.OrdinalIgnoreCase))
-            return "磁盘空间不足，请清理后再试。";
-        return text.Any(c => c is >= '\u3400' and <= '\u9fff') ? text : "操作未完成，请查看诊断信息。";
+            return $"磁盘空间不足，请清理后再试。{text}";
+        return string.IsNullOrWhiteSpace(text) ? "操作未完成，请查看诊断信息。" : text;
     }
 
     // Structured locations use "page=… / control=…". Keep users' own names verbatim.
@@ -252,9 +256,10 @@ internal sealed class BindingRow(BindingInfo binding, bool watching)
     };
     public string Plc => Platform + "   ·   " + (string.IsNullOrWhiteSpace(Binding.PlcCpu) ? "自动识别" : Binding.PlcCpu) +
         (Binding.PlcFilter.ContainsKey("raw_root") ? "   ·   已导出的变量文件" : "");
-    public string Hmi => (Binding.HmiPlatform == "mcgs_stu" ? "McgsStu" : "McgsPro") + "   ·   " + Binding.HmiDevice;
-    public DriverCompatibility DriverStatus { get; } = DriverCatalog.Check(binding.PlcPlatform,
-        binding.HmiPlatform, binding.HmiDriver, binding.HmiMode);
+    public string Hmi => (Binding.HmiPlatform == "mcgs_stu" ? "McgsStu" : "McgsPro") + "   ·   " +
+        (DriverSelection.PathOf(Binding) is { Length: > 1 } path ? string.Join(" / ", path)
+            : string.IsNullOrEmpty(Binding.HmiDevice) ? "自动匹配" : Binding.HmiDevice);
+    public DriverCompatibility DriverStatus { get; } = ExecutionBadge.Compatibility(binding);
     public string Driver => DriverStatus.ResolvedDriver switch
     {
         "siemens_s7plus" => "西门子 S7Plus",
@@ -272,7 +277,7 @@ internal sealed class BindingRow(BindingInfo binding, bool watching)
     {
         "tia_portal" when DriverStatus.ResolvedDriver == "siemens_s7plus" =>
             Binding.S7PlusDirectionPolicy == "native" ? "全部可读写（默认）" : "按 PLC 权限",
-        "inovance_ifa" => Binding.PlcFilter.TryGetValue("ifa_mode", out var mode) && mode.ToString() == "openapi" ? "从软件读取" : "从工程文件读取",
+        "inovance_ifa" => Binding.PlcFilter.TryGetValue("ifa_mode", out var mode) && mode.ToString().Equals("openapi", StringComparison.OrdinalIgnoreCase) ? "从软件读取" : "从工程文件读取",
         "tabular_plc" => "表格导入", "codesys_plcopen" => "从变量文件导入", _ => "—"
     };
 }

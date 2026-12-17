@@ -72,6 +72,8 @@ DRIVERS = (
                "absolute", _HMIS, ("tabular_plc",), notes="S7-200 系列绝对地址，不能使用 S7Plus 符号树。"),
     DriverSpec("modbus_tcp", "Modbus TCP", ("ModbusTCP*.ui", "*Modbus_TCP*.ui"),
                "absolute", _HMIS, ("tabular_plc",), notes="请核对寄存器类型、站号及字节序。"),
+    DriverSpec("modbus_serial", "Modbus RTU / ASCII", ("*Modbus*RTU*", "*Modbus*ASCII*"),
+               "absolute", _HMIS, ("tabular_plc",)),
     DriverSpec("mitsubishi_mc", "三菱 MC / SLMP",
                ("Mitsubishi_MC*.ui", "Mitsubishi_SLMP*.ui", "FX*Ethernet*.ui"),
                "absolute", _HMIS, ("tabular_plc",), notes="使用三菱软元件地址。"),
@@ -91,11 +93,12 @@ def classify_ui_driver(ui_module_or_path: str) -> DriverSpec:
     if stem in _BY_ID:
         return _BY_ID[stem]
     token = re.sub(r"[\s_.()+/-]", "", stem)
-    if "." in stem or not token:
+    if not token or name.endswith((".exe", ".dll", ".bat", ".cmd", ".bak", ".old")):
         return _BY_ID["unknown"]
-    if re.fullmatch(r"(?:siemens|西门子)?s7plus(?:12001500|15001200)?(?:tag|以太网自由标签)?", token):
+    if re.search(r"s7[ _.-]*(?:plus|\+)", stem) or re.match(r"^(?:siemens|西门子)?(?:1200|1500)*s7plus", token):
         key = "siemens_s7plus"
-    elif re.fullmatch(r"(?:inovance|汇川)?(?:evos)?(?:ethernet)?freetag", token):
+    elif ("freetag" in token and token.startswith(("inovance", "汇川", "h5u", "easy", "am", "ac",
+                                                       "evos", "ethernet", "freetag"))):
         key = "inovance_freetag"
     elif re.match(r"^(?:siemens|西门子)?(?:s7)?(?:smart200|200(?!\d))", token):
         key = "siemens_smart200"
@@ -103,8 +106,10 @@ def classify_ui_driver(ui_module_or_path: str) -> DriverSpec:
         key = "siemens_s7_tcp"
     elif token.startswith(("xinje", "thinget", "信捷")):
         key = "xinje_plc"
-    elif token.startswith(("mitsubishi", "三菱", "melsec", "fx", "qseries", "slmp")):
+    elif token.startswith(("mitsubishi", "三菱", "melsec", "fx", "qseries", "slmp", "iqr", "iqf")):
         key = "mitsubishi_mc"
+    elif "modbus" in token and ("rtu" in token or "ascii" in token):
+        key = "modbus_serial"
     elif "modbustcp" in token or token.startswith(("tcpmodbus", "modbusethernet")) or token == "modbus":
         key = "modbus_tcp"
     elif token.startswith(("codesys", "opcua")):
@@ -132,20 +137,17 @@ def evaluate_driver_compatibility(plc_platform, hmi_platform, hmi_driver="auto",
     def verdict(severity, reason):
         return dict(compatible=severity != "error", severity=severity, recommended_driver=recommended,
                     resolved_driver=spec.driver_id, real_write_supported=(
-                        severity != "error" and hmi_platform in spec.real_write_hmi_platforms), reason=reason)
+                        severity != "error" and hmi_platform in spec.real_write_hmi_platforms
+                    and plc_platform in spec.compatible_plc_platforms and hmi_mode in ("auto", *_MODES)), reason=reason)
 
     if plc_platform not in _PREFERRED or hmi_platform not in _HMIS:
         return verdict("error", "未知的 PLC 或 HMI 平台，请重新选择。")
-    if hmi_mode != "auto" and _MODES.get(hmi_mode) != hmi_platform:
+    if hmi_mode != "auto" and hmi_mode in _MODES and _MODES[hmi_mode] != hmi_platform:
         return verdict("error", f"执行模式 {hmi_mode} 与 {hmi_platform} 不兼容。")
-    if spec.driver_id == "unknown":
-        return verdict("error", f"无法识别驱动 {hmi_driver}，请核对设备的 .ui 模块。")
-    if plc_platform not in spec.compatible_plc_platforms:
-        return verdict("error", f"{plc_platform} 与{spec.display_name}不兼容，建议选择{_BY_ID[recommended].display_name}。")
-    if hmi_platform not in spec.supported_hmi_platforms:
-        if hmi_driver == "auto":
-            return verdict("warning", f"{hmi_platform} 不支持{spec.display_name}写入，自动匹配仅支持只读比对与导出。")
-        return verdict("error", f"{hmi_platform} 不支持{spec.display_name}，请核对 HMI 平台和驱动。")
+    if spec.driver_id == "unknown" or hmi_mode not in ("auto", *_MODES):
+        return verdict("warning", "未识别驱动或执行模式，允许只读比对。")
+    if plc_platform not in spec.compatible_plc_platforms or hmi_platform not in spec.supported_hmi_platforms:
+        return verdict("warning", f"{spec.display_name}可只读比对，当前采集源或工程格式缺少原生写入所需的符号数据。")
     if hmi_platform not in spec.real_write_hmi_platforms:
         hint = "表格可按实际协议选择 S7 TCP 或 Modbus TCP 等驱动。" if plc_platform == "tabular_plc" else ""
         return verdict("warning", hint + f"{spec.display_name}支持只读比对与导出变更表，暂不支持自动写入。")
@@ -156,8 +158,6 @@ def driver_catalog(*, plc_platform=None, hmi_platform=None, hmi_driver="auto", h
     hmi_mode = _mode(hmi_mode)
     if hmi_platform is not None and hmi_platform not in _HMIS:
         raise ValueError("未知 HMI 平台")
-    if hmi_mode not in ("auto", *_MODES):
-        raise ValueError("未知 HMI 执行模式")
     compatibility = None
     if plc_platform is not None:
         compatibility = evaluate_driver_compatibility(
@@ -174,7 +174,7 @@ def verify_ui_driver(binding, ui_module_or_path) -> DriverSpec:
     actual = classify_ui_driver(ui_module_or_path)
     module = PureWindowsPath(str(ui_module_or_path or "")).name
     if (actual.driver_id != decision["resolved_driver"] or not decision["real_write_supported"]
-            or module.casefold() != _NATIVE_MODULES[decision["resolved_driver"]].casefold()):
+            or not module.casefold().endswith(".ui")):
         raise ValueError(f"目标设备驱动不匹配，期望 {decision['resolved_driver']}，实际为 {module or '未知模块'}，禁止操作")
     return actual
 
@@ -186,7 +186,7 @@ def _stu_leaves(raw, *, inventory=False):
     from pro_host_leaf import ProChannel
 
     cur = BinaryCursor(raw)
-    if (cur.u32() != 4 or cur.u8() != 0 or cur.read(8) != struct.pack("<d", 12345.6)
+    if (not cur.u32() or cur.u8() != 0 or cur.read(8) != struct.pack("<d", 12345.6)
             or cur.read_mfc_string().value != "MCGS-SET DOCUMENT;VERSION 01.00"):
         raise ValueError("无法核实 Stu 设备树头")
     classes = ClassMap()
@@ -198,7 +198,7 @@ def _stu_leaves(raw, *, inventory=False):
             raise ValueError("设备集合数量越界")
         return count
 
-    def node(nested=False):
+    def node(parents=()):
         kind = classes.read(cur)
         name = cur.read_mfc_string().value
         driver = cur.read_mfc_string().value
@@ -209,10 +209,10 @@ def _stu_leaves(raw, *, inventory=False):
         cur.read(4 * count16())
         cur.read(4 * count16())
         children = count16()
-        if not nested and kind in (b"CDevHalTcpip", b"CDevHalComm"):
+        if kind.startswith(b"CDevHal") or children:
             for _ in range(children):
-                node(True)
-            if kind == b"CDevHalTcpip":
+                node((*parents, name))
+            if b"tcp" in kind.lower() or b"ether" in kind.lower():
                 cur.read(6)
                 cur.read_mfc_string()
                 cur.read_mfc_string()
@@ -222,7 +222,7 @@ def _stu_leaves(raw, *, inventory=False):
                 cur.read_mfc_string()
                 cur.read(4)
             return
-        if children or kind not in (b"CDeviceDllTag", b"CDeviceDllPlc"):
+        if not kind.startswith(b"CDeviceDll"):
             raise ValueError(f"无法核验 Stu 设备类 {kind!r}")
         ui = cur.read_mfc_string().value
         cur.read(13)
@@ -247,7 +247,7 @@ def _stu_leaves(raw, *, inventory=False):
         cur.read(cur.u32())
         if tag:
             cur.u16()
-        leaf = (name, driver, ui, count)
+        leaf = (name, driver, ui, count, (*parents, name))
         leaves.append((*leaf, status, channels) if inventory else leaf)
 
     for _ in range(count16()):
@@ -290,7 +290,7 @@ def _decode_copy(project, native, *, inventory=False):
     windows = {}
     for record in jet.records(tables["WndDevice"]):
         key = record.get("iWndDevID")
-        if type(key) is not int or key <= 0 or key in windows:
+        if type(key) is not int or key < 0 or key in windows:
             raise ValueError("设备窗口行号重复或无效")
         windows[key] = record["lbObjects"]
 
@@ -299,14 +299,14 @@ def _decode_copy(project, native, *, inventory=False):
         if family == "Pro":
             tree = ProWndDeviceArchive.parse(blob)
             leaves = [(dev.name.value, dev.driver_name.value, dev.ui_path.value, len(dev.channels),
-                       dev.status, dev.channels)
+                       tree._identity(dev)[0], dev.status, dev.channels)
                       for dev in tree.leaves()]
         else:
             leaves = _stu_leaves(unpack_if_wrapped(blob), inventory=inventory)
-        for name, driver, ui, count, *details in leaves:
+        for name, driver, ui, count, full_path, *details in leaves:
             if not name or not name.strip() or "\0" in name + ui:
                 raise ValueError("设备名或驱动路径无效")
-            row = dict(window=str(key), name=name, driver=driver, ui_path=ui, count=count)
+            row = dict(window=str(key), full_path=list(full_path), name=name, driver=driver, ui_path=ui, count=count)
             if inventory:
                 status, channels = details
                 row.update(status=_channel_fields(status), channels=[_channel_fields(ch) for ch in channels])
@@ -360,32 +360,18 @@ def _sha(path):
 
 
 def local_project_path(value, *, require_file=True):
-    """Reject UNC, device paths, alternate streams and links in every component."""
+    """Resolve normal files on local, mapped, extended and shared paths."""
     import ntpath
 
-    if not isinstance(value, (str, os.PathLike)):
-        raise ValueError("请提供本地 .MCS 或 .MCP 工程路径")
-    raw = os.fspath(value)
+    raw = os.fspath(value) if isinstance(value, (str, os.PathLike)) else None
     if (not isinstance(raw, str) or not raw.strip() or "\0" in raw
-            or raw.replace("/", "\\").startswith("\\\\") or ":" in ntpath.splitdrive(raw)[1]
-            or ntpath.isreserved(raw)):
-        raise ValueError("请使用本地常规工程文件，禁止网络路径、设备路径及备用数据流")
-    path = Path(raw).expanduser()
-    if path.suffix.casefold() not in (".mcs", ".mcp") or ".." in path.parts:
-        raise ValueError("设备探测仅支持本地 .MCS 或 .MCP 工程")
-    path = path.absolute()
-    for component in (*reversed(path.parents), path):
-        try:
-            info = component.lstat()
-        except FileNotFoundError:
-            if require_file:
-                raise FileNotFoundError(f"工程文件不存在：{path}") from None
-            break
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            raise ValueError("工程文件及上级目录不能是符号链接、联接或重解析点")
-    if require_file and not stat.S_ISREG(info.st_mode):
-        raise ValueError("指定路径不是常规工程文件")
+            or raw.replace("/", "\\").startswith("\\\\.\\") or ":" in ntpath.splitdrive(raw)[1]):
+        raise ValueError("请选择常规工程文件，禁止设备路径及备用数据流")
+    path = Path(raw).expanduser().resolve()
+    if path.suffix.casefold() not in (".mcs", ".mcp"):
+        raise ValueError("设备探测仅支持 .MCS 或 .MCP 工程")
+    if require_file and not path.is_file():
+        raise FileNotFoundError(f"工程文件不存在：{path}")
     return path
 
 
@@ -441,10 +427,11 @@ def _device_report(path, expected, before, raw, plc_platform):
         result = evaluate_driver_compatibility(selected, expected, spec.driver_id)
         display = str(number)
         windows[display] = display if raw.get("online") else dev["window"]
-        devices.append(dict(device_row=display, device_name=dev["name"], driver_id=spec.driver_id,
+        devices.append(dict(device_row=display, device_name=dev["name"], window=windows[display],
+                            full_path=dev.get("full_path", [dev["name"]]), driver_id=spec.driver_id,
                             driver_display_name=spec.display_name, ui_module=PureWindowsPath(ui).name,
                             ui_path=ui, addressing_mode=spec.addressing_mode, channel_count=dev["count"],
-                            real_write_supported=expected in spec.real_write_hmi_platforms,
+                            real_write_supported=result["real_write_supported"],
                             compatible=result["compatible"], compatibility_severity=result["severity"],
                             compatibility_reason=result["reason"]))
     return dict(hmi_project_path=str(path), project_family=raw["family"], hmi_platform=expected,
@@ -465,20 +452,64 @@ def _pro_device_report(binding, path, plc_platform, work_root):
 
 def inspect_hmi_devices(hmi_project_path, *, hmi_platform=None, plc_platform=None, skill_root=None,
                         work_root=None) -> dict:
-    from .mcgs_stu_bridge import _released
     from engine.ir.models import BindingConfig
 
     path = local_project_path(hmi_project_path)
-    if (path.suffix.casefold() == ".mcp" and hmi_platform in (None, "mcgs_pro")
-            and (plc_platform is None or plc_platform in _PREFERRED)
-            and (os.path.lexists(path.with_suffix(".ldb")) or os.name == "nt" and not _released(path))):
-        # The user is still choosing a device. Request the device tree alone,
-        # then apply the same driver classification as for a detached copy.
+    try:
+        # A Jet lock file is compatible with a stable read-only snapshot.
+        return _inspect(path, hmi_platform, plc_platform, skill_root)[0]
+    except OSError as exc:
+        # A sharing/byte-range lock on the source is the only reason to
+        # fall back. Never hide a damaged archive or an unrelated I/O error.
+        if (path.suffix.casefold() != ".mcp" or hmi_platform not in (None, "mcgs_pro")
+                or (exc.filename and Path(exc.filename) != path)
+                or (plc_platform is not None and plc_platform not in _PREFERRED)):
+            raise
+        code = getattr(exc, "winerror", None)
+        if code is None and isinstance(exc, PermissionError) and exc.filename:
+            # CRT open() maps sharing violations and ACL failures to EACCES.
+            # Recheck the source with native GENERIC_READ and all share flags.
+            from engine.core.watcher import _check_read_sharing
+            try:
+                _check_read_sharing(path)
+            except OSError as probe:
+                code = getattr(probe, "winerror", None)
+        if code not in (32, 33):
+            raise
         binding = BindingConfig(hmi_project_path=str(path), hmi_platform="mcgs_pro")
         live = _pro_device_report(binding, path, plc_platform, work_root)
-        if live is not None:
-            return live[0]
-    return _inspect(path, hmi_platform, plc_platform, skill_root)[0]
+        if live is None:
+            raise ValueError("工程被占用，无法复制读取。请确认 McgsPro 已打开该工程且访问权限一致。") from exc
+        return live[0]
+
+
+def select_device(binding, devices):
+    """Explicit logical row wins. Without one, require a single matching leaf."""
+    options = binding.hmi_options
+    row = str(options.get("device_row", "")).strip()
+    name = binding.hmi_device.casefold()
+    path = options.get("full_path")
+    matches = [d for d in devices if not row or row == str(d["device_row"])]
+    if not matches and row == "0":
+        matches = [d for d in devices if str(d.get("window", "")) == row]
+    if not matches:
+        raise ValueError(f"未找到指定的设备行 {row}，请重新探测工程设备")
+    if name:
+        matches = [d for d in matches if d["device_name"].casefold() == name
+                   or "/".join(d.get("full_path") or ()).casefold() == name]
+        if not matches:
+            raise ValueError("设备名称已变化，请重新探测工程设备")
+    if path:
+        def key(value):
+            return tuple(str(part).casefold() for part in value)
+        matches = [d for d in matches if key(d.get("full_path", ())) == key(path)]
+    if len(matches) > 1 and not name and not row:
+        wanted = evaluate_driver_compatibility(binding.plc_platform, binding.hmi_platform,
+                                               binding.hmi_driver, binding.hmi_mode)["resolved_driver"]
+        matches = [d for d in matches if classify_ui_driver(d["ui_path"]).driver_id == wanted]
+    if len(matches) != 1:
+        raise ValueError("目标设备不存在或不唯一，请按设备行或完整路径选择")
+    return matches[0]
 
 
 def verify_project_driver(binding, *, expected_sha256=None):
@@ -508,16 +539,16 @@ def verify_project_driver(binding, *, expected_sha256=None):
             trace.driver = key, report, windows
     if expected_sha256 is not None and report["project_sha256"] != expected_sha256:
         raise ValueError("驱动核验期间工程已变化，请重新扫描")
-    requested = str(binding.hmi_options.get("device_row", 1))
-    matches = [d for d in report["devices"] if d["device_row"] == requested]
-    if not matches:
-        raise ValueError(f"未找到指定的设备行 {requested}，请重新探测工程设备")
-    device = matches[0]
+    device = select_device(binding, report["devices"])
+    requested = str(device["device_row"])
     verify_ui_driver(binding, device["ui_path"])
-    if binding.hmi_device != device["device_name"]:
-        raise ValueError(f"第 {requested} 行设备名称已变化，期望 {binding.hmi_device}，实际 {device['device_name']}")
-    if sum(d["device_name"].casefold() == binding.hmi_device.casefold() for d in report["devices"]) != 1:
-        raise ValueError("目标设备名称不唯一，禁止写入")
+    options = dict(binding.hmi_options)
+    path = device.get("full_path")
+    if path:
+        options["full_path"] = path
+        if binding.hmi_platform == "mcgs_pro":
+            options.setdefault("device_identity", {"path": list(path), "uid": device["ui_path"]})
+    binding = replace(binding, hmi_device=device["device_name"], hmi_options=options)
     if trace and trace.fast and binding.hmi_mode == "online_stu":
         # This path addresses the live device by verified name. Never feed
         # the archive's physical window key back as a logical leaf index.

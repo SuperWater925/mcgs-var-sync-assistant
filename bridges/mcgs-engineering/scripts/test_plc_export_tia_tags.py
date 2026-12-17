@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import gzip
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 import zipfile
 
 import plc_export_tags
@@ -18,7 +20,7 @@ import plc_export_tia_tags as tia
 PROJECT = r"D:\TIA Example\示例站.ap21"
 SNAPSHOT = r"C:\Test\snapshot\示例站.ap21"
 REVISION = "2026-12-10T11:42:29.1008646Z"
-CPU = "G2_PLC_1"
+CPU = "工位-CPU_02"
 _TRUE_FLAGS = dict.fromkeys(tia.FLAGS, True)
 
 
@@ -74,7 +76,7 @@ class ManifestTests(unittest.TestCase):
         tag = row('PLC."钟面".回读[-2]', kind="global_db", group="炉温.DB",
                   symbol_parts=["炉温.DB", '字面"."', [-2]],
                   array_dimensions=[{"part_index": 2, "bounds": [[-3, -1]]}])
-        result = tia.normalize_manifest(fixture(tag), tia_plc="g2_PLC_1")
+        result = tia.normalize_manifest(fixture(tag), tia_plc=CPU.swapcase())
         self.assertEqual((result["schema"], result["driver_family"]), (tia.SCHEMA, tia.DRIVER))
         self.assertEqual(result["plc"]["selector"], CPU)
         self.assertEqual(result["tags"][0]["plc_tag"], tag["plc_tag"])
@@ -82,7 +84,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(result["tags"][0]["array_dimensions"], tag["array_dimensions"])
         self.assertEqual(result["provenance"]["tia_openness"]["saved_revision"], REVISION)
 
-    def test_multiple_cpu_requires_exact_selector(self):
+    def test_multiple_cpu_requires_unique_selector(self):
         value = fixture()
         value["plcs"] = [
             {"selector": "First", "tags": [row("一")]},
@@ -94,6 +96,24 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual([tag["plc_tag"] for tag in result["tags"]], ["二"])
         with self.assertRaisesRegex(ValueError, "无法唯一选择"):
             tia.normalize_manifest(value, tia_plc="Third")
+
+    def test_stations_disambiguate_same_software_name_without_reordering_input(self):
+        value = fixture()
+        value["plcs"] = [
+            {"name": CPU, "device_name": station, "tags": [row(station)]}
+            for station in ("Line-A", "Line-B")
+        ]
+        original = tia.canonical_payload(value)
+        for selector in ("line-b", f"LINE-B/{CPU.lower()}"):
+            with self.subTest(selector=selector):
+                result = tia.normalize_manifest(value, tia_plc=selector)
+                self.assertEqual(result["plc"]["selector"], f"Line-B/{CPU}")
+                self.assertEqual(result["plc"]["plc_name"], CPU)
+                self.assertEqual([t["plc_tag"] for t in result["tags"]], ["Line-B"])
+                self.assertEqual(tia.normalize_manifest(result, tia_plc=selector), result)
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            tia.normalize_manifest(value, tia_plc=CPU)
+        self.assertEqual(tia.canonical_payload(value), original)
 
     def test_cpu_selectors_cannot_collide_case_insensitively(self):
         value = fixture()
@@ -124,39 +144,86 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("symbol_text_requires_container_identity", {item["code"] for item in manifest["warnings"]})
         self.assertEqual(manifest, tia.normalize_manifest(manifest))
 
-    def test_unknown_and_denied_flags_are_never_promoted(self):
+    def test_missing_permissions_stay_unknown_without_excluding_legacy_tags(self):
         result = tia.normalize_manifest(fixture(
             row("允许只读", logical_address="%I0.1"),
+            row("外设输入", logical_address="%EW12:P", external_flags={}),
+            row("禁止写入", external_flags={"ExternalWritable": False}),
             row("隐藏", external_flags={**_TRUE_FLAGS, tia.FLAGS[1]: False}),
             row("拒绝", external_flags={**_TRUE_FLAGS, tia.FLAGS[0]: False}),
             row("未证", external_flags={**_TRUE_FLAGS, tia.FLAGS[0]: None}),
+            row("旧版无属性", external_flags={}),
         ))
         tags = {r["plc_tag"]: r for r in result["tags"]}
-        self.assertEqual(tags["允许只读"]["recommended_access"], "read")
-        self.assertTrue(tags["允许只读"]["is_input"])
-        self.assertFalse(tags["允许只读"]["write_intent_verified"])
-        self.assertEqual(tags["隐藏"]["support_status"], "excluded")
-        self.assertEqual(tags["拒绝"]["support_status"], "excluded")
-        self.assertEqual(tags["未证"]["support_status"], "pending_validation")
+        for name in ("允许只读", "外设输入", "禁止写入"):
+            self.assertEqual(tags[name]["recommended_access"], "read")
+            self.assertEqual(tags[name]["is_input"], name != "禁止写入")
+        for name in ("隐藏", "拒绝"):
+            self.assertEqual(tags[name]["support_status"], "excluded")
+            self.assertEqual(tags[name]["recommended_access"], "none")
+        self.assertEqual({r["plc_tag"] for r in result["unsupported"]}, {"隐藏", "拒绝"})
+        for name in ("未证", "旧版无属性"):
+            self.assertEqual(tags[name]["support_status"], "eligible")
+            self.assertEqual(tags[name]["recommended_access"], "readwrite")
         self.assertIsNone(tags["未证"]["external_flags"][tia.FLAGS[0]])
-        self.assertEqual(len(result["unsupported"]), 3)
+        self.assertEqual(tags["旧版无属性"]["external_flags"], dict.fromkeys(tia.FLAGS))
+        self.assertIsNone(tags["旧版无属性"]["source_external_writable"])
+        for tag in tags.values():
+            self.assertIs(tag["write_intent_verified"], False)
 
-    def test_system_type_and_string_limits_and_provisional_char_classification(self):
+    def test_system_types_and_character_string_boundaries(self):
         result = tia.normalize_manifest(fixture(
             row("合法符号OB_x", datatype="INT", mcgs_kind=2),
+            row("TO_User", datatype="INT", mcgs_kind=2),
+            row("轴位置", kind="technology_object", datatype="REAL", mcgs_kind=2),
             row("系统类型", datatype="OB_ANY", mcgs_kind=2),
             row("字符码", datatype="CHAR", mcgs_kind=3),
+            row("宽字符", datatype="WCHAR", mcgs_kind=2),
+            row("默认长度", datatype="STRING", mcgs_kind=3),
+            row("最大长度", datatype="String[254]", mcgs_kind=3),
             row("字符串", datatype="WString[20]", mcgs_kind=3),
+            row("宽下限", datatype="WString[1]", mcgs_kind=3),
+            row("宽上限", datatype="WString[16382]", mcgs_kind=3),
             row("超长", datatype="String[255]", mcgs_kind=3),
+            row("宽超长", datatype="WString[16383]", mcgs_kind=3),
+            row("零长度", datatype="WString[0]", mcgs_kind=3),
             row("指针", datatype="POINTER", mcgs_kind=None),
         ))
         tags = {r["plc_tag"]: r for r in result["tags"]}
         self.assertEqual(tags["合法符号OB_x"]["support_status"], "eligible")
+        self.assertEqual(tags["TO_User"]["support_status"], "eligible")
+        self.assertEqual(tags["轴位置"]["support_status"], "excluded")
         self.assertEqual(tags["系统类型"]["support_status"], "excluded")
-        self.assertEqual((tags["字符码"]["source_mcgs_kind"], tags["字符码"]["mcgs_kind"]), (3, 2))
-        self.assertIn("string_driver_variant_requires_proof", tags["字符串"]["support_reasons"])
-        self.assertIn("string_length_requires_proof", tags["超长"]["support_reasons"])
+        self.assertEqual(tags["字符码"]["source_mcgs_kind"], 3)
+        self.assertEqual(tags["宽字符"]["source_mcgs_kind"], 2)
+        for key in ("字符码", "宽字符", "默认长度", "最大长度", "字符串", "宽下限", "宽上限"):
+            with self.subTest(key=key):
+                self.assertEqual(tags[key]["mcgs_kind"], 3)
+                self.assertEqual(tags[key]["support_status"], "eligible")
+                self.assertEqual(tags[key]["support_reasons"], [])
+        for key in ("超长", "宽超长", "零长度"):
+            self.assertEqual(tags[key]["support_status"], "pending_validation")
+            self.assertIn("invalid_string_length", tags[key]["support_reasons"])
         self.assertIsNone(tags["指针"]["mcgs_kind"])
+        self.assertEqual(tags["指针"]["support_status"], "pending_validation")
+        self.assertEqual(result, tia.normalize_manifest(result))
+
+    def test_extended_scalar_types_and_six_dimensional_array_keep_source_evidence(self):
+        types = ("DT", "LTOD", "LINT", "ULINT", "LWORD", "LTIME", "LDT")
+        indexes = [-1, 0, 1, 2, 3, 4]
+        dimensions = [{"part_index": 1, "bounds": [[i, i + 1] for i in indexes]}]
+        array = row("Values[-1,0,1,2,3,4]", datatype="LINT", symbol_parts=["Values", indexes],
+                    array_dimensions=dimensions, mcgs_kind=None, mcgs_kind_verified=False)
+        result = tia.normalize_manifest(fixture(array, *(row(t, datatype=t, mcgs_kind=None) for t in types)))
+        self.assertEqual(result["unsupported"], [])
+        tags = {item["plc_tag"]: item for item in result["tags"]}
+        self.assertEqual(set(tags), {*types, array["plc_tag"]})
+        for item in tags.values():
+            self.assertEqual(item["mcgs_kind"], 2)
+            self.assertIsNone(item["source_mcgs_kind"])
+        self.assertEqual(tags[array["plc_tag"]]["array_dimensions"], dimensions)
+        self.assertIs(tags[array["plc_tag"]]["mcgs_kind_verified"], False)
+        self.assertEqual(tia.normalize_manifest(result), result)
 
     def test_malformed_bounds_flags_identity_and_checksum_rejected(self):
         values = [
@@ -212,6 +279,43 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PEData.plf"):
                 tia.check_snapshot(project, hashes)
 
+    def test_session_snapshot_without_pedata_and_nested_archive_keep_identity_checks(self):
+        with TemporaryDirectory() as temp:
+            session = Path(temp) / "会话.ALS28_2"
+            session.write_bytes(b"session metadata")
+            source = str(Path(temp) / "source" / session.name)
+            digest = tia.sha_bytes(session.read_bytes())
+            project = dict(path=source, saved_last_modified_utc=REVISION)
+            capture = {"snapshot": dict(project_path=str(session), saved_native_revision=REVISION)}
+            evidence = {
+                "source_project": source, "snapshot_project_path": str(session),
+                "source_before_snapshot_destination_and_source_after_hashes_identical": True,
+                "files": {session.name: dict(sha256_before=digest.upper(), sha256_copy=digest, sha256_after=digest)},
+            }
+            hashes = tia.snapshot_fingerprints(evidence, project, capture)
+            self.assertEqual(hashes, {session.name: digest})
+            tia.check_snapshot(session, hashes)
+            legacy = dict(evidence)
+            legacy["source_als28_2"] = legacy.pop("source_project")
+            legacy["snapshot_als28_2"] = legacy.pop("snapshot_project_path")
+            self.assertEqual(tia.snapshot_fingerprints(legacy, project, capture), hashes)
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                tia.snapshot_fingerprints(dict(legacy, source_path=str(session)), project, capture)
+
+            archive = Path(temp) / "存档.zap28_2"
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.write(session, "subfolder/" + session.name)
+            tia.check_snapshot(archive, hashes)
+            archived = {archive.name: tia.sha_bytes(archive.read_bytes())}
+            tia.check_snapshot(archive, archived)
+            with zipfile.ZipFile(archive, "a") as zipped:
+                zipped.writestr("../escape", b"invalid")
+            with self.assertRaisesRegex(ValueError, "归档路径"):
+                tia.check_snapshot(archive, hashes)
+            with self.assertRaises(ValueError) as mismatch:
+                tia.check_snapshot(archive, archived)
+            self.assertIn(archive.name, str(mismatch.exception))
+
     def test_duplicate_json_properties_rejected_and_existing_output_untouched(self):
         with TemporaryDirectory() as temp:
             output = Path(temp) / "manifest.json"
@@ -225,6 +329,118 @@ class ManifestTests(unittest.TestCase):
 
 
 class NativeXmlAndCliTests(unittest.TestCase):
+    def test_array_db_resolves_constant_bounds_and_retains_unresolved_siblings(self):
+        with TemporaryDirectory() as temp:
+            xml = Path(temp) / "Grid.xml"
+            xml.write_text("""<Document>
+                <SW.Blocks.ArrayDB Name="Grid"><AttributeList><Interface><Sections><Section Name="Static">
+                  <Member Name="Value" Datatype="Array[0..&quot;Count&quot;-1,1..1,2..2,3..3,4..4,5..5] of LInt"/>
+                  <Member Name="Unknown" Datatype="Array[0..Missing] of Int"/>
+                  <Member Name="Opaque" Datatype="&quot;Vendor.Record&quot;"/>
+                  <Member Name="Empty" Datatype="Struct"/>
+                </Section></Sections></Interface></AttributeList></SW.Blocks.ArrayDB>
+                <SW.Tags.PlcTagTable Name="Sizes">
+                  <SW.Tags.PlcUserConstant Name="Count" DataTypeName="Int" Value="INT#2"/>
+                </SW.Tags.PlcTagTable></Document>""", encoding="utf-8")
+            result = tia.build_native_manifest(xml)
+            self.assertEqual(result, tia.normalize_manifest(result))
+            self.assertEqual(result["summary"]["support_counts"], {"eligible": 2, "pending_validation": 3})
+            values = [t for t in result["tags"] if t["support_status"] == "eligible"]
+            self.assertEqual([t["symbol_parts"] for t in values],
+                             [["Grid", "Value", [i, 1, 2, 3, 4, 5]] for i in (0, 1)])
+            for tag in values:
+                self.assertEqual((tag["container_kind"], tag["iec_type"], tag["mcgs_kind"]), ("array_db", "LINT", 2))
+                self.assertEqual(tag["array_dimensions"], [
+                    {"part_index": 2, "bounds": [[0, 1], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5]]}])
+            self.assertEqual({t["plc_tag"] for t in result["unsupported"]},
+                             {"Grid.Unknown", "Grid.Opaque", "Grid.Empty"})
+            warnings = {w["code"] for w in result["warnings"]}
+            self.assertTrue({"array_bounds_unresolved", "unsupported_or_unresolved_datatype",
+                             "structure_members_unresolved"} <= warnings)
+
+    def test_detached_single_file_and_nested_directory_do_not_claim_live_capture(self):
+        with TemporaryDirectory() as temp:
+            raw = Path(temp) / "detached"
+            table = raw / "Unit-A" / "自定义分组" / "Signals.XML"
+            table.parent.mkdir(parents=True)
+            body = b"""<Document xmlns="urn:sample">
+                <SW.Tags.PlcTagTable Name="Signals">
+                  <SW.Tags.PlcTag Name="Ready" DataTypeName="Bool" LogicalAddress="%IX0.0"/>
+                </SW.Tags.PlcTagTable></Document>"""
+            table.write_bytes(body)
+            for src in (table, raw):
+                with self.subTest(source=src.name), redirect_stdout(StringIO()) as stdout:
+                    out = Path(temp) / (src.name + ".json")
+                    self.assertEqual(tia.main(["--tia-raw", str(src), "--tia-plc", CPU,
+                                               "--manifest-out", str(out)]), 0)
+                    result = tia.load_manifest(out, tia_plc=CPU)
+                    self.assertEqual(json.loads(stdout.getvalue())["manifest_sha256"], result["manifest_sha256"])
+                    self.assertIn({"code": "detached_xml"}, result["warnings"])
+                    self.assertEqual(result["capture"], {})
+                    self.assertNotIn("tia_openness", result["provenance"])
+                    self.assertFalse(result["coverage"]["driver_binding_verified"])
+                    tag, = result["tags"]
+                    self.assertEqual(tag["source"], table.name if src == table else table.relative_to(raw).as_posix())
+                    self.assertEqual((tag["plc_tag"], tag["logical_address"], tag["recommended_access"]),
+                                     ("Ready", "%IX0.0", "read"))
+            self.assertEqual({p: p.read_bytes() for p in raw.rglob("*") if p.is_file()}, {table: body})
+
+    def test_collector_preview_preserves_units_permissions_and_partial_coverage(self):
+        with TemporaryDirectory() as temp:
+            raw = Path(temp)
+            (raw / "tag_tables").mkdir()
+            table = (b'<SW.Tags.PlcTagTable Name="Signals"><SW.Tags.PlcTag Name="Ready" '
+                     b'DataTypeName="Bool"/></SW.Tags.PlcTagTable>')
+            index, attrs = {}, {}
+            for i, unit in enumerate(("Line-A", "Line-B")):
+                key = f"tag_tables/{i}.xml"
+                (raw / key).write_bytes(table)
+                name = unit + "/Signals"
+                index[key] = dict(collection="tag_tables", name=name, source_name="Signals",
+                                  unit_name=unit, sha256=tia.sha_bytes(table))
+                attrs[name] = {"Ready": {"ExternalWritable": i == 1}}
+            (raw / "tag_attributes.json").write_bytes(tia.canonical_payload(attrs))
+            project = dict(path=str(raw / "Station.ams26"), saved_last_modified_utc=REVISION,
+                           is_modified=True, process_id=17)
+            skipped = dict(collection="db", name="Protected", unit_name="Line-A", kind="GlobalDB", reason="encrypted")
+            receipt = dict(
+                schema="tia-openness-collector/v1", command="export", ok=True, raw_root=str(raw),
+                cpu_name="Station/" + CPU, device_name="Station", plc_name=CPU, cache_index=index,
+                project=project, project_before=project, project_after=project,
+                capture=dict(saved_revision_stable=True, preview_only=True, complete=False,
+                             tag_table_inventory=["Signals", "Signals"]),
+                skipped_blocks=[skipped], warnings=["unsaved changes"],
+            )
+            path = raw / "collector_receipt.json"
+            path.write_bytes(tia.canonical_payload(receipt))
+            result = tia.build_native_manifest(raw, tia_plc="station")
+            self.assertEqual(result["plc"]["selector"], "Station/" + CPU)
+            self.assertEqual(tia.normalize_manifest(result, tia_plc=CPU), result)
+            self.assertTrue(result["capture"]["preview_only"])
+            self.assertFalse(result["capture"]["complete"])
+            self.assertEqual(result["capture"]["skipped_blocks"], [skipped])
+            self.assertIn("unsaved changes", result["warnings"])
+            self.assertIn({"code": "skipped_block", "detail": skipped}, result["warnings"])
+            self.assertEqual(result["coverage"]["plc_tags_with_native_flag_readback"], 2)
+            self.assertNotIn("capture_inventory_disagrees", result["coverage"]["unresolved_counts"])
+            tags = {tag["plc_tag"]: tag for tag in result["tags"]}
+            self.assertEqual(set(tags), {"Line-A/Ready", "Line-B/Ready"})
+            for unit, access in (("Line-A", "read"), ("Line-B", "readwrite")):
+                tag = tags[unit + "/Ready"]
+                self.assertEqual((tag["unit_name"], tag["gvl"], tag["symbol_parts"]), (unit, "Signals", ["Ready"]))
+                self.assertEqual(tag["recommended_access"], access)
+                self.assertFalse(tag["write_intent_verified"])
+            with self.assertRaisesRegex(ValueError, "不符"):
+                tia.build_native_manifest(raw, tia_plc="Other/" + CPU)
+            changed = dict(receipt, project_after=dict(project, is_modified=False))
+            path.write_bytes(tia.canonical_payload(changed))
+            with self.assertRaisesRegex(ValueError, "project_after"):
+                tia.build_native_manifest(raw)
+            path.write_bytes(tia.canonical_payload(receipt))
+            (raw / "tag_tables/0.xml").write_bytes(table + b" ")
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                tia.build_native_manifest(raw)
+
     def test_read_only_raw_tag_table_db_and_negative_array_bounds(self):
         with TemporaryDirectory() as temp:
             root = Path(temp) / "readonly_raw"
@@ -274,26 +490,50 @@ class NativeXmlAndCliTests(unittest.TestCase):
             self.assertTrue(json.loads(report.getvalue())["read_only_source"])
             self.assertEqual(len(tia.load_manifest(target)["tags"]), 1)
 
-    def test_inovance_default_keeps_old_xml_and_json_contract(self):
-        old_tag = plc_export_tags.VarDef("旧输入", ("simple", "BOOL", None), "readwrite")
-        model = plc_export_tags.SymbolModel(
-            containers=[plc_export_tags.ContainerDef("TestGVL", "GVL", [old_tag])],
-            source="offline fixture",
-        )
-        with TemporaryDirectory() as temp, mock.patch.object(
-            plc_export_tags, "load_model_from_inoapp", return_value=model
-        ) as load, mock.patch.object(tia, "run_export") as new_export:
-            with redirect_stdout(StringIO()):
-                code = plc_export_tags.main(["--inoapp", "old.inoapp", "--out-dir", temp])
-            self.assertEqual(code, 0)
-            load.assert_called_once_with("old.inoapp")
-            new_export.assert_not_called()
-            xml = (Path(temp) / "generated_plc.PLC_1.Application.xml").read_text(encoding="utf-8")
-            manifest = json.loads((Path(temp) / "plc_tags_manifest.json").read_text(encoding="utf-8"))
-        self.assertIn('<Node name="旧输入" type="T_BOOL" access="readwrite" offset="0" />', xml)
-        self.assertEqual(manifest["tags"][0]["plc_tag"], "Application.TestGVL.旧输入")
-        self.assertEqual(manifest["summary"]["by_mcgs_kind"]["1_bool"], 1)
-        self.assertNotIn("driver_family", manifest)
+    def test_default_driver_preserves_ifa_metadata_and_explicit_overrides(self):
+        # Simulate the compiler graph only. Exercise the real source dispatcher,
+        # metadata lookup and both serializers without contacting an editor.
+        graph = {
+            "ProjectName": "生产线-A", "DeviceName": "主站-02", "ApplicationName": "任务_A",
+            "GlobalSignaturesArray": [{
+                "Operator": "VarGlobal", "NameExp": {"Name": "Signals"},
+                "VariableArray": [{"Name": "旧输入", "Type": {"IecName": "BOOL"},
+                                   "Attributes": {"NetAccess": "readwrite"}}],
+            }],
+        }
+        for project, device, app, extra in (
+            ("生产线-A", "主站-02", "任务_A", []),
+            ("Cell-3", "CPU-B", "Run-2", ["--project-name", "Cell-3", "--device-name", "CPU-B",
+                                         "--app-name", "Run-2"]),
+        ):
+            with self.subTest(app=app), TemporaryDirectory() as temp:
+                source = Path(temp) / "build.inoapp"
+                source.write_bytes(gzip.compress(b"graph"))
+                with (mock.patch.object(plc_export_tags, "InoAppReader") as reader,
+                      mock.patch.object(plc_export_tags, "load_model_from_inoapp",
+                                        wraps=plc_export_tags.load_model_from_inoapp) as load,
+                      mock.patch.object(plc_export_tags, "load_model_from_live_ifa") as live,
+                      mock.patch.object(tia, "run_export") as new_export, redirect_stdout(StringIO())):
+                    reader.return_value.parse.return_value = graph
+                    code = plc_export_tags.main(["--inoapp", str(source), "--out-dir", temp, *extra])
+                self.assertEqual(code, 0)
+                load.assert_called_once_with(str(source))
+                reader.assert_called_once_with(b"graph")
+                live.assert_not_called()
+                new_export.assert_not_called()
+                xml = ET.parse(Path(temp) / f"generated_plc.{device}.{app}.xml")
+                manifest = json.loads((Path(temp) / "plc_tags_manifest.json").read_bytes())
+                header = xml.find("Header/ProjectInfo")
+                self.assertEqual([header.get(k) for k in ("name", "devicename", "appname")],
+                                 [project, device, app])
+                self.assertEqual([manifest["project"][k] for k in ("name", "device_name", "app_name")],
+                                 [project, device, app])
+                node = xml.find(f"NodeList/Node[@name='{app}']/Node[@name='Signals']/Node[@name='旧输入']")
+                self.assertIsNotNone(node)
+                self.assertEqual([node.get(k) for k in ("type", "access", "offset")], ["T_BOOL", "readwrite", "0"])
+                self.assertEqual(manifest["tags"][0]["plc_tag"], f"{app}.Signals.旧输入")
+                self.assertEqual(manifest["summary"]["by_mcgs_kind"]["1_bool"], 1)
+                self.assertNotIn("driver_family", manifest)
 
     def test_generic_cli_rejects_mixed_sources_before_legacy_lookup(self):
         with mock.patch.object(plc_export_tags, "load_model_from_live_ifa") as live:

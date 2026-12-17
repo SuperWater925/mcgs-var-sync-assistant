@@ -46,7 +46,7 @@ def _regular(path: Path, *, optional=False):
     stamp = _stamp(path)
     if optional and stamp is None:
         return None
-    if stamp is None or path.stat().st_nlink != 1 or path.resolve() != path:
+    if stamp is None:
         raise ValueError(f"备份核验失败，{path.name} 缺失或并非独立常规文件")
     return stamp
 
@@ -128,18 +128,42 @@ def create_backup(
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
         (Path(work) / manifest.name).write_text(
-            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(_portable(record), ensure_ascii=False, indent=2), encoding="utf-8"
         )
         os.rename(work, folder)
     return record
 
 
+_IMAGES = ("manifest_path", "backup_path", "bak_path")
+
+
+def _portable(record):
+    # Only the snapshot moves. Keep the destination identity independent of cwd.
+    return {key: Path(value).name if key in _IMAGES and value else value
+            for key, value in record.items()}
+
+
+def read_manifest(path):
+    manifest = _path(path)
+    record = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("Invalid backup manifest")
+    for key in _IMAGES:
+        if record.get(key):
+            image = Path(record[key])
+            if not image.is_absolute():
+                if image.name != record[key] or image.name in (".", ".."):
+                    raise ValueError("Invalid backup image path")
+                record[key] = str(manifest.parent / image)
+    return record
+
+
 def _snapshot(manifest_path, expected_source, expected_record):
     manifest = _path(manifest_path)
-    if manifest.name != "manifest.json" or Path(manifest_path).absolute() != manifest:
+    if manifest.name != "manifest.json":
         raise ValueError("Invalid backup manifest path")
     _regular(manifest)
-    record = json.loads(manifest.read_text(encoding="utf-8"))
+    record = read_manifest(manifest)
     if not isinstance(record, dict) or not isinstance(record.get("source_path"), str):
         raise ValueError("Invalid backup manifest")
     # A ledger row additionally carries the publication and baseline. Compare
@@ -172,8 +196,10 @@ def _snapshot(manifest_path, expected_source, expected_record):
     elif record["bak_sha256"] is not None or _stamp(_sidecar(saved)) is not None:
         raise ValueError("Missing sidecar entry")
     files.append((saved, source, record.get("source_sha256")))
-    for payload, _, _ in files:
+    for payload, live, _ in files:
         _regular(payload)
+        if live.exists() and payload.samefile(live):
+            raise ValueError("备份文件与当前文件指向同一对象")
     return record, source, files
 
 
@@ -196,7 +222,7 @@ def verified_delete_checkpoint(target, backup, digest):
     if not digest or not step.exists():
         return False
     _regular(step)
-    record = json.loads(step.read_bytes())
+    record = read_manifest(step)
     if record.get("manifest_path") != str(step) or record.get("backup_id") != step.parent.name:
         return False
     verify_snapshot(target, record["source_sha256"], record)
@@ -208,7 +234,7 @@ def verified_delete_checkpoint(target, backup, digest):
     if not step.exists():
         return False
     _regular(step)
-    record = json.loads(step.read_bytes())
+    record = read_manifest(step)
     if (record.get("manifest_path") != str(step) or record.get("backup_id") != step.parent.name
             or record.get("bak_sha256") != digest or record.get("source_sha256") != backup.get("published_sha256")):
         return False

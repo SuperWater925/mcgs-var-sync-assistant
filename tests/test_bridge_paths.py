@@ -20,7 +20,7 @@ class BridgeDiscovery(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.home = self.root / "home"
-        self.installed = self.home / ".codex/skills/mcgs-engineering"
+        self.installed = self.home / "other-bridge"
         self.vendor = self.root / "repo/bridges/mcgs-engineering"
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("MCGS_ENGINEERING_ROOT", None)
@@ -54,7 +54,7 @@ class BridgeDiscovery(TestCase):
         self.source(self.vendor)
         self.assert_same_tree(self.vendor)
         self.source(self.installed)
-        self.assert_same_tree(self.installed)
+        self.assert_same_tree(self.vendor)
         explicit = self.root / "外部 bridge"
         self.source(explicit)
         os.environ["MCGS_ENGINEERING_ROOT"] = str(explicit)

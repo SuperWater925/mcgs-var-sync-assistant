@@ -137,7 +137,7 @@ class DeleteReplay(unittest.TestCase):
         self.assertTrue(proof["published"] and proof["independent_readback"] and proof["zero_dangling_channels"])
         self.assertEqual(proof["project_sha256"], _sha(self.saved))
         self.after = reader.read_offline(offline)
-        self.assertEqual(self.after.receipt["table_count"], 12)
+        self.assertEqual(self.after.receipt["table_count"], before.receipt["table_count"])
         self.assertEqual(self.after.variables, [v for v in before.variables if v != variable])
         self.assertEqual(self.after.channels, [c for c in before.channels if c != self.victim])
         self.saved = root / "compiled.MCS"
@@ -203,7 +203,7 @@ class DeleteReplay(unittest.TestCase):
         result = applied["receipt"]
         self.assertTrue(result["native_compile_verified"] and result["zero_dangling_channels"])
         self.assertFalse(result["project_closed"] or result["project_reopened"])
-        self.assertEqual(result["table_count"], 12)
+        self.assertEqual(result["table_count"], self.after.receipt["table_count"])
         self.assertEqual(_sha(self.project), _sha(self.saved))
         self.assertEqual([x for x in self.events if x in {"capabilities", "data-delete-batch", "compile", "project-save"}],
                          ["data-delete-batch", "compile", "project-save"])

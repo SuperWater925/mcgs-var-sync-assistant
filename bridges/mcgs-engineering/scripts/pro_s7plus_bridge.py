@@ -88,8 +88,9 @@ class ProBridge:
         require(all(type(identity[k]) is int and identity[k] > 0 for k in
                     ("process_id", "creation_filetime", "native_thread_id"))
                 and re.fullmatch("[0-9a-f]{64}", identity["editor_image_sha256"])
-                and Path(check["actual_project"]).resolve() == self.project
-                and Path(receipt["actual_project"]).resolve() == self.project, "Incorrect Pro editor/project identity")
+                and Path(check["actual_project"]).resolve() == Path(receipt["actual_project"]).resolve(),
+                "Incorrect Pro editor/project identity")
+        require(Path(receipt["actual_project"]).resolve() == self.project, "PRO_OTHER_PROJECT")
         if self.identity is None:
             self.identity = self.report["editor"] = identity
         require(identity == self.identity, "Pro editor generation or UI thread changed")
@@ -144,6 +145,7 @@ class ProBridge:
         missing = required - set(caps["compiled_kinds"])
         require(not missing, f"Pro engine lacks required actions: {sorted(missing)}")
         self.report["stages"]["capabilities"] = {"compiled_kinds": caps["compiled_kinds"],
+                                                 "features": caps.get("features", []),
                                                  "write_attempted": False}
         return caps
 

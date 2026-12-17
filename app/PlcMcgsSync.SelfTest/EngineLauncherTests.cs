@@ -60,7 +60,35 @@ internal static class EngineLauncherTests
             Check(EngineLauncher.ResolvePython(root, path) == python, "跳过商店别名并识别带空格的路径");
             Check(EngineLauncher.CreateStartInfo(root, 20438, path).FileName == python, "使用系统 Python 完整路径");
 
+            string py = Path.Combine(root, "py.exe");
+            File.WriteAllBytes(py, []);
+            var launch = StartupOptions.Parse(["--host", "::1", "--port=20731", "--db", Path.Combine(root, "my db"),
+                "--engine-root", root], key => key == "PLCMCGSSYNC_PYTHON" ? "py.exe" : null);
+            var explicitStart = EngineLauncher.CreateStartInfo(root, launch, root);
+            Check(launch.Endpoint.IsLoopback && launch.EngineRoot == root && explicitStart.FileName == py &&
+                explicitStart.ArgumentList.First() == "-3" &&
+                explicitStart.ArgumentList.TakeLast(4).SequenceEqual(["--host", "::1", "--db", launch.Db!]), "启动参数与环境");
+            string versioned = Path.Combine(system, "python3.12.exe");
+            File.WriteAllBytes(versioned, []);
+            Check(EngineLauncher.ResolvePython(root, path, "python3.12") == versioned, "带版本号的 Python 命令");
+            string package = Directory.CreateDirectory(Path.Combine(root, "engine")).FullName;
+            File.WriteAllText(Path.Combine(package, "server.py"), "");
+            string settings = Path.Combine(root, "自定义 配置.json");
+            var scoped = StartupOptions.Parse(["--url=https://example.org/tools/v1", "--engine-root", $"\"{package}\"",
+                "--settings", settings, "--db", $"\"{launch.Db}\""], key => key switch
+                {
+                    "PLCMCGSSYNC_PORT" => "stale", "PLCMCGSSYNC_PYTHON" => " ",
+                    "PLC_MCGS_SYNC_PYTHON" => "python3.12", _ => null
+                });
+            Check(scoped.Endpoint.AbsolutePath == "/tools/v1/" && scoped.Port == 443 &&
+                scoped.FindEngineRoot() == root && scoped.Python == "python3.12" && scoped.Db == launch.Db &&
+                UiSettings.SettingsPath(scoped, root) == settings, "显式地址、带引号目录、配置和环境变量回退");
+            string venv = Stub(Path.Combine(root, ".venv", "Scripts"));
+            Check(EngineLauncher.ResolvePython(root, "") == venv, "虚拟环境启动");
+            Check(PlatformOptions.PathHint(PlatformOptions.Ifa, Directory.CreateDirectory(Path.Combine(root, "Line.2")).FullName)
+                == PlatformOptions.Hint(PlatformOptions.Ifa), "带点目录");
             string bundled = Stub(Path.Combine(root, "runtime", "python"));
+            Check(UiSettings.SettingsPath(launch, root) == Path.Combine(root, "engine", "state", "ui-settings.json"), "便携配置");
             Check(EngineLauncher.ResolvePython(root, path) == bundled, "优先使用绿色包内置 Python");
             Check(EngineLauncher.ResolvePython(root, "") == bundled, "无系统 Python 也可使用绿色包");
             var start = EngineLauncher.CreateStartInfo(root, 20438, path);

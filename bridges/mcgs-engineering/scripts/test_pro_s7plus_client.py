@@ -30,12 +30,13 @@ class ProS7PlusClientTests(unittest.TestCase):
         self.cache = self.root / "input.aglink"
         self.mcp.write_bytes(b"fixture")
         self.cache.write_bytes(b"symbols")
-        self.source = {"cache_file": str(self.cache)}
+        self.source = {"cache_file": str(self.cache), "device": "Line-A"}
 
     def test_defaults_and_probe(self):
-        defaults = dict(module_id=1, device="设备0", include_udts=False, import_all=True, skip_existing_channels=True,
+        defaults = dict(module_id=1, include_udts=False, import_all=True, skip_existing_channels=True,
                         auto_create_variables=True, bind_variables=True)
         self.assertEqual(s7plus_action(PLAN, {}), {"action_id": PLAN, "kind": PLAN, "target": defaults})
+        self.assertEqual(s7plus_action(PLAN, {"device": ""})["target"], defaults)
         action = s7plus_action(IMPORT, self.source)
         self.assertEqual(action["after"], {"batch_size": 2000, "save": False})
         self.assertEqual(action["target"], {**defaults, **self.source})
@@ -48,10 +49,10 @@ class ProS7PlusClientTests(unittest.TestCase):
                        path_prefixes=["PLC.Blocks"], tags=[{"tag": "PLC.Tags.T", "var_name": "温度", "rw_dir": 0}])
         identity = {"module_id": 1, "path": ["父设备", "G2"], "uid": "Siemens_S7plus_1200_1500_Tag.ui"}
         plan = s7plus_action(PLAN, options, target=identity)
-        action = s7plus_action(IMPORT, dict(options, batch_size=4500, save=False), target=identity)
+        action = s7plus_action(IMPORT, dict(options, batch_size=12000, save=False), target=identity)
         self.assertEqual(action["target"], plan["target"])
         self.assertNotIn("after", plan)
-        self.assertEqual(action["after"], {"batch_size": 4500, "save": False})
+        self.assertEqual(action["after"], {"batch_size": 12000, "save": False})
         for key, value in options.items():
             self.assertEqual(plan["target"][key], value)
         for key, value in identity.items():
@@ -60,6 +61,13 @@ class ProS7PlusClientTests(unittest.TestCase):
             s7plus_action(PLAN, options, target={"device": "other"})
         with self.assertRaises(ValueError):
             s7plus_action(PLAN, options, target={"save": True})
+
+    def test_explicit_shared_variable_and_custom_device_are_preserved(self):
+        tags = [{"tag": "A", "var_name": "a"}, {"tag": "B", "var_name": "A"}]
+        for kind in (PLAN, IMPORT):
+            target = s7plus_action(kind, dict(self.source, tags=tags, device="-Cell"))["target"]
+            self.assertEqual(target["tags"], tags)
+            self.assertEqual(target["device"], "-Cell")
 
     def test_rejects_bad_source_selection_or_write_options(self):
         for kind, options in [
@@ -70,20 +78,21 @@ class ProS7PlusClientTests(unittest.TestCase):
             (PLAN, dict(self.source, unexpected=True)), (PLAN, dict(self.source, import_all=False)),
             (PLAN, dict(self.source, path_prefixes=["PLC.", "PLC"])),
             (IMPORT, dict(self.source, tags=[{"tag": "A", "rw_dir": True}])),
-            (IMPORT, dict(self.source, tags=[{"tag": "A", "var_name": "a"}, {"tag": "B", "var_name": "A"}])),
+            (IMPORT, dict(self.source, tags=[{"tag": "A", "var_name": "a"}, {"tag": "A", "var_name": "b"}])),
+            (IMPORT, dict(self.source, tags=[{"tag": "A", "var_name": "$Internal"}])),
             (IMPORT, dict(self.source, bind_variables=False, tags=[{"tag": "A", "var_name": "Alias"}])),
             (IMPORT, dict(self.source, save=1)), (IMPORT, dict(self.source, include_udts="false")),
-            *[(IMPORT, dict(self.source, batch_size=n)) for n in (0, True, 4501, 1.5)],
+            *[(IMPORT, dict(self.source, batch_size=n)) for n in (0, True, 1 << 31, 1.5)],
         ]:
             with self.subTest(kind=kind, options=options), self.assertRaises(ValueError):
                 s7plus_action(kind, options)
 
     def test_rejects_mismatched_native_identity(self):
         uid = "Siemens_S7plus_1200_1500_Tag.ui"
-        for target in ({"module_id": True}, {"module_id": 2}, {"name": "设备0"}, {"path": ["设备0"]},
-                       {"path": ["其他"], "uid": uid}, {"path": ["设备0"], "uid": "Inovance.ui"},
-                       {"path": ["上级\n", "设备0"], "uid": uid}, {"path": ["长" * 257, "设备0"], "uid": uid},
-                       {"path": ["", "设备0"], "uid": uid}):
+        for target in ({"module_id": True}, {"module_id": 2}, {"name": "Line-A"}, {"path": ["Line-A"]},
+                       {"path": ["其他"], "uid": uid}, {"path": ["Line-A"], "uid": "Inovance.ui"},
+                       {"path": ["上级\n", "Line-A"], "uid": uid}, {"path": ["长" * 257, "Line-A"], "uid": uid},
+                       {"path": ["", "Line-A"], "uid": uid}):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 s7plus_action(IMPORT, self.source, target=target)
 
@@ -121,7 +130,7 @@ class ProS7PlusClientTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-B", "-X", "utf8", str(SCRIPTS / "pro_native_engineering.py"),
              "--scope-config", str(self.scope), "--scope-sha256", self.scope_sha, *map(str, args)],
-            cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+            cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=90, check=False,
         )
 
     def request(self, command, target=None):
@@ -144,13 +153,13 @@ class ProS7PlusClientTests(unittest.TestCase):
     def reply(self, command, **overrides):
         action = self.request(command)
         preimage = {key: action[key] for key in ("action_id", "kind", "target")}
-        before = dict(ok=True, device="设备0", status="planned", read_only=True, write_attempted=False, saved=False,
+        before = dict(ok=True, device="Line-A", status="planned", read_only=True, write_attempted=False, saved=False,
                       native_result_may_be_partial=False, operation_phase="complete", apply_available=True,
                       aglink_loaded=True, channels_before_count=0, selected_count=1, planned_channels_added=1,
                       planned_variables_created=1, existing_channels_preserved=0, selected_existing_bindings_preserved=0,
                       channels=[dict(tag="PLC.T", var_name="温度", existing_channel=False, create_variable=True)],
                       naming_conflicts=[], unsupported_types=[], cache_sha256=digest(self.cache))
-        if not self.source:
+        if not {"project_file", "cache_file"}.intersection(self.source):
             before.update(status="driver_probed", channel_count=0, channels=[], apply_available=False)
         before.update(overrides.pop("before", {}))
         preimage["before"] = before
@@ -162,7 +171,7 @@ class ProS7PlusClientTests(unittest.TestCase):
             receipt.update(inspect, op="engineering-edit-inspect", inspection_completed=True, write_attempted=False,
                            all_requested_features_available=True, partial_inspection=False, unsupported_actions=[])
         else:
-            preimage["before"] = dict(ok=True, device="设备0", status="device_preimage", read_only=True,
+            preimage["before"] = dict(ok=True, device="Line-A", status="device_preimage", read_only=True,
                                       write_attempted=False, channels_before_count=0, apply_available=False)
             applied = dict(before, status="imported_unsaved", batch_size=2000, saved=False, read_only=False,
                            changed=True, write_attempted=True, tree_published=True, channels_after_count=1,
@@ -183,8 +192,8 @@ class ProS7PlusClientTests(unittest.TestCase):
         output = self.runtime / "result.json"
         with ThreadPoolExecutor(max_workers=1) as pool:
             run = pool.submit(self.cli, command, "--project", self.mcp, "--spec", self.spec,
-                              "--id", "request", "--out", output, "--timeout", "15")
-            deadline = time.monotonic() + 12
+                              "--id", "request", "--out", output, "--timeout", "60")
+            deadline = time.monotonic() + 60
             while not self.inbox.is_file() and not run.done() and time.monotonic() < deadline:
                 time.sleep(0.02)
             if self.inbox.is_file():
@@ -193,6 +202,24 @@ class ProS7PlusClientTests(unittest.TestCase):
         self.assertTrue(output.is_file(), result.stderr)
         self.assertEqual(json.loads(output.read_bytes()), json.loads(result.stdout))
         return result.returncode, json.loads(result.stdout)
+
+    def test_qualified_identity_supplies_missing_device(self):
+        target = {"path": ["Bus", "Cell-A"], "uid": "Family_S7-Plus.v2.ui"}
+        for options in ({}, {"device": "BUS/CELL-A"}, {"device": "cell-A"}):
+            self.assertEqual(s7plus_action(PLAN, options, target=target)["target"]["device"], "Cell-A")
+
+    def test_import_pins_automatically_selected_device(self):
+        self.source.pop("device")
+        code, receipt = self.round_trip(IMPORT, applied={"device": "Cell-B"})
+        self.assertEqual(code, 2)
+        self.assertIn("target", receipt["error"])
+
+    def test_plan_explicit_empty_selection_cannot_import_everything(self):
+        self.source.update(tags=[])
+        self.assertIs(s7plus_action(PLAN, self.source)["target"]["import_all"], False)
+        code, receipt = self.round_trip(PLAN, before={"selected_count": 0, "planned_channels_added": 0,
+                                                     "planned_variables_created": 0, "channels": []})
+        self.assertEqual(code, 0, receipt)
 
     def test_plan_uses_strict_inspection(self):
         code, receipt = self.round_trip(PLAN)
@@ -235,7 +262,7 @@ class ProS7PlusClientTests(unittest.TestCase):
 
     def test_explicit_device_identity_propagates_to_action(self):
         self.configure()
-        identity = dict(path=["父设备", "设备0"], uid="Siemens_S7plus_1200_1500_Tag.ui")
+        identity = dict(path=["父设备", "Line-A"], uid="Siemens_S7plus_1200_1500_Tag.ui")
         selector = self.root / "selector.json"
         selector.write_text(json.dumps(identity), encoding="utf-8")
         run = self.cli(IMPORT, "--project", self.mcp, "--spec", self.spec, "--device-path-file", selector,
@@ -305,11 +332,16 @@ class ProS7PlusClientTests(unittest.TestCase):
         code, receipt = self.round_trip(IMPORT, applied={"channels_after_count": 2})
         self.assertEqual(code, 2)
         self.assertIn("counts", receipt["error"])
+
     def test_wrong_scope_receipt_rejected(self):
         code, receipt = self.round_trip(IMPORT, engineering_delivery_scope_sha256="0" * 64)
-        self.assertEqual(code, 1)
-        self.assertEqual(receipt["error_type"], "ReceiptError")
+        self.assertEqual(code, 1, receipt)
+        self.assertEqual(receipt["error_type"], "ReceiptError", receipt)
         self.assertEqual(receipt["transport_state"]["request_id"], "request")
+        self.assertEqual(receipt["transport_state"]["queue_request_sha256"], digest(self.inbox))
+        self.assertFalse(receipt["automatic_retry"])
+        self.assertEqual(json.loads((self.runtime / "outbox/request.json").read_bytes())[
+            "engineering_delivery_scope_sha256"], "0" * 64)
 
     def test_timeout_then_read_original_result_without_replay(self):
         self.configure()

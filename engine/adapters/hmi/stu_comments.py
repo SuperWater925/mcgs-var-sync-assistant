@@ -27,23 +27,17 @@ class _Notes(_Session):
     NATIVE = {**StuBridge.NATIVE, "data-edit": "data-edit"}
     _warm_commands = {"data-edit", "compile", "project-save"}
 
-    def _valid_index(self, index, row):
-        pos = row["ch_index"]
-        if type(pos) is not int:
-            return False
-        if pos == -2 or row["tag_name"] == "通讯状态" or row["var_name"] == self.device + "_通讯状态":
-            return pos == -2 and row["tag_name"] == "通讯状态" and row["var_name"] == self.device + "_通讯状态"
-        return 0 <= pos <= 0x7fffffff
-
     def _decode_inventory(self, device, data, clean):
         rows, variables, peers = super()._decode_inventory(device, data, clean)
-        raw = next(d["channels"] for d in device["devices"] if d["name"] == self.device)
+        from .stu_bindings import device_candidates
+        target, = device_candidates(device["devices"], self.device, self.binding.hmi_options)
+        raw = target["channels"]
         indices = [r["ch_index"] for r in raw]
         _require(len(set(indices)) == len(indices), "注释同步时原生通道编号重复")
         # Jet keeps the status slot separately. Preserve its entire live
         # record and the native channel numbers in the before/after audit.
-        peers.append((self.device, tuple(indices), [r for r in raw if r["ch_index"] == -2]))
-        return [r for r, pos in zip(rows, indices, strict=True) if pos != -2], variables, peers
+        peers.append((self.device, tuple(indices), []))
+        return rows, variables, peers
 
     def _run(self, command, **kw):
         _require(command in self._warm_commands or command in (
@@ -71,7 +65,6 @@ def _spec(record, tag, note):
     _require(record and record["native_id"] == tag.hmi_var_id and record["name"] == tag.hmi_var_name
              and record["native_type"] == tag.mcgs_kind and tag.mcgs_kind in (1, 2, 3)
              and not protected_name(record["name"]) and not record.get("is_system")
-             and not tag.hmi_channel_path.endswith(("通讯状态", "通信状态"))
              and isinstance(record.get("comment"), str)
              and normalize_comment(record["comment"]) == tag.comment, "注释写前变量身份或原文发生变化")
     return dict(name=record["name"], native_id=record["native_id"], native_type=record["native_type"],
@@ -106,7 +99,10 @@ def _edit(bridge, before, edits, offline, work, sha, backup, ro):
         _require(sum(c[:4] == (tag.hmi_channel_path, tag.hmi_var_name, ident, tag.mcgs_kind)
                      for c in channels) == 1, "待改注释的原生通道绑定已变化")
         spec = _spec(records.get(ident), tag, note)
-        requests.append((ident, spec))
+        if expected[ident] != variables[ident]:
+            _require(expected[ident][2] == spec["after"]["comment"], "共用变量的选点注释不一致")
+        else:
+            requests.append((ident, spec))
         expected[ident] = tag.hmi_var_name, tag.mcgs_kind, spec["after"]["comment"]
     _require(requests and len({k for k, _ in requests}) == len(requests), "重复或空的注释写入请求")
     seen = set()
@@ -130,7 +126,7 @@ def _edit(bridge, before, edits, offline, work, sha, backup, ro):
             verify_snapshot(project, backup["source_sha256"], backup)
             flushed = local_project_path(project).read_bytes()
             _require(_prove_images(initial, flushed, saved_notes),
-                     "Stu 工程发生了无法核实的变化，12 表未能确认仅修改了指定注释，禁止重放")
+                     "Stu 工程发生了无法核实的变化，表数据未能确认仅修改了指定注释，禁止重放")
             sha = sha256(flushed).hexdigest()
             bridge.pin(sha)
             versions.add(sha)
@@ -195,7 +191,7 @@ def repair_import(binding, items, upserts, channels, info, backup, session, work
         current = _preimage(bridge, offline, sha, work, native_ro=ro, compare=_same_notes)
         final = _edit(bridge, current, edits, offline, work, sha, backup, ro)
         fixes = {tag.hmi_var_id: note for tag, note in edits}
-        info.update(project_sha256=final, comment_edits=len(edits), native_comment_saves=len(edits))
+        info.update(project_sha256=final, comment_edits=len(fixes), native_comment_saves=len(fixes))
         for c in channels:
             if c.hmi_var_id in fixes:
                 c.comment = fixes[c.hmi_var_id]
@@ -212,7 +208,8 @@ def comment_executor(binding, selected, row, work, *, add=None):
     manual = frozenset(row.get("manual_item_ids", ()))
     _require(binding.hmi_mode == "online_stu" and updates and bool(additions) == (add is not None)
              and len(updates) + len(additions) == len(selected)
-             and len({i.hmi_var_name.casefold() for i in selected}) == len(selected),
+             and len({i.canonical_key.casefold() for i in additions}) == len(additions)
+             and not {i.hmi_var_name.casefold() for i in additions} & {i.hmi_var_name.casefold() for i in updates},
              "注释批次存在不支持的操作或重名")
     for i in selected:
         t = i.new_tag
@@ -225,14 +222,15 @@ def comment_executor(binding, selected, row, work, *, add=None):
             _require(old and old.hmi_var_name == i.hmi_var_name and old.hmi_channel_path
                      and old.normalized_key == t.normalized_key and t.comment_available
                      and (old.mcgs_kind, old.canonical_type, old.string_length, old.access) ==
-                         (t.mcgs_kind, t.canonical_type, t.string_length, t.access)
-                     and (i.item_id in manual or not (i.blocked_by_references or i.hmi_references)),
-                     "注释变更缺少原通道、类型不符或有业务引用")
+                         (t.mcgs_kind, t.canonical_type, t.string_length, t.access),
+                     "注释变更缺少原通道或类型不符")
     bridge = _Notes.from_binding(binding, work_dir=work)
     offline = replace(binding, hmi_mode="offline_mcs")
     original = row["snapshot_sha256"]
     ro = _native_ro(binding, [*row.get("current_mappings", ()), *(i.old_tag for i in updates)])
     edits = [(i.old_tag, i.new_tag.comment) for i in updates]
+    _require(len({(t.hmi_var_id, checked_comment(value)) for t, value in edits}) ==
+             len({t.hmi_var_id for t, _ in edits}), "共用变量的选点注释不一致")
     preview = None
     attempted = False
 
@@ -277,14 +275,15 @@ def comment_executor(binding, selected, row, work, *, add=None):
                         rw_dir=old.rw_dir))
                 if not additions:
                     result.channels = [HmiChannelSnapshot(hmi_channel_path=p, hmi_var_name=name, hmi_var_id=ident,
-                        mcgs_kind=kind, rw_dir=direction, comment=bridge.records[ident]["comment"])
+                        mcgs_kind=kind, rw_dir=direction, comment=bridge.records[ident]["comment"] if ident is not None else None)
                         for p, name, ident, kind, direction in image[0]]
                 for c in result.channels:
-                    c.comment = bridge.records[c.hmi_var_id]["comment"]
+                    if c.hmi_var_id is not None:
+                        c.comment = bridge.records[c.hmi_var_id]["comment"]
             for i in updates:
                 result.details.append(dict(McgsStuAdapter.to_operation(i, "cascade_rename"),
                                            accepted=True, dry_run=dry_run, var_id=i.old_tag.hmi_var_id))
-            count = info.get("comment_edits", 0) + (0 if dry_run else len(edits))
+            count = info.get("comment_edits", 0) + (0 if dry_run else len({t.hmi_var_id for t, _ in edits}))
             info.update(execution_mode=mode_of(binding), project_closed=False, project_reopened=False,
                         project_sha256=sha, preflight_passed=True, committed=not dry_run, run_id=row["run_id"],
                         comment_edits=count, native_comment_saves=count, dry_run=dry_run,

@@ -10,6 +10,7 @@ from pathlib import Path
 from engine.core.errors import user_message
 from engine.core.sync_trace import current_scan
 from .stu_python import check_reuse, digest, seal
+from .stu_bindings import creation_matches, device_candidates, root_alias, same_cpu
 
 
 def _require(ok, reason):
@@ -19,7 +20,7 @@ def _require(ok, reason):
 
 def _load(folder, key):
     path = folder / (key + ".json")
-    _require(not path.is_symlink() and path.resolve() == path, "原厂阶段回执路径不符")
+    _require(path.resolve().parent == folder.resolve() and path.is_file(), "原厂阶段回执路径不符")
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
@@ -65,9 +66,9 @@ def failed_phase(folder):
     return "原厂结果缺失、矛盾或无法确认"
 
 
-def _device(catalog, name):
+def _device(catalog, name, options=None):
     devices = catalog["devices"]
-    targets = [d for d in devices if d["name"] == name]
+    targets = device_candidates(devices, name, options)
     _require(len(targets) == 1 and catalog["device_count"] == catalog["total_device_count"] == len(devices),
              "设备目录不完整")
     target, = targets
@@ -75,7 +76,7 @@ def _device(catalog, name):
     mapping = {c["tag_name"]: c for c in rows}
     _require(target["is_tag_device"] is True and len(mapping) == len(rows) == target["channel_count"],
              "目标设备或通道目录不完整")
-    return mapping
+    return mapping, [d for d in devices if d is not target]
 
 
 def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, reuse=None):
@@ -96,8 +97,8 @@ def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, re
         row = _load(folder, key)
         summary = stages[key]
         seen.add(key)
-        # 06 is inlined by the official client; all other steps are file links.
-        if key == "06_compile":
+        # F4 stages are inlined. Other steps have separate file links.
+        if op == "compile":
             _require(row == summary, "原厂 F4 回执与汇总不符")
         else:
             _require(Path(summary["receipt"]) == folder / (key + ".json") and summary["ok"] is True
@@ -158,7 +159,7 @@ def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, re
     stage("01_capabilities", "capabilities")
     before = stage("02_device_catalog_before", "device-catalog")
     _require(before["device_doc_dirty"] == 0, "设备文档有未保存修改")
-    prior = _device(before, bridge.device)
+    prior, peers = _device(before, bridge.device, bridge.binding.hmi_options)
     old, before_data = variables("03_data_catalog_before")
     plan_key = "04_device_s7plus_plan"
     plan = stage(plan_key, "device-s7plus-plan")
@@ -167,14 +168,16 @@ def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, re
     cpu, cache = bridge.binding.plc_cpu, Path(bridge.cache)
     with cache.open("rb") as stream:
         cache_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    alias = root_alias(plan["root_aliases"], cpu)
     _require(plan["device"] == bridge.device and plan["apply_available"] is True
              and plan["operation_phase"] == "complete" and plan["aglink_loaded"] is True
              and plan["cache_sha256"] == summary["cache_sha256"] == cache_sha
-             and plan["live_project_key"] == summary["live_project_key"] == cpu
-             and set(plan["root_aliases"]) == {cpu} and plan["naming_conflicts"] == plan["unsupported_types"] == [],
+             and same_cpu(plan["live_project_key"], cpu) and same_cpu(summary["live_project_key"], cpu)
+             and alias and all(t["tag"].casefold().startswith(alias.casefold() + ".") for t in tags)
+             and plan["naming_conflicts"] == plan["unsupported_types"] == [],
              "工程键、CPU、缓存或原厂可写状态不符")
     approved = reuse or {}
-    created = len(tags) - len(approved)
+    created = len({t["var_name"].casefold() for t in tags}) - len(approved)
     if approved:
         check_reuse(approved, before_data["records"],
                     {r["var_name"]: r["native_type"] for r in plan["channels"]}, before["devices"])
@@ -185,8 +188,8 @@ def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, re
                                                     "selected_count"))
              and plan["planned_variables_created"] == created
              and plan["planned_channels_added"] == plan["selected_count"] == len(tags) == len(plan["channels"])
+             and creation_matches(plan["channels"], approved)
              and all(r["existing_channel"] is False and r["tag"] not in prior
-                     and r["create_variable"] is (r["var_name"] not in approved)
                      and (r["var_name"].casefold() in old) == (r["var_name"] in approved)
                      for r in plan["channels"]), "原厂选点包含未确认的改绑或覆盖")
     if not dry_run:
@@ -219,10 +222,16 @@ def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, re
                  and applied["variables_created"] == created
                  and applied["channels_added"] == len(tags)
                  and applied["channels_after_count"] == len(prior) + len(tags), "实际导入与预检不一致")
+        baseline = stage("04c_compile_before", "compile") if "04c_compile_before" in stages else None
+        if baseline is not None:
+            _require(baseline.get("native_compile_executed") is True and (baseline.get("errors") or baseline.get("compile_valid") == 1),
+                     "原厂 F4 的编译前基准无效")
         compile_result = stage("06_compile", "compile")
-        bridge._check_compile(compile_result)
-        _require(compile_result["native_compile_executed"] is True and compile_result["compile_result"] == 0
-                 and compile_result["compile_valid"] == 1, "原厂 F4 未执行或结果无效")
+        bridge._check_compile(compile_result, baseline, stages.get("compile_delta"))
+        _require(compile_result["native_compile_executed"] is True
+                 and (compile_result["compile_result"] == 0 or baseline and compile_result["errors"])
+                 and (compile_result["compile_valid"] == 1 or baseline and compile_result["errors"]),
+                 "原厂 F4 未执行或结果无效")
         memory = stage("06b_device_catalog_before_save", "device-catalog")
         stages["07_project_save"] = stage("07_project_save", "project-save")
         # The installed S7Plus client sets save_data=False when it only links
@@ -233,10 +242,8 @@ def confirm_report(bridge, folder, dry_run, tags, *, key=None, catalogs=None, re
         _require(after["device_doc_dirty"] == 0 and len(current) == len(old) + created
                  and all(current.get(k) == value for k, value in old.items()), "保存后原有变量发生变化")
         for catalog in (memory, after):
-            _require([d for d in catalog["devices"] if d["name"] != bridge.device]
-                     == [d for d in before["devices"] if d["name"] != bridge.device],
-                     "保存前后非目标设备或通道发生变化")
-            actual = _device(catalog, bridge.device)
+            actual, other = _device(catalog, bridge.device, bridge.binding.hmi_options)
+            _require(other == peers, "保存前后非目标设备或通道发生变化")
             _require(len(actual) == len(prior) + len(tags) and all(actual.get(k) == v for k, v in prior.items()),
                      "原有通道或新增通道数量发生变化")
             for row in plan["channels"]:

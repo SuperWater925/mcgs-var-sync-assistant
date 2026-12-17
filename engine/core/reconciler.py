@@ -136,9 +136,7 @@ def _path(channel):
 
 
 def protected_name(name):
-    return (not isinstance(name, str) or name.startswith(("!", "$", "@"))
-            or name.casefold() in {"inputstime", "inputetime", "inputuser1", "inputuser2"}
-            or name.endswith(("通讯状态", "通信状态")))
+    return not isinstance(name, str) or name.startswith("$")
 
 
 def _system(var):
@@ -148,15 +146,19 @@ def _system(var):
 
 
 def business_scanned(reference) -> bool:
-    """Only known, protected security tables may be missing from a static scan."""
+    """Exclude resources with no executable variable bindings."""
     gaps = _get(reference, "uncovered_areas")
     complete = _get(reference, "scan_complete")
     if not isinstance(gaps, (list, tuple)) or type(complete) is not bool:
         return False
     if not gaps:
         return complete
-    return all(gap in ("SecurityGroup", "SecurityUser", "SecurityGroup:protected",
-                       "SecurityUser:protected") for gap in gaps)
+    return all(isinstance(gap, str) and (gap.partition(":")[0] in {
+        "SecurityGroup", "SecurityUser", "System/MCGSLINGUIST", "System/MCGS_FONT_DATA"}
+        or gap.startswith("System/MCGS_PICTURE_")
+        or gap in {"WndDevice:S7Plus private payload", "WndDevice:Pro private payload",
+                   "WndDevice:FreeTag private payload", "System/ObjData:unverified numeric attributes"})
+        for gap in gaps)
 
 
 def _binding_error(ch, var):
@@ -194,8 +196,8 @@ def _paths(rows, var):
                     raise ValueError("引用清单中的通道绑定归属不符")
         if not isinstance(path, str) or not path.strip():
             raise ValueError("无法识别引用清单中的通道路径")
-        if path.endswith(("通讯状态", "通信状态")):
-            raise ValueError("通讯状态通道受保护")
+        if _get(row, "ch_index") == -2 or _get(row, "is_system", False):
+            raise ValueError("系统状态通道受保护")
         paths.append(path)
     return paths
 
@@ -261,8 +263,8 @@ def cascade_target(tag, ch, var, bound, names, *, binding=None):
         raise ValueError("缺少可核实的原通道绑定")
     if tag.alias_locked or ch.alias_locked or _system(var):
         raise ValueError("别名已锁定或变量受保护，不能级联改名")
-    if len(bound) != 1 or var.bound_channels not in ((), (_path(ch),)):
-        raise ValueError("变量有其他关联通道，不能级联改名")
+    if bound and _path(ch) not in bound:
+        raise ValueError("缺少原通道的绑定证据")
     name = planned_name(binding, tag, root=channel_root([ch]))
     if protected_name(name):
         raise ValueError("目标名为受保护变量，不能级联改名")
@@ -353,13 +355,14 @@ def _container(ch):
         return ch.container_name.casefold()
     parts = [part.strip('"').replace('""', '"') for part in
              re.findall(r'"(?:[^"]|"")*"|[^.]+', _symbol(ch))]
-    if len(parts) >= 3 and parts[0].casefold() == "application":
-        return parts[1].casefold()
-    if len(parts) >= 4 and parts[1].casefold() == "blocks":
-        return parts[2].casefold()
-    if len(parts) >= 4 and parts[1].casefold() == "tags":
+    if len(parts) < 2:
+        return ""
+    # Unqualified DB members use their leading container. For qualified
+    # PLCopen and native channel paths, prefer the enclosing declaration.
+    if ch.canonical_key.casefold().startswith(("codesys_plcopen::", "ifa::")) or any(
+            part.casefold() in ("tags", "blocks") for part in parts[:-1]):
         return parts[-2].casefold()
-    return parts[0].casefold() if len(parts) >= 2 else ""
+    return parts[0].casefold()
 
 
 def _clues(source, comment):

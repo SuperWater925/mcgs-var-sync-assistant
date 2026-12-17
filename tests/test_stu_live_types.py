@@ -35,7 +35,7 @@ class LiveTypeEvidence(TestCase):
 
     def prove(self, *channels, sha="a"):
         self.read.return_value = SimpleNamespace(channels=channels,
-            receipt={"project_sha256": sha * 64, "table_count": 12, "roundtrip_equal": True})
+            receipt={"project_sha256": sha * 64, "table_count": 3, "roundtrip_equal": True})
 
     def resolve(self, *channels, sha="a", binding=None):
         return inventory._typed_online(binding or self.binding, channels, [self.old], self.root, sha * 64)

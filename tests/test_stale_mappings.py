@@ -36,7 +36,7 @@ class SavedCommentTests(unittest.TestCase):
         self.project.write_bytes(b"before")
         self.db = RegistryDB(self.root / "fixture.sqlite3")
         self.addCleanup(self.db.close)
-        self.binding = self.db.save_binding(BindingConfig(
+        self.binding = self.db.save_binding(BindingConfig(hmi_device="设备0",
             binding_id="test", name="fixture", hmi_mode="offline_mcs", hmi_driver="siemens_s7plus",
             hmi_project_path=str(self.project), plc_project_path=str(self.root / "PLC.ap21")))
         self.old = replace(mapped(plc("Static_2[1].int")), hmi_var_id=13)
@@ -105,7 +105,7 @@ class SavedCommentTests(unittest.TestCase):
 
 class RetiredMappingsTests(unittest.TestCase):
     def setUp(self):
-        self.binding = BindingConfig(hmi_mode="online_stu", hmi_driver="siemens_s7plus")
+        self.binding = BindingConfig(hmi_device="设备0", hmi_mode="online_stu", hmi_driver="siemens_s7plus")
         self.old = mapped(plc("aaa", "Time", 2))
         self.tag = plc("Static_7.Static_2", "Int16", 2)
         self.live = mapped(self.tag)
@@ -168,9 +168,11 @@ class RetiredMappingsTests(unittest.TestCase):
         self.assertEqual(self.retired(channels=[], variables=[], tags=[]), [self.old, self.live])
         self.assertEqual(self.retired(channels=[], variables=[], tags=[self.old]), [self.old, self.live])
         self.assertEqual(self.retired(channels=[replace(self.ch, hmi_var_id=13)]), [self.old])
-        for candidate in (replace(self.old, alias_locked=True), replace(self.old, hmi_var_name="InputUser1"),
-                          replace(self.old, hmi_var_name="设备0_通讯状态")):
+        for candidate in (replace(self.old, alias_locked=True), replace(self.old, hmi_var_name="$Clock")):
             self.assertEqual(self.retired(baseline=[candidate]), [])
+        for name in ("InputUser1", "设备0_通讯状态"):
+            candidate = replace(self.old, hmi_var_name=name)
+            self.assertEqual(self.retired(baseline=[candidate]), [candidate])
 
     def test_same_name_or_old_path_never_suppresses_an_orphan_or_a_rename(self):
         other = replace(self.ch, canonical_key="tia::另外一个", hmi_var_name="另外一个",
@@ -184,8 +186,8 @@ class RetiredMappingsTests(unittest.TestCase):
                 self.assertEqual(self.retired(**overrides), [])
 
     def test_read_only_comparison_never_archives_mappings(self):
-        for binding in (BindingConfig(plc_platform="tabular_plc", hmi_mode="offline_mcs"),
-                        BindingConfig(plc_platform="codesys_plcopen", hmi_mode="offline_mcp", hmi_platform="mcgs_pro")):
+        for binding in (BindingConfig(hmi_device="设备0", plc_platform="tabular_plc", hmi_mode="offline_mcs"),
+                        BindingConfig(hmi_device="设备0", plc_platform="codesys_plcopen", hmi_mode="offline_mcp", hmi_platform="mcgs_pro")):
             self.assertEqual(self.retired(binding=binding), [])
 
     def test_shifted_ids_never_authorize_native_deletion(self):

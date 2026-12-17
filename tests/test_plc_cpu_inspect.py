@@ -203,7 +203,12 @@ class CpuInspectionTests(unittest.TestCase):
                 check_tia_version(self.project, {"tia_major_version": int(suffix[:2])}, require_major=True)
                 with self.assertRaisesRegex(ValueError, "版本"):
                     check_tia_version(self.project, dict(data["project"], tia_version_key="15" if key != "15" else "15.1"))
-        for suffix in (".ap15_0", ".ap14_1", ".ap15_2", ".ap21.tmp", ".ap22"):
+        for suffix in (".ap15_0", ".ap14_1", ".ap15_2", ".ap22", ".ALS19", ".ams27_3", ".zap31"):
+            self.project = self.project.with_suffix(suffix)
+            self.project.touch()
+            with patch(RUN, return_value=self.completed(self.inspect_receipt("CPU"))):
+                self.assertEqual(inspect_plc_cpus(self.project)["recommended_cpu"], "CPU")
+        for suffix in (".ap21.tmp", ".ap2_", ".alsXX"):
             path = self.project.with_suffix(suffix)
             path.touch()
             with self.assertRaisesRegex(ValueError, "扩展名"):
@@ -314,36 +319,21 @@ class CpuInspectionTests(unittest.TestCase):
         invalid = [dict(plc_project_path=p) for p in (
             "", r"\\server\share\station.ap21", "//host/share/x.ap21", r"\\?\C:\station.ap21",
             r"\\.\pipe\control", r"C:station.ap21", "CON.ap21", str(self.project) + ":stream",
-            str(self.project.parent / "../PLC/试验.ap21"), str(self.root / "missing.ap21"),
+            str(self.root / "missing.ap21"),
             str(self.root), str(CSV))]
         invalid.extend([dict(allow_headless_open=v) for v in (1, "false", None)])
         invalid.extend([dict(collector_path="fake"), dict(plc_platform="bad"),
                         dict(plc_filter=[]), dict(plc_filter=None)])
-        for key in ("collector_path", "ifa_tool", "tool", "skill-root", "raw_root", "ifa_mode"):
+        for key in ("collector_path", "ifa_tool", "tool", "skill-root"):
             invalid.append(dict(plc_filter={key: "untrusted"}))
         with patch(RUN, side_effect=AssertionError("collector must not run")):
             for fields in invalid:
                 with self.subTest(fields=fields):
                     self.assertTrue(self.post({**base, **fields}, 400)["error"])
             self.post(base, 400, ROUTE + "?allow_headless_open=true")
-            for component in (self.project.parent, self.project):
-                link = self.root / ("linked" + component.suffix)
-                try:
-                    link.symlink_to(component, target_is_directory=component.is_dir())
-                except OSError:
-                    # Windows may withhold link creation privilege. Exercise
-                    # the same lstat branch without requesting that privilege.
-                    original = Path.lstat
-
-                    def linked(p, *a, **kw):
-                        if p == component:
-                            return type("Link", (), {"st_mode": stat.S_IFLNK})()
-                        return original(p, *a, **kw)
-                    with patch.object(Path, "lstat", linked):
-                        self.assertIn("链接", self.post(base, 400)["error"])
-                else:
-                    name = link if component.is_file() else link / self.project.name
-                    self.assertIn("链接", self.post(dict(base, plc_project_path=str(name)), 400)["error"])
+        with patch(RUN, return_value=self.completed(self.inspect_receipt("CPU"))):
+            alternate = self.project.parent / ".." / self.project.parent.name / self.project.name
+            self.assertEqual(self.post(dict(base, plc_project_path=str(alternate)))["recommended_cpu"], "CPU")
 
     def test_offline_inspection_and_scan_agree(self):
         self.start_server()

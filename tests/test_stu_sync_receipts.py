@@ -37,7 +37,7 @@ class StuSyncReceiptTests(unittest.TestCase):
         self.cache = self.root / "symbols.aglink"
         self.cache.write_bytes(b"AGLINK\0\0test")
         self.digest = hashlib.sha256(self.cache.read_bytes()).hexdigest()
-        self.binding = BindingConfig(
+        self.binding = BindingConfig(hmi_device="设备0",
             plc_cpu=_CPU, hmi_mode="online_stu", hmi_project_path=str(self.project),
             hmi_options=dict(connection=str(self.connection), aglink_cache=str(self.cache)))
         self.tags = [dict(tag=f"PLC.Blocks.数据块_1.Static_{i}", var_name=f"数据块_1_Static_{i}", rw_dir=2)
@@ -185,6 +185,15 @@ class StuSyncReceiptTests(unittest.TestCase):
             compiled["native_compile_executed"] = False
         elif self.case == "bool_errors":
             compiled["errors"] = False
+        elif self.case in ("old_f4", "different_f4"):
+            before = self._native("compile", "initial", write_attempted=True, native_compile_executed=True,
+                                  native_compile_verified=False, errors=1, warnings=0, compile_result=1, compile_valid=0,
+                                  diagnostics=[dict(line=7, message="旧页面")])
+            stage("04c_compile_before", before)
+            stages["04c_compile_before"] = before
+            compiled.update(native_compile_verified=False, errors=1, compile_valid=0, compile_result=1, diagnostics=[dict(
+                line=7 if self.case == "old_f4" else 8, message="旧页面")])
+            stages["compile_delta"] = dict(errors_before=1, errors_after=1, new_errors=0)
         stage(_COMPILE, compiled)
         # The real script inlines 06 instead of keeping the usual path summary.
         stages[_COMPILE] = dict(compiled, warnings=1) if self.case == "compile_mismatch" else compiled
@@ -258,6 +267,12 @@ class StuSyncReceiptTests(unittest.TestCase):
                     self.assertTrue(stages["readback_verify"]["readback_ok"])
                     self.assertEqual([report["verified_variable_ids"][t["var_name"]] for t in self.tags], [4, 5])
 
+    def test_preexisting_f4_diagnostics_are_matched_not_just_counted(self):
+        report = self._run_sync("old_f4", dry=False)
+        self.assertEqual(report["stages"]["compile_delta"]["new_errors"], 0)
+        with self.assertRaisesRegex(RuntimeError, "F4"):
+            self._run_sync("different_f4", dry=False)
+
     def test_planned_but_unavailable_missing_key_is_a_read_only_refusal(self):
         for dry in (True, False):
             with self.subTest(dry=dry):
@@ -285,15 +300,16 @@ class StuSyncReceiptTests(unittest.TestCase):
                 self.assertNotIn("禁止重放", str(raised.exception))
                 self.assertEqual(self.process.call_count, 3)
 
-    def test_native_g2_direction_evidence_must_agree_with_plan(self):
-        with self.assertRaisesRegex((ValueError, RuntimeError), "方向"):
-            self._run_sync("direction", dry=True)
+    def test_native_direction_can_be_readonly_despite_cold_open_hint(self):
+        report = self._run_sync("direction", dry=True)
+        self.assertEqual(report["stages"][_PLAN]["channels"][0]["rw_dir"], 0)
+        self.assertNotIn(_IMPORT, report["stages"])
 
-    def test_tia_readonly_selector_rejected_in_preview_before_g2_commit(self):
+    def test_tia_readonly_selector_preserved_in_preview_before_g2_commit(self):
         self.binding = replace(self.binding, s7plus_direction_policy="tia")
         self.tags[0]["rw_dir"] = 0
-        with self.assertRaisesRegex(stu.StuPlanConflict, "方向"):
-            self._run_sync(dry=True)
+        report = self._run_sync(dry=True)
+        self.assertEqual(report["stages"][_PLAN]["channels"][0]["rw_dir"], 0)
         self.assertEqual(self.process.call_count, 3)
         self.assertFalse((self.bridge.last_evidence / (_IMPORT + ".json")).exists())
 

@@ -12,138 +12,39 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $collector = 'collectors/TiaOpennessCollector/bin/Release/net48'
-$app = 'app/PlcMcgsSync.App/bin/Release/net8.0-windows'
+. "$PSScriptRoot\Portable-Inventory.ps1"
+$appDir = Get-DesktopOutput $root
+$app = $appDir.Substring($root.Length + 1).Replace('\','/')
 $appFiles = @('exe','dll','deps.json','runtimeconfig.json') | ForEach-Object { "$app/PlcMcgsSync.App.$_" }
 $requirements = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Portable-Requirements.psd1')
-$fixedHash = $requirements.CollectorSha256
-$desktopHash = $requirements.AppSha256
-if ($Standalone) {
-    if ($PSVersionTable.PSVersion.Major -lt 7) { throw '全内置构建需要 PowerShell 7，使用绿色版仅需 Windows PowerShell 5.1。' }
-    if ([string]::IsNullOrWhiteSpace($BridgeStagingDir)) { throw '全内置构建需要 -BridgeStagingDir。' }
-    $desktopHash = $requirements.StandaloneAppSha256
-} elseif ($BridgeStagingDir) { throw '仅 -Standalone 模式可以指定 -BridgeStagingDir。' }
-$requiredEngineModules = $requirements.RequiredEngineModules
 $verifier = Join-Path $PSScriptRoot 'Verify-Bundle.ps1'
-
-# 兼容既有构建回执中的基础文件分组。这些路径也属于完整必需清单。
-$baseEngineFiles = @(
-    'engine/__init__.py'
-    'engine/bridge_paths.py'
-    'engine/cli.py'
-    'engine/server.py'
-    'engine/adapters/__init__.py'
-    'engine/adapters/plc/__init__.py'
-    'engine/adapters/plc/base.py'
-    'engine/adapters/plc/simaticml.py'
-    'engine/adapters/plc/tia_portal.py'
-    'engine/adapters/hmi/__init__.py'
-    'engine/adapters/hmi/base.py'
-    'engine/adapters/hmi/mcgs_stu.py'
-    'engine/adapters/hmi/mcgs_stu_bridge.py'
-    'engine/core/__init__.py'
-    'engine/core/diff_engine.py'
-    'engine/core/naming.py'
-    'engine/core/orchestrator.py'
-    'engine/core/registry_db.py'
-    'engine/core/rollback.py'
-    'engine/core/watcher.py'
-    'engine/ir/__init__.py'
-    'engine/ir/models.py'
-)
-
-# Windows 解压时会拼接用户目录。该上限按 UTF-16 单元计，仅约束落盘的外层成员。
-function Assert-RelativePathLength([string]$Relative) {
-    if ($Relative.Length -gt 120) { throw "发行包相对路径超过 120 字符 $Relative" }
-}
-
-function Assert-AppMarkers([string]$Dll, [string]$ExpectedHash = $requirements.AppSha256) {
-    # 只读字节。标识符位于元数据中，字符串常量可能是未对齐的 UTF-16LE。
-    $bytes = [IO.File]::ReadAllBytes($Dll)
-    $symbols = [Text.Encoding]::UTF8.GetString($bytes)
-    foreach ($caption in $requirements.AppWordingMarkers) {
-        if (-not $symbols.Contains($caption)) { throw "桌面端缺少新版界面文字 $caption，停止打包 $Dll" }
-    }
-    foreach ($marker in $requirements.AppInterfaceMarkers) {
-        if (-not $symbols.Contains($marker)) { throw "桌面端缺少新版接口标记 $marker，停止打包 $Dll" }
-    }
-    $aligned = [Text.Encoding]::Unicode.GetString($bytes)
-    $shifted = [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-    foreach ($marker in $requirements.AppStringMarkers) {
-        if (-not $aligned.Contains($marker) -and -not $shifted.Contains($marker)) {
-            throw "桌面端缺少托盘或偏好设置标记 $marker，停止打包 $Dll"
-        }
-    }
-    foreach ($marker in 'DemoEngine','--demo') {
-        if ($symbols.Contains($marker) -or $aligned.Contains($marker) -or $shifted.Contains($marker)) {
-            throw "桌面端包含已废弃的标记 $marker，停止打包 $Dll"
-        }
-    }
-    $exe = [IO.Path]::ChangeExtension($Dll, '.exe')
-    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $requirements.AppExeSha256) {
-        throw "桌面端 EXE 与定版 SHA-256 不符，停止打包 $exe"
-    }
-    if ((Get-FileHash -LiteralPath $Dll -Algorithm SHA256).Hash -ne $ExpectedHash) {
-        throw "桌面端 DLL 与定版 SHA-256 不符，停止打包 $Dll"
-    }
-}
+if ($Standalone) {
+    if (-not $BridgeStagingDir) { throw '全内置构建需要 -BridgeStagingDir。' }
+} elseif ($BridgeStagingDir) { throw '仅 -Standalone 模式可以指定 -BridgeStagingDir。' }
 
 function Assert-AppRelease {
-    # 固定从标准 Release 目录取四件套，禁止通过联接或符号链接改指其它构建。
-    $dir = $root
-    foreach ($part in $app.Split('/')) {
-        $dir = Join-Path $dir $part
-        if (-not [IO.Directory]::Exists($dir) -or
-            ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "缺少标准 Release 目录或存在重解析点 $dir"
-        }
+    foreach ($relative in $appFiles) {
+        $item = Get-Item -LiteralPath (Join-Path $root $relative) -Force
+        if (-not $item.Length -or (Test-RedirectedEntry $item)) { throw "无效的桌面端构件 $relative" }
     }
-    foreach ($file in $appFiles) {
-        $entry = [IO.FileInfo]::new((Join-Path $root $file))
-        if (-not $entry.Exists -or $entry.Length -eq 0 -or
-            ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "缺少标准 Release 运行文件、文件为空或为链接 $file"
-        }
-    }
-    $base = Join-Path $dir 'PlcMcgsSync.App'
-    Assert-AppMarkers "$base.dll"
+    $base = Join-Path $appDir 'PlcMcgsSync.App'
     $runtime = [IO.File]::ReadAllText("$base.runtimeconfig.json") | ConvertFrom-Json
     $deps = [IO.File]::ReadAllText("$base.deps.json") | ConvertFrom-Json
-    if ($runtime.runtimeOptions.tfm -ne 'net8.0' -or
-        'Microsoft.WindowsDesktop.App' -notin $runtime.runtimeOptions.frameworks.name -or
-        $deps.runtimeTarget.name -notlike '.NETCoreApp,Version=v8.0*') {
-        throw "标准 Release 目录中的配置与 .NET 8 桌面端不符 $dir"
+    if ($runtime.runtimeOptions.tfm -notmatch '^net(\d+\.\d+)' -or [version]$Matches[1] -lt [version]'8.0' -or
+        $deps.runtimeTarget.name -notlike ".NETCoreApp,Version=v$($Matches[1])*") {
+        throw "桌面端配置与 .NET 运行目标不一致 $appDir"
     }
 }
 
 function Assert-Collector([string]$Base) {
     $directory = Join-Path $Base $collector
-    $exe = Join-Path $directory 'TiaOpennessCollector.exe'
-    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $fixedHash) {
-        throw "采集器 SHA-256 与定版不符，停止打包。请核对 $exe"
-    }
     if (Get-ChildItem -LiteralPath $directory -File -Force -Recurse -Filter 'Siemens.*.dll') {
         throw "采集器输出目录混入 Siemens DLL，停止打包。请核对 $directory"
     }
 }
 
-function Get-EngineSource([string]$Path) {
-    foreach ($entry in Get-ChildItem -LiteralPath $Path -Force) {
-        if ($entry.Name -in @('__pycache__', 'state', '.smoke', '.tmp', '.snapshots', '.venv', 'logs') -or
-            $entry.Name -like '*.sqlite3*' -or $entry.Name -like '*.state' -or
-            $entry.Name.StartsWith('.')) { continue }
-        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "引擎目录包含不应随包分发的链接 $($entry.FullName)"
-        }
-        if ($entry.PSIsContainer) { Get-EngineSource $entry.FullName }
-        else {
-            $relative = $entry.FullName.Substring($root.Length + 1).Replace('\', '/')
-            if ($entry.Extension -eq '.py' -or $relative -cin $requiredEngineModules) { $relative }
-        }
-    }
-}
-
 function Assert-Package([string]$Path) {
-    $result = (& $verifier -BundleRoot $Path -Json) | ConvertFrom-Json
+    $result = (& $verifier -BundleRoot $Path -Strict -Json) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $result.ok) {
         throw "校验未通过，保留原目录 $Path。$($result.errors -join '，')"
     }
@@ -164,7 +65,7 @@ function New-PackageZip([string]$FileName) {
 function Assert-Output {
     if (Test-Path -LiteralPath $destination) {
         $old = Get-Item -LiteralPath $destination -Force
-        if (-not $old.PSIsContainer -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        if (-not $old.PSIsContainer -or (Test-RedirectedEntry $old)) {
             throw "输出目标须为普通目录 $destination"
         }
         if (Get-ChildItem -LiteralPath $destination -Force) {
@@ -195,7 +96,7 @@ if ($destination.Length -le [IO.Path]::GetPathRoot($resolved).Length -or
     ($root + '\').StartsWith($destination + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw '不能在卷根、源码根或其上级目录生成发行包。'
 }
-foreach ($sourceTree in @('app','engine','collectors','tests','docs','scripts','bridges')) {
+foreach ($sourceTree in @('app','engine','collectors','tests','docs','scripts','bridges','packaging')) {
     if (($destination + '\').StartsWith("$root\$sourceTree\", [StringComparison]::OrdinalIgnoreCase)) {
         throw "输出目录不能位于源码树 $sourceTree 中。"
     }
@@ -205,26 +106,17 @@ if ($Zip) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 }
-$engineSources = @(Get-EngineSource (Join-Path $root 'engine'))
-foreach ($relative in $engineSources) { Assert-RelativePathLength $relative }
-if (-not $requiredEngineModules.Count -or
-    @($requiredEngineModules | Sort-Object -Unique).Count -ne $requiredEngineModules.Count -or
-    @($baseEngineFiles | Where-Object { $_ -cnotin $requiredEngineModules }).Count) {
-    throw '便携包必需模块清单为空、记录重复或缺少基础文件。'
-}
-$missingModules = @($requiredEngineModules | Where-Object { $_ -cnotin $engineSources })
-if ($missingModules.Count) { throw "缺少必需引擎模块，停止打包。$($missingModules -join '，')" }
-# 新增源码也要经过逐项缺件测试，不能只靠递归收集就进入发行包。
-$unlisted = @($engineSources | Where-Object { $_ -cnotin $requiredEngineModules })
-if ($unlisted.Count) { throw "发现未列入必需清单的引擎文件，请更新 Portable-Requirements.psd1。$($unlisted -join '，')" }
+$engineSources = @(Get-EngineSource $root $requirements)
 foreach ($legalFile in 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
     $item = [IO.FileInfo]::new((Join-Path $root $legalFile))
-    if (-not $item.Exists -or $item.Length -eq 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    if (-not $item.Exists -or -not $item.Length -or (Test-RedirectedEntry $item)) {
         throw "发行包缺少有效的 $legalFile"
     }
 }
-if ((Get-FileHash -LiteralPath (Join-Path $root 'LICENSE') -Algorithm SHA256).Hash -ne $requirements.LicenseSha256) {
-    throw 'LICENSE 与 GNU AGPL-3.0 定版摘要不符。'
+$bridgeLicense = Join-Path $root 'bridges/mcgs-engineering/LICENSE'
+if ([IO.File]::Exists($bridgeLicense) -and
+    (Get-FileHash -LiteralPath $bridgeLicense).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root 'LICENSE')).Hash) {
+    throw '桥接与仓库根目录的许可证内容不一致。'
 }
 Assert-Collector $root
 Assert-AppRelease
@@ -237,6 +129,7 @@ $paths = @(
     $requirements.Launchers
     'scripts/Start-PlcMcgsSync.ps1'
     'scripts/Stop-PlcMcgsSync.ps1'
+    'packaging/Portable-Inventory.ps1'
     'packaging/Doctor.ps1'
     'packaging/Portable-Requirements.psd1'
     'packaging/Install-Shortcuts.ps1'
@@ -271,7 +164,6 @@ try {
     }
     $longest = 'bundle-manifest.json'
     foreach ($path in $paths) {
-        Assert-RelativePathLength $path
         if ($path.Length -gt $longest.Length) { $longest = $path }
     }
     foreach ($path in ($paths | Sort-Object)) {
@@ -281,8 +173,8 @@ try {
             else { Join-Path $root $path }
         $target = Join-Path $stage $path
         $inputFile = Get-Item -LiteralPath $source -Force
-        if ($inputFile.Length -le 0 -and $inputFile.Name -notin '__init__.py','py.typed') { throw "文件为空 $source" }
-        if ($inputFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "拒绝打包链接 $source" }
+        if ($inputFile.Length -le 0 -and $path -in ($appFiles + $requirements.EngineEntryPoints)) { throw "文件为空 $source" }
+        if (Test-RedirectedEntry $inputFile) { throw "拒绝打包链接 $source" }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         [IO.File]::Copy($source, $target, $false)
         $length = [IO.FileInfo]::new($target).Length
@@ -294,13 +186,18 @@ try {
         $byteCount += $length
     }
     Assert-Collector $stage
-    Assert-AppMarkers (Join-Path $stage "$app/PlcMcgsSync.App.dll") $desktopHash
+    if (Compare-Object $engineSources @(Get-EngineSource $root $requirements)) {
+        throw '复制期间引擎源码清单有变化，请重新构建。'
+    }
+    $hashes = @{}
+    foreach ($record in $records) { $hashes[$record.path] = $record.sha256 }
     $manifest = [ordered]@{
         schema = 'PlcMcgsSync.portable/v1'
         standalone = $Standalone.IsPresent
         generatedUtc = [DateTime]::UtcNow.ToString('o')
         fileCount = $records.Count
         totalBytes = $byteCount
+        engineModules = $engineSources
         files = $records.ToArray()
     }
     $manifestPath = Join-Path $stage 'bundle-manifest.json'
@@ -334,19 +231,13 @@ try {
         maxRelativeLength = $longest.Length
         fileCount = $records.Count
         totalBytes = $byteCount
-        collectorSha256 = $fixedHash
-        licenseSha256 = $requirements.LicenseSha256
-        requiredEngineModules = $requiredEngineModules
-        pythonSources = @($engineSources -cmatch '\.py$').Count
-        baseEngineFiles = $baseEngineFiles
-        appDriverApiMarkers = $true
-        appReleaseMarkersVerified = $true
-        appWordingMarkersVerified = $true
-        appExeSha256 = $requirements.AppExeSha256
+        collectorSha256 = $hashes["$collector/TiaOpennessCollector.exe"]
+        licenseSha256 = $hashes['LICENSE']
+        requiredEngineModules = $engineSources
+        pythonSources = @($engineSources -match '\.py$').Count
+        appExeSha256 = $hashes["$app/PlcMcgsSync.App.exe"]
         standalone = $Standalone.IsPresent
-        appSha256 = $desktopHash
-        appNotificationMarkersVerified = $true
-        appAlwaysOnTopMarkersVerified = $true
+        appSha256 = $hashes["$app/PlcMcgsSync.App.dll"]
         manifestSha256 = (Get-FileHash -LiteralPath (Join-Path $destination 'bundle-manifest.json')).Hash
     }
     if ($Zip) {
@@ -359,7 +250,7 @@ try {
     if (-not $preserveWork) {
         $scratch = Get-Item -LiteralPath $work -Force
         if ($scratch.Parent.FullName -ne $parent -or $scratch.Name -ne $workName -or
-            ($scratch.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            (Test-RedirectedEntry $scratch)) {
             throw "临时目录身份不符，保留 $work"
         }
         Remove-Item -LiteralPath $scratch.FullName -Force -Recurse

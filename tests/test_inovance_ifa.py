@@ -299,9 +299,12 @@ class SourceTests(Isolated):
         with self.assertRaisesRegex(ValueError, "数量"):
             collect()
         rows.clear()
-        with self.assertRaisesRegex(ValueError, "为空"):
+        with self.assertRaisesRegex(ValueError, "数量"):
             collect()
         self.assertFalse(self.adapter.last_receipt)
+        payload["summary"]["flat_tag_count"] = 0
+        self.assertEqual(collect(), [])
+        self.assertTrue(self.adapter.last_receipt["complete"])
 
     def test_symbol_xml_replay_and_cache_tamper(self):
         tags = self.adapter.collect(self.binding, raw_root=XML)
@@ -316,8 +319,11 @@ class SourceTests(Isolated):
         self.assertFalse(self.adapter.last_receipt["reused_count"])
         invalid = self.work / "invalid.xml"
         invalid.write_bytes(XML.read_bytes().replace(b'basetype="T_INT"', b'basetype="T_BAD"'))
-        with self.assertRaisesRegex(ValueError, "数组"):
-            self.adapter.collect(self.binding, raw_root=invalid)
+        partial = self.adapter.collect(self.binding, raw_root=invalid)
+        self.assertEqual([t.eligibility for t in partial[3:5]], ["pending_validation"] * 2)
+        self.assertEqual(partial[-1], replace(tags[-1], source_file=str(invalid),
+                                              source_modified_utc=partial[-1].source_modified_utc))
+        self.assertIn("T_BAD", self.adapter.last_receipt["warnings"][0])
 
     @unittest.skipUnless((SKILL / "scripts/plc_export_tags.py").is_file(), "需要只读汇川导出器")
     def test_plcopen_export_cli_documentation_and_cache(self):
@@ -351,11 +357,11 @@ class SourceTests(Isolated):
         compiled.write_bytes(b"compiled-A")
         runner = Mock(side_effect=self.fake_export)
         adapter = InovanceIfaAdapter(cache_root=self.work / "cache", runner=runner)
-        for source, flag in [(self.work, "--project"), (solution, "--project"), (compiled, "--inoapp")]:
+        for source in (self.work, solution, compiled):
             b = replace(self.binding, plc_project_path=str(source))
             self.assertEqual(len(adapter.collect(b, force_full=True)), 6)
             command = runner.call_args.args[0]
-            self.assertEqual(command[-2:], [flag, str(source)])
+            self.assertEqual(command[-2:], ["--inoapp", str(compiled)])
             self.assertNotIn("--addr", command)
             self.assertEqual(adapter.last_receipt["source_sha256"], sha(compiled))
         adapter.collect(b)
@@ -382,10 +388,14 @@ class SourceTests(Isolated):
             self.assertNotIn("--no-inoapp", adapter.build_command(b, self.work))
             with self.assertRaisesRegex(ValueError, "设备"):
                 adapter.collect(replace(b, plc_cpu="OtherPLC"))
-            b.plc_filter["ifa_addr"] = "http://example.invalid"
-            with self.assertRaisesRegex(ValueError, "本机"):
+            b.plc_filter["ifa_addr"] = "https://example.invalid:8443"
+            with self.assertRaisesRegex(ValueError, "地址"):
+                adapter.collect(b)  # stale receipt still names the previous endpoint
+            self.assertIn(b.plc_filter["ifa_addr"], runner.call_args.args[0])
+            b.plc_filter["ifa_addr"] = "file:///not-an-endpoint"
+            with self.assertRaisesRegex(ValueError, "HTTP"):
                 adapter.collect(b)
-            self.assertEqual(runner.call_count, 3)
+            self.assertEqual(runner.call_count, 4)
 
     @unittest.skipUnless((SKILL / "scripts/plc_export_tags.py").is_file(), "需要只读汇川导出器")
     def test_live_cli_signature_no_dispatch(self):
@@ -421,8 +431,16 @@ class SourceTests(Isolated):
         data["summary"]["warnings"] = ["跳过 GVL 不可解析变量: test"]
         partial = self.work / "partial.json"
         partial.write_text(json.dumps(data), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "完整基线"):
-            self.adapter.collect(self.binding, raw_root=partial)
+        self.assertEqual(len(self.adapter.collect(self.binding, raw_root=partial)), len(baseline))
+        self.assertFalse(self.adapter.last_receipt["complete"])
+        self.assertEqual(self.adapter.last_receipt["warnings"], data["summary"]["warnings"])
+        data["tags"].pop()
+        data["summary"]["flat_tag_count"] -= 1
+        partial.write_text(json.dumps(data), encoding="utf-8")
+        tags = self.adapter.collect(self.binding, raw_root=partial, baseline_tags=baseline)
+        self.assertEqual(tags[-1].canonical_key, baseline[-1].canonical_key)
+        self.assertEqual(tags[-1].eligibility, "pending_validation")
+        self.assertEqual(tags[-1].exclusion_reasons, ["incomplete_export"])
 
 
 class WatchTests(Isolated):
@@ -448,22 +466,26 @@ class WatchTests(Isolated):
         self.assertEqual(entries, tuple((t.stat().st_mtime_ns, t.stat().st_size) for t in targets))
         self.assertEqual(revision, 0)
 
-    def test_bounded_discovery_replacement_and_skipped_folders(self):
-        unrelated = self.work / "archive/old"
-        unrelated.mkdir(parents=True)
-        (unrelated / "stale.inoapp").touch()
+    def test_bounded_discovery_replacement_and_nested_folders(self):
+        nested = self.work / "Line A/控制器/应用"
+        nested.mkdir(parents=True)
+        extra = nested / "more.INOAPP"
+        extra.touch()
         (self.compiled.parent / "other.log").touch()
         with patch("os.scandir", wraps=os.scandir) as listing:
             w = IfaProjectWatcher(self.solution, Mock(), discovery_interval=0)
             first = w._sample()
-        self.assertEqual(set(w.targets), {self.solution, self.compiled})
+        self.assertEqual(set(w.targets), {self.solution, self.compiled, extra})
         self.assertEqual({c.args[0] for c in listing.call_args_list},
-                         {self.work, self.work / "PLC", self.compiled.parent})
+                         {self.work, self.compiled.parent.parent, self.compiled.parent, nested,
+                          nested.parent, nested.parent.parent})
         replacement = self.compiled.rename(self.compiled.with_name("plc.new.inoapp"))
         self.assertNotEqual(w._sample(), first)
-        self.assertEqual(set(w.targets), {self.solution, replacement})
-        for value in [replacement, self.work]:
-            self.assertEqual(set(IfaProjectWatcher(value, Mock()).targets), set(w.targets))
+        self.assertEqual(set(w.targets), {self.solution, replacement, extra})
+        self.assertEqual(set(IfaProjectWatcher(self.work, Mock()).targets), set(w.targets))
+        self.assertEqual(IfaProjectWatcher(replacement, Mock()).targets, (replacement,))
+        with self.assertRaisesRegex(OSError, "MCGS_IFA_SCAN_ENTRIES"):
+            IfaProjectWatcher(self.work, Mock(), max_entries=1)
         with self.assertRaises(ValueError):
             IfaProjectWatcher(self.work, Mock(), targets=[self.project])
 
@@ -519,7 +541,7 @@ class WatchTests(Isolated):
 class BridgeCase(Isolated):
     def setUp(self):
         super().setUp()
-        self.binding = replace(self.binding, hmi_mode="offline_mcs")
+        self.binding = replace(self.binding, hmi_mode="offline_mcs", hmi_device="设备0")
         self.tags = self.adapter.collect(self.binding, raw_root=MANIFEST)
         self.item, = build_plan([], self.tags[:1], [], binding=self.binding).items
         self.args = dict(xml_path=XML, expected_sha256=sha(self.project))
@@ -590,7 +612,10 @@ class PlanningAndOfflineTests(BridgeCase):
         self.assertEqual((ch.canonical_key, ch.hmi_var_id, ch.hmi_var_name, ch.canonical_type, ch.access),
                          ("ifa::Application.G.数组[1,2]", 31, "温度", "Float32", "RO"))
         self.assertIsNone(ch.references)
-        for key, value in [("table_count", 11), ("driver", "Other"), ("source_sha256", "stale"),
+        for count in (2, 11, 18):
+            self.bridge._worker.return_value = dict(rows=rows, receipt={**receipt, "table_count": count})
+            self.assertEqual(self.bridge.read_offline(self.binding), [ch])
+        for key, value in [("table_count", 1), ("driver", "Other"), ("source_sha256", "stale"),
                            ("device_name", "设备1"), ("roundtrip_equal", False)]:
             self.bridge._worker.return_value = dict(rows=rows, receipt={**receipt, key: value})
             with self.assertRaises(ValueError):
@@ -680,7 +705,7 @@ class PlanningAndOfflineTests(BridgeCase):
                 "old", "new", "1", dict(variable_count=3, channel_count=2))
         _verify_delta(*args)
         delta["changes"][0]["table"] = "WndUser"
-        with self.assertRaisesRegex(ValueError, "12 表"):
+        with self.assertRaisesRegex(ValueError, "全表"):
             _verify_delta(*args)
 
 
@@ -747,11 +772,19 @@ class OnlineContractTests(BridgeCase):
             full = {**self.identity, "op": "compile", **check}
             if self.fault == "raw_compile":
                 full["errors"] = 5
+            if self.fault in ("prior_issue", "different_issue"):
+                check.update(native_compile_verified=False, errors=1)
+                full.update(check, native_compile_executed=True, compile_valid=0, compile_result=1,
+                            diagnostics=[dict(line=9, severity="错误"), dict(line=1, severity="警告")])
             (cwd / "05_compile.json").write_text(json.dumps(full), "utf-8")
             verify = dict(readback_ok=True, channels_before=0, channels_after=1, bound_channels_after=1,
                           total_variables_after=1, missing_requested_tags=[], unbound_requested_tags=[],
                           missing_bound_variables=[], broken_old_bindings=[])
             stages = dict(capabilities=dict(ok=True), device_freetag_import=imp, compile=check, readback_verify=verify)
+            if self.fault in ("prior_issue", "different_issue"):
+                stages["compile_before"] = dict(full, diagnostics=[dict(
+                    line=9 if self.fault == "prior_issue" else 4, severity="错误")])
+                stages["compile_delta"] = dict(errors_before=1, errors_after=1, new_errors=0)
             return dict(ok=True, device=self.binding.hmi_device, errors=[], project=str(self.project), stages=stages)
         self.assertEqual(op, "project-save")
         options = json.loads(argv[argv.index("--options-json") + 1])
@@ -875,8 +908,15 @@ class OnlineContractTests(BridgeCase):
         self.assertEqual(result.upserts[0].hmi_var_id, 7)
         self.assertEqual(result.accepted_ids, {self.item.item_id})
 
+    def test_existing_errors_can_be_preserved_without_claiming_clean_compile(self):
+        self.fault = "prior_issue"
+        receipt = self.commit().receipt
+        self.assertEqual((receipt["errors"], receipt["new_errors"]), (1, 0))
+        self.assertFalse(receipt["native_compile_verified"])
+        self.assertIn("project-save", self.calls)
+
     def test_compile_or_import_failure_never_saves_or_replays(self):
-        for fault in ("compile", "raw_compile", "early_save", "lost_binding", "disconnected"):
+        for fault in ("compile", "raw_compile", "different_issue", "early_save", "lost_binding", "disconnected"):
             with self.subTest(fault=fault):
                 self.fault = fault
                 self.rows, self.records, self.calls = [], [], []

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 
@@ -24,8 +23,8 @@ namespace McgsInternalBridge {
 
             private sealed class ChannelSnapshot {
                 internal IntPtr Info;
-                internal int VectorIndex, ChIndex, VarType, DataType, RwDir;
-                internal string TagName, VarName;
+                internal int VectorIndex, ChIndex, VarType, ObjId, DataType, RwDir, LegacyRwDir;
+                internal string TagName, VarName, ExtraName, Comment;
             }
 
             private sealed class VariableSnapshot {
@@ -62,26 +61,23 @@ namespace McgsInternalBridge {
             }
 
             private static bool IsStatusChannel(ChannelRecord ch) {
-                return ch.ChIndex == -2 || String.Equals(ch.TagName, "通讯状态", StringComparison.Ordinal);
+                return StuDeletion.Guard.IsStatusSlot(ch.ChIndex);
             }
 
-            private static bool IsEditableDeviceEdgeSource(string source, string deviceName) {
-                if (String.IsNullOrEmpty(source) || String.IsNullOrEmpty(deviceName)) return false;
-                string exact = "MCGS.设备窗口." + deviceName;
-                if (String.Equals(source, exact, StringComparison.OrdinalIgnoreCase)) return true;
-                if (source.StartsWith("MCGS.设备窗口.", StringComparison.OrdinalIgnoreCase) &&
-                    source.EndsWith("." + deviceName, StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
+            private static bool EditableTag(DeviceRecord dev) {
+                return dev.IsTagDevice && dev.DataTagPointer != IntPtr.Zero && dev.HelperPointer != IntPtr.Zero;
             }
 
-            private static bool IsAnyDeviceEdgeSource(string source) {
-                return !String.IsNullOrEmpty(source) &&
-                    source.StartsWith("MCGS.设备窗口.", StringComparison.OrdinalIgnoreCase);
+            private static void VerifyVariableSurvivor(VariableSnapshot before, VariableRecord actual) {
+                Require(actual.Object == before.Object && actual.Id == before.Id && actual.Kind == before.Kind &&
+                    actual.Name == before.Name && actual.Comment == before.Comment && actual.Unit == before.Unit &&
+                    actual.Initial == before.Initial,
+                    "Surviving Stu variable identity/metadata changed after delete: " + before.Name);
             }
 
-            private static Dictionary<string, object> ChannelReceipt(string deviceName, ChannelRecord ch) {
+            private static Dictionary<string, object> ChannelReceipt(DeviceRecord device, ChannelRecord ch) {
                 return new Dictionary<string, object> {
-                    {"device", deviceName},
+                    {"device", device.Name}, {"full_path", device.FullPath},
                     {"tag_name", ch.TagName},
                     {"ch_index", ch.ChIndex},
                     {"vector_index", ch.VectorIndex},
@@ -100,7 +96,8 @@ namespace McgsInternalBridge {
             private static ChannelSnapshot SnapshotChannel(ChannelRecord ch) {
                 return new ChannelSnapshot {
                     Info = ch.Info,
-                    VectorIndex = ch.VectorIndex,
+                    VectorIndex = ch.VectorIndex, ObjId = ch.ObjId, ExtraName = ch.ExtraName,
+                    Comment = ch.Comment, LegacyRwDir = ch.LegacyRwDir,
                     ChIndex = ch.ChIndex,
                     VarType = ch.VarType,
                     DataType = ch.DataType,
@@ -108,6 +105,15 @@ namespace McgsInternalBridge {
                     TagName = ch.TagName,
                     VarName = ch.VarName
                 };
+            }
+
+            private static bool SameDeleteChannel(ChannelSnapshot before, ChannelRecord current) {
+                return current.Info == before.Info && current.TagName == before.TagName &&
+                    current.VarName == before.VarName && current.VarType == before.VarType &&
+                    current.DataType == before.DataType && current.RwDir == before.RwDir &&
+                    current.ObjId == before.ObjId && current.LegacyRwDir == before.LegacyRwDir &&
+                    current.ExtraName == before.ExtraName && current.Comment == before.Comment &&
+                    StuDeletion.Guard.IsStatusSlot(before.ChIndex) == IsStatusChannel(current);
             }
 
             private static VariableSnapshot SnapshotVariable(VariableRecord rec) {
@@ -120,11 +126,6 @@ namespace McgsInternalBridge {
                     Unit = rec.Unit,
                     Initial = rec.Initial
                 };
-            }
-
-            private static bool IsS7PlusDevice(DeviceRecord dev) {
-                return dev != null && !String.IsNullOrEmpty(dev.UiPath) &&
-                    String.Equals(Path.GetFileName(dev.UiPath), S7PlusDriverName, StringComparison.OrdinalIgnoreCase);
             }
 
             private static void RejectDelete(Dictionary<string, object> result, string code, string message) {
@@ -188,15 +189,18 @@ namespace McgsInternalBridge {
                     }
 
                     var allDevices = EnumerateDevices(devDoc, true);
+                    var statusSlots = StatusSlots.Collect(allDevices);
                     var varPointers = ReadVariablePointers(dataMgr);
                     var varRecords = new List<VariableRecord>(varPointers.Count);
-                    var varByName = new Dictionary<string, VariableRecord>(varPointers.Count, StringComparer.OrdinalIgnoreCase);
-                    var varByPtr = new Dictionary<IntPtr, VariableRecord>(varPointers.Count);
+                    var varByName = new Dictionary<string, VariableRecord>(varPointers.Count, StuNameComparer.Instance);
+                    var variableIds = new HashSet<int>();
+                    var ambiguousIds = new HashSet<int>();
                     for (int i = 0; i < varPointers.Count; i++) {
                         var rec = ReadVariableRecord(varPointers[i], i);
                         varRecords.Add(rec);
                         if (!varByName.ContainsKey(rec.Name)) varByName.Add(rec.Name, rec);
-                        varByPtr[rec.Object] = rec;
+                        else varByName[rec.Name].Ambiguous = true;
+                        if (!variableIds.Add(rec.Id)) ambiguousIds.Add(rec.Id);
                     }
 
                     var viewPointers = isChannelOnly ? null : ReadVariableViewPointers(dataMgr);
@@ -210,37 +214,33 @@ namespace McgsInternalBridge {
 
                     var refGraph = ReadReferenceGraph();
 
-                    // Build editable device lookup
-                    var editableByName = new Dictionary<string, DeviceRecord>(StringComparer.Ordinal);
-                    var ambiguousEditable = new HashSet<string>(StringComparer.Ordinal);
-                    var nonTagDevices = new List<DeviceRecord>();
-                    foreach (var dev in allDevices) {
-                        if (dev.IsTagDevice && dev.DataTagPointer != IntPtr.Zero && dev.HelperPointer != IntPtr.Zero) {
-                            if (editableByName.ContainsKey(dev.Name)) ambiguousEditable.Add(dev.Name);
-                            else editableByName.Add(dev.Name, dev);
-                        } else if (dev.Depth > 0) {
-                            nonTagDevices.Add(dev);
-                        }
-                    }
-
-                    var channelsByDevice = new Dictionary<string, List<ChannelRecord>>(StringComparer.Ordinal);
+                    // Keep native device identities throughout. A repeated leaf name
+                    // under different parents is not a reason to merge two batches.
+                    var leaves = allDevices.ToLookup(dev => dev.Name, StuNameComparer.Instance);
+                    var paths = allDevices.ToLookup(dev => String.Join(".", dev.FullPath), StuNameComparer.Instance);
+                    Func<string, DeviceRecord, bool> ownsEdge = (source, dev) =>
+                        paths[String.Join(".", dev.FullPath)].Count() == 1 &&
+                        StuDeletion.Guard.DeviceSource(source, dev.FullPath, leaves[dev.Name].Count() == 1);
+                    var channelsByDevice = new Dictionary<DeviceRecord, List<ChannelRecord>>();
                     var targetVariables = new List<VariableRecord>();
                     var targetVarPaths = new Dictionary<int, string>();
                     var incomingReceipt = new List<object>();
                     var externalRefs = new List<object>();
 
                     if (isChannelOnly) {
-                        if (ambiguousEditable.Contains(req.Device)) {
-                            RejectDelete(result, "ambiguous_device", "Target Stu device name is ambiguous: " + req.Device);
+                        var selector = DeviceSelector.Read(new Dictionary<string, object> { {"device", req.Device} });
+                        var candidates = allDevices.Where(dev => dev.IsTagDevice && selector.Matches(dev)).ToArray();
+                        if (candidates.Length > 1) {
+                            RejectDelete(result, "ambiguous_device", "Specify the parent path for Stu device " + req.Device);
                             return;
                         }
-                        DeviceRecord targetDev;
-                        if (!editableByName.TryGetValue(req.Device, out targetDev)) {
+                        if (candidates.Length == 0 || !EditableTag(candidates[0])) {
                             RejectDelete(result, "device_not_editable",
                                 "Target Stu device was not found or is not an editable tag device: " + req.Device);
                             return;
                         }
-                        var byTag = new Dictionary<string, List<ChannelRecord>>(StringComparer.Ordinal);
+                        DeviceRecord targetDev = candidates[0];
+                        var byTag = new Dictionary<string, List<ChannelRecord>>(StuNameComparer.Instance);
                         foreach (var ch in targetDev.Channels) {
                             List<ChannelRecord> list;
                             if (!byTag.TryGetValue(ch.TagName, out list)) {
@@ -258,22 +258,22 @@ namespace McgsInternalBridge {
                                 return;
                             }
                             var ch = hits[0];
-                            if (IsStatusChannel(ch) || StuDeletion.Guard.IsSystem(ch.VarName ?? String.Empty)) {
+                            VariableRecord bound = null;
+                            bool hasBinding = !String.IsNullOrEmpty(ch.VarName);
+                            if (hasBinding) varByName.TryGetValue(ch.VarName, out bound);
+                            if (IsStatusChannel(ch) || (hasBinding && statusSlots.Protects(ch.VarName, ch.ObjId)) ||
+                                (bound != null && (bound.IsSystem || statusSlots.Protects(bound.Name, bound.Id)))) {
                                 RejectDelete(result, "protected_channel",
                                     "Cannot delete protected status or system channel: " + ch.TagName);
                                 return;
                             }
+                            if (bound != null && (bound.Ambiguous || ambiguousIds.Contains(bound.Id) || (ch.ObjId != 0 && ch.ObjId != bound.Id))) {
+                                RejectDelete(result, "variable_identity_mismatch", "Ambiguous channel binding: " + ch.TagName);
+                                return;
+                            }
                             selected.Add(ch);
                         }
-                        bool hasStatusRow = targetDev.Channels.Any(IsStatusChannel);
-                        if (selected.Count < 1 || (hasStatusRow && selected.Count >= targetDev.Channels.Count) ||
-                            selected.Count > targetDev.Channels.Count) {
-                            RejectDelete(result, "unsafe_delete_count",
-                                "Refusing channel delete count " + selected.Count + " of " + targetDev.Channels.Count +
-                                " on " + targetDev.Name + ".");
-                            return;
-                        }
-                        channelsByDevice[targetDev.Name] = selected;
+                        channelsByDevice[targetDev] = selected;
                     } else {
                         // data-delete-batch
                         var seenIds = new HashSet<int>();
@@ -287,9 +287,13 @@ namespace McgsInternalBridge {
                                 RejectDelete(result, "variable_identity_mismatch", "Stu variable was not found: " + sel.Name);
                                 return;
                             }
-                            if (sel.Id.HasValue && (uint)rec.Id != sel.Id.Value) {
+                            if (rec.IsSystem || statusSlots.Protects(rec.Name, rec.Id)) {
+                                RejectDelete(result, "status_binding", "Cannot delete a protected device status binding: " + rec.Name);
+                                return;
+                            }
+                            if (rec.Ambiguous || ambiguousIds.Contains(rec.Id) || (sel.Id.HasValue && (uint)rec.Id != sel.Id.Value)) {
                                 RejectDelete(result, "variable_identity_mismatch",
-                                    "Stu variable '" + rec.Name + "' native_id is " + rec.Id + ", expected " + sel.Id.Value + ".");
+                                    "Stu variable name or native ID is ambiguous or changed: " + rec.Name);
                                 return;
                             }
                             if (rec.Kind < 1 || rec.Kind > 3) {
@@ -324,22 +328,28 @@ namespace McgsInternalBridge {
                                 });
                             }
 
-                            var boundDevices = new HashSet<string>(StringComparer.Ordinal);
+                            var boundDevices = new HashSet<DeviceRecord>();
                             foreach (var dev in allDevices) {
-                                if (String.Equals(rec.Name, dev.Name + "_通讯状态", StringComparison.OrdinalIgnoreCase)) {
-                                    RejectDelete(result, "status_binding",
-                                        "Cannot delete device communication-status variable: " + rec.Name);
-                                    return;
-                                }
-                                if (!dev.IsTagDevice) continue;
                                 foreach (var ch in dev.Channels) {
-                                    if (!String.Equals(ch.VarName, rec.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                                    if (String.IsNullOrEmpty(ch.VarName)) {
+                                        if (ch.ObjId <= 0 || ch.ObjId != rec.Id) continue;
+                                        RejectDelete(result, "variable_identity_mismatch",
+                                            "A channel still refers to the target ID without a name: " + ch.TagName);
+                                        return;
+                                    }
+                                    bool sameName = StuNameComparer.Instance.Equals(ch.VarName, rec.Name);
+                                    if (ch.ObjId != 0 && (ch.ObjId == rec.Id) != sameName) {
+                                        RejectDelete(result, "variable_identity_mismatch",
+                                            "The channel's native variable ID and name do not agree: " + ch.TagName);
+                                        return;
+                                    }
+                                    if (!sameName) continue;
                                     if (IsStatusChannel(ch)) {
                                         RejectDelete(result, "status_binding",
                                             "Cannot delete variable bound to protected status channel: " + rec.Name);
                                         return;
                                     }
-                                    if (!editableByName.ContainsKey(dev.Name) || ambiguousEditable.Contains(dev.Name)) {
+                                    if (!EditableTag(dev)) {
                                         externalRefs.Add(new Dictionary<string, object> {
                                             {"name", rec.Name},
                                             {"source", "uneditable_device:" + dev.Name + ":" + ch.TagName},
@@ -347,7 +357,7 @@ namespace McgsInternalBridge {
                                         });
                                         continue;
                                     }
-                                    boundDevices.Add(dev.Name);
+                                    boundDevices.Add(dev);
                                     if (!req.IncludeBindings) {
                                         externalRefs.Add(new Dictionary<string, object> {
                                             {"name", rec.Name},
@@ -356,9 +366,9 @@ namespace McgsInternalBridge {
                                         });
                                     } else if (selectedChannelPtrs.Add(ch.Info)) {
                                         List<ChannelRecord> devList;
-                                        if (!channelsByDevice.TryGetValue(dev.Name, out devList)) {
+                                        if (!channelsByDevice.TryGetValue(dev, out devList)) {
                                             devList = new List<ChannelRecord>();
-                                            channelsByDevice.Add(dev.Name, devList);
+                                            channelsByDevice.Add(dev, devList);
                                         }
                                         devList.Add(ch);
                                     }
@@ -367,16 +377,7 @@ namespace McgsInternalBridge {
 
                             // Check every registered incoming edge
                             foreach (var edge in incoming) {
-                                bool coveredByEditableDevice = false;
-                                if (req.IncludeBindings) {
-                                    foreach (string devName in boundDevices) {
-                                        if (IsEditableDeviceEdgeSource(edge.Source, devName)) {
-                                            coveredByEditableDevice = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (!coveredByEditableDevice) {
+                                if (!req.IncludeBindings || !boundDevices.Any(dev => ownsEdge(edge.Source, dev))) {
                                     externalRefs.Add(new Dictionary<string, object> {
                                         {"name", rec.Name},
                                         {"source", edge.Source},
@@ -385,8 +386,10 @@ namespace McgsInternalBridge {
                                 }
                             }
 
-                            // If native presence reports a reference when graph had 0 incoming edges, refuse conservatively
-                            if (refState.Status != 0 && incoming.Count == 0) {
+                            // A separate native consumer missing from the graph is
+                            // not explained by another, known device edge.
+                            if (refState.Status != 0 && !incoming.Any(edge =>
+                                StuNameComparer.Instance.Equals(edge.Source, refState.First))) {
                                 externalRefs.Add(new Dictionary<string, object> {
                                     {"name", rec.Name},
                                     {"source", String.IsNullOrEmpty(refState.First) ? "unresolved_native_reference" : refState.First},
@@ -402,26 +405,15 @@ namespace McgsInternalBridge {
                                 "Refused deleting Stu variables with active references or unrequested bindings (" + externalRefs.Count + ").");
                             return;
                         }
-
-                        // Check delete-count guard on every affected device BEFORE any mutation
-                        foreach (var pair in channelsByDevice) {
-                            DeviceRecord dev = editableByName[pair.Key];
-                            bool hasStatusRow = dev.Channels.Any(IsStatusChannel);
-                            if (pair.Value.Count < 1 || (hasStatusRow && pair.Value.Count >= dev.Channels.Count) ||
-                                pair.Value.Count > dev.Channels.Count) {
-                                RejectDelete(result, "unsafe_delete_count",
-                                    "Refusing channel delete count " + pair.Value.Count + " of " + dev.Channels.Count +
-                                    " on " + dev.Name + ".");
-                                return;
-                            }
-                        }
                     }
 
-                    // Upfront slot verification on every affected device before mutating anything
-                    var deviceSnapshots = new Dictionary<string, List<ChannelSnapshot>>(StringComparer.Ordinal);
+                    // Verify all target vectors before performing the first action.
+                    var deviceSnapshots = new Dictionary<DeviceRecord, List<ChannelSnapshot>>();
                     var notifyModelByDevice = new Dictionary<string, object>(StringComparer.Ordinal);
+                    var releases = new Dictionary<DeviceRecord, HashSet<string>>();
+                    var allowedRemovals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var pair in channelsByDevice) {
-                        DeviceRecord dev = editableByName[pair.Key];
+                        DeviceRecord dev = pair.Key;
                         Abi.CheckSlot(dev.Pointer, "device_dll_tag", 27, "dev_obj_refresh_view");
                         Abi.CheckSlot(dev.Pointer, "device_dll_tag", 37, "dev_obj_set_modified");
                         Abi.CheckSlot(dev.HelperPointer, "device_dll_tag_helper", 30, "device_helper_set_modified");
@@ -429,8 +421,33 @@ namespace McgsInternalBridge {
                         Abi.CheckSlot(dev.DataTagPointer, "device_data_tag", 48, "device_data_sync_channels");
                         var snaps = new List<ChannelSnapshot>(dev.Channels.Count);
                         foreach (var ch in dev.Channels) snaps.Add(SnapshotChannel(ch));
-                        deviceSnapshots[dev.Name] = snaps;
-                        notifyModelByDevice[dev.Name] = dev.DataNotifyModel != 0;
+                        Require(pair.Value.Count != 0 && pair.Value.All(ch => !IsStatusChannel(ch)) &&
+                            pair.Value.Select(ch => ch.Info).Distinct().Count() == pair.Value.Count &&
+                            pair.Value.Select(ch => ch.VectorIndex).Distinct().Count() == pair.Value.Count,
+                            "The selected Stu channels do not have distinct non-status identities.");
+                        deviceSnapshots[dev] = snaps;
+
+                        // Determine which registered owner links may disappear before
+                        // any native write. Other devices, remaining bindings on this
+                        // device and business consumers must retain their references.
+                        var deleting = new HashSet<ChannelRecord>(pair.Value);
+                        var remaining = new HashSet<string>(dev.Channels.Where(ch => !deleting.Contains(ch))
+                            .Select(ch => ch.VarName), StuNameComparer.Instance);
+                        var release = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var cleared = pair.Value.Select(ch => ch.VarName).Where(name => !String.IsNullOrEmpty(name) &&
+                            !remaining.Contains(name)).Distinct(StuNameComparer.Instance);
+                        var ownerEdges = refGraph.Where(edge => ownsEdge(edge.Source, dev)).ToArray();
+                        foreach (var name in cleared) {
+                            VariableRecord variable;
+                            if (!varByName.TryGetValue(name, out variable)) continue;
+                            string path = ReferencePath(variable.Object);
+                            foreach (var edge in ownerEdges)
+                                if (UnderReferencePath(edge.Target, path)) release.Add(edge.Key);
+                        }
+                        releases.Add(dev, release);
+                        allowedRemovals.UnionWith(release);
+                        string key = leaves[dev.Name].Count() == 1 ? dev.Name : String.Join("/", dev.FullPath);
+                        notifyModelByDevice[key] = dev.DataNotifyModel != 0;
                     }
                     result["data_notify_model_by_device"] = notifyModelByDevice;
 
@@ -455,16 +472,21 @@ namespace McgsInternalBridge {
                     var removedVariables = new List<object>();
                     result["removed_channels"] = removedChannels;
                     result["removed_variables"] = removedVariables;
-                    result["read_only"] = false;
-                    result["write_attempted"] = true;
-                    result["native_action_executed"] = true;
 
                     // Phase 1: Delete device channels (always before deleting scalars!)
                     if (channelsByDevice.Count > 0) {
                         result["operation_phase"] = "delete_device_channels";
                         foreach (var pair in channelsByDevice) {
-                            DeviceRecord dev = editableByName[pair.Key];
+                            DeviceRecord dev = pair.Key;
                             var toDelete = pair.Value;
+                            // A preceding device update may have refreshed native vectors.
+                            // Recheck the actual deletion indices immediately before use.
+                            var beforeSnaps = deviceSnapshots[dev];
+                            var current = ReadDeviceChannels(dev.DataTagPointer, MatchesS7PlusDriver(dev.UiPath));
+                            Require(current.Count == beforeSnaps.Count && beforeSnaps.Zip(current, (snap, row) =>
+                                snap.VectorIndex == row.VectorIndex && snap.ChIndex == row.ChIndex &&
+                                SameDeleteChannel(snap, row)).All(matches => matches),
+                                "The target device changed before channel deletion: " + dev.Name);
                             var deletePtrs = new HashSet<IntPtr>();
                             var vectorIndices = new List<int>(toDelete.Count);
                             foreach (var ch in toDelete) {
@@ -479,6 +501,8 @@ namespace McgsInternalBridge {
 
                             bool ok;
                             using (var vec = new NativeUInt32Vector(vectorIndices)) {
+                                result["read_only"] = false;
+                                result["write_attempted"] = result["native_action_executed"] = true;
                                 ok = deleteChannelsFn(dev.DataTagPointer, vec.Header);
                             }
                             Require(ok, "CDeviceDataTag::DeleteChannels returned false on " + dev.Name);
@@ -491,8 +515,7 @@ namespace McgsInternalBridge {
                             if (dev.DocPointer != IntPtr.Zero) refreshDevView(dev.Pointer);
 
                             // Verify channel survivors immediately
-                            var afterChannels = ReadDeviceChannels(dev.DataTagPointer, IsS7PlusDevice(dev));
-                            var beforeSnaps = deviceSnapshots[dev.Name];
+                            var afterChannels = ReadDeviceChannels(dev.DataTagPointer, MatchesS7PlusDriver(dev.UiPath));
                             var expectedSurvivors = new List<ChannelSnapshot>();
                             foreach (var snap in beforeSnaps) {
                                 if (!deletePtrs.Contains(snap.Info)) expectedSurvivors.Add(snap);
@@ -503,66 +526,42 @@ namespace McgsInternalBridge {
                             for (int i = 0; i < expectedSurvivors.Count; i++) {
                                 var exp = expectedSurvivors[i];
                                 var act = afterChannels[i];
-                                Require(act.Info == exp.Info &&
-                                    String.Equals(act.TagName, exp.TagName, StringComparison.Ordinal) &&
-                                    String.Equals(act.VarName, exp.VarName, StringComparison.Ordinal) &&
-                                    act.VarType == exp.VarType && act.DataType == exp.DataType && act.RwDir == exp.RwDir,
+                                Require(SameDeleteChannel(exp, act),
                                     "Surviving channel identity changed after delete on " + dev.Name + " at index " + i + ": " + exp.TagName);
-                                if (exp.ChIndex == -2 || String.Equals(exp.TagName, "通讯状态", StringComparison.Ordinal)) {
-                                    Require(act.ChIndex == -2, "Protected status channel ch_index changed after delete on " + dev.Name);
-                                }
                             }
 
-                            // Unregister ObjectModel device->variable reference edges for any variable
-                            // that no longer has ANY remaining channel on this device.
-                            var remainingVarNamesOnDev = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                            foreach (var act in afterChannels) {
-                                if (!String.IsNullOrEmpty(act.VarName)) remainingVarNamesOnDev.Add(act.VarName);
-                            }
-                            var clearedVarNamesOnDev = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                            foreach (var ch in toDelete) {
-                                if (!String.IsNullOrEmpty(ch.VarName) && !remainingVarNamesOnDev.Contains(ch.VarName))
-                                    clearedVarNamesOnDev.Add(ch.VarName);
-                            }
-                            if (clearedVarNamesOnDev.Count > 0) {
-                                var currentGraph = ReadReferenceGraph();
-                                foreach (string clearedVar in clearedVarNamesOnDev) {
-                                    VariableRecord varRec;
-                                    string targetPath = varByName.TryGetValue(clearedVar, out varRec)
-                                        ? ReferencePath(varRec.Object)
-                                        : ("MCGS.数据对象." + clearedVar);
-                                    foreach (var edge in currentGraph) {
-                                        if (IsEditableDeviceEdgeSource(edge.Source, dev.Name) &&
-                                            UnderReferencePath(edge.Target, targetPath)) {
-                                            using (var srcStr = new AuthoringPageString(Abi, edge.Source))
-                                            using (var dstStr = new AuthoringPageString(Abi, edge.Target)) {
-                                                unregisterEdgeFn(refModel, srcStr.Storage, dstStr.Storage);
-                                            }
-                                        }
+                            var release = releases[dev];
+                            if (release.Count != 0) {
+                                foreach (var edge in ReadReferenceGraph().Where(e => release.Contains(e.Key))) {
+                                    using (var srcStr = new AuthoringPageString(Abi, edge.Source))
+                                    using (var dstStr = new AuthoringPageString(Abi, edge.Target)) {
+                                        unregisterEdgeFn(refModel, srcStr.Storage, dstStr.Storage);
                                     }
                                 }
                             }
 
-                            foreach (var ch in toDelete) removedChannels.Add(ChannelReceipt(dev.Name, ch));
+                            foreach (var ch in toDelete) removedChannels.Add(ChannelReceipt(dev, ch));
                         }
-                        result["survivor_channel_identity_verified"] = true;
-                    } else {
-                        result["survivor_channel_identity_verified"] = true;
+                        Require(StuDeletion.Guard.PreservesReferences(refGraph.Select(edge => edge.Key), allowedRemovals,
+                            ReadReferenceGraph().Select(edge => edge.Key)),
+                            "Stu channel removal changed references outside the requested bindings or left a device edge.");
                     }
+                    result["survivor_channel_identity_verified"] = true;
 
                     // Phase 2: Delete scalar variables (only for data-delete-batch)
                     if (!isChannelOnly) {
                         result["operation_phase"] = "verify_zero_device_edges_before_scalar_delete";
                         var midDevices = EnumerateDevices(devDoc, true);
-                        var targetNameSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var targetNameSet = new HashSet<string>(StuNameComparer.Instance);
                         foreach (var rec in targetVariables) targetNameSet.Add(rec.Name);
 
                         var remainingBindings = new List<object>();
                         foreach (var dev in midDevices) {
                             if (!dev.IsTagDevice) continue;
                             foreach (var ch in dev.Channels) {
-                                if (!String.IsNullOrEmpty(ch.VarName) && targetNameSet.Contains(ch.VarName)) {
-                                    remainingBindings.Add(ChannelReceipt(dev.Name, ch));
+                                if ((ch.ObjId > 0 && targetIdSet.Contains(ch.ObjId)) ||
+                                    (!String.IsNullOrEmpty(ch.VarName) && targetNameSet.Contains(ch.VarName))) {
+                                    remainingBindings.Add(ChannelReceipt(dev, ch));
                                 }
                             }
                         }
@@ -614,6 +613,8 @@ namespace McgsInternalBridge {
 
                         bool dataOk;
                         using (var vec = new NativeUInt32Vector(deleteViewIndices)) {
+                            result["read_only"] = false;
+                            result["write_attempted"] = result["native_action_executed"] = true;
                             dataOk = deleteDataFn(dataSvc, vec.Header);
                         }
                         Require(dataOk, "VariableObjectManager::DataDeleteIndices returned false.");
@@ -627,28 +628,23 @@ namespace McgsInternalBridge {
                         var afterViewPtrs = ReadVariableViewPointers(dataMgr);
                         Require(afterPtrs.Count == survivingVarSnapshots.Count,
                             "Stu variable count mismatch after delete: expected " + survivingVarSnapshots.Count + ", got " + afterPtrs.Count);
-                        Require(afterViewPtrs.Count == survivingVarSnapshots.Count,
-                            "Stu variable view count mismatch after delete: expected " + survivingVarSnapshots.Count + ", got " + afterViewPtrs.Count);
+                        // A filtered view need not include every surviving scalar.
+                        Require(StuDeletion.Guard.ValidView(liveViewPtrs, afterPtrs, afterViewPtrs),
+                            "The Stu variable view lost a visible survivor or contains a deleted or unknown variable.");
 
-                        var afterById = new Dictionary<int, VariableRecord>(afterPtrs.Count);
-                        var afterNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var afterByObject = new Dictionary<IntPtr, VariableRecord>(afterPtrs.Count);
+                        var afterNames = new HashSet<string>(StuNameComparer.Instance);
                         for (int i = 0; i < afterPtrs.Count; i++) {
                             var rec = ReadVariableRecord(afterPtrs[i], i);
                             Require(!targetIdSet.Contains(rec.Id) && !targetNameSet.Contains(rec.Name),
                                 "Deleted Stu variable still present after delete: " + rec.Name);
-                            afterById[rec.Id] = rec;
+                            afterByObject[rec.Object] = rec;
                             afterNames.Add(rec.Name);
                         }
                         foreach (var exp in survivingVarSnapshots) {
                             VariableRecord act;
-                            Require(afterById.TryGetValue(exp.Id, out act) &&
-                                act.Object == exp.Object &&
-                                act.Kind == exp.Kind &&
-                                act.Name == exp.Name &&
-                                act.Comment == exp.Comment &&
-                                act.Unit == exp.Unit &&
-                                act.Initial == exp.Initial,
-                                "Surviving Stu variable identity/metadata changed after delete: " + exp.Name + " (id=" + exp.Id + ")");
+                            Require(afterByObject.TryGetValue(exp.Object, out act), "A surviving Stu variable disappeared.");
+                            VerifyVariableSurvivor(exp, act);
                         }
                         result["survivor_ids_verified"] = true;
 
@@ -658,8 +654,9 @@ namespace McgsInternalBridge {
                         foreach (var dev in finalDevices) {
                             if (!dev.IsTagDevice) continue;
                             foreach (var ch in dev.Channels) {
-                                if (!String.IsNullOrEmpty(ch.VarName) && !afterNames.Contains(ch.VarName)) {
-                                    dangling.Add(ChannelReceipt(dev.Name, ch));
+                                if ((ch.ObjId > 0 && targetIdSet.Contains(ch.ObjId)) ||
+                                    (!String.IsNullOrEmpty(ch.VarName) && !afterNames.Contains(ch.VarName))) {
+                                    dangling.Add(ChannelReceipt(dev, ch));
                                 }
                             }
                         }
@@ -672,6 +669,13 @@ namespace McgsInternalBridge {
                         // Channel-only delete: verify all variables untouched
                         var afterPtrs = ReadVariablePointers(dataMgr);
                         Require(afterPtrs.Count == varRecords.Count, "Channel-only delete unexpectedly altered variable count.");
+                        var survivors = survivingVarSnapshots.ToDictionary(rec => rec.Object);
+                        for (int i = 0; i < afterPtrs.Count; ++i) {
+                            VariableSnapshot before;
+                            Require(survivors.TryGetValue(afterPtrs[i], out before) && survivors.Remove(afterPtrs[i]),
+                                "Channel-only delete replaced a variable object.");
+                            VerifyVariableSurvivor(before, ReadVariableRecord(afterPtrs[i], i));
+                        }
                         result["survivor_ids_verified"] = true;
                         result["remaining_device_edges"] = 0;
                     }

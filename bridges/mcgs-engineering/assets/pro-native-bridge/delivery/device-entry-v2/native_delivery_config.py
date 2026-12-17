@@ -9,7 +9,6 @@ import re
 import stat
 import threading
 
-TRANSPORT_SHA256 = "298e62cf5798acc03d82af5dd5b5751703a1e65348e12a485780239c01fe3417"
 CLR_MAX_LENGTH = (1 << 31) - 1
 _FIELDS = {"schema", "task_root", "engineering_root", "runtime_root", "install_root", "transport_client_file", "transport_client_sha256"}
 _PORTABLE_FIELDS = {"portable_engine_contract", "portable_binding_file", "portable_binding_sha256"}
@@ -41,11 +40,19 @@ def _regular(path, maximum):
         # compare ctime only within the same API before/after the read.
         if _identity(opened)[:4] != _identity(info)[:4]:
             raise ValueError("Delivery input identity changed before opening")
-        data = stream.read(maximum + 1)
+        data = stream.read(opened.st_size + 1)
         final = os.fstat(stream.fileno())
     if _identity(final) != _identity(opened) or _identity(path.stat()) != _identity(info) or len(data) != info.st_size or len(data) > maximum:
         raise ValueError("Delivery input changed while reading")
     return data
+
+
+def shipped_transport_sha256():
+    # The local release is authoritative, never the writable runtime copy.
+    package = Path(__file__).resolve().parent.parent
+    if package.name == "delivery":
+        package = package.parent
+    return hashlib.sha256(_regular(package / "transport/bridge_client.py", CLR_MAX_LENGTH)).hexdigest()
 
 
 def _verify_file(path, maximum, expected_sha256):
@@ -159,7 +166,7 @@ def validate_mapping(data, configuration_file, configuration_sha256):
     path = _absolute(os.fspath(configuration_file))
     if not isinstance(configuration_sha256, str) or re.fullmatch("[a-f0-9]{64}", configuration_sha256) is None:
         raise ValueError("An exact configuration SHA256 is required")
-    if not isinstance(data, dict) or not _FIELDS.issubset(data) or not set(data).issubset(_FIELDS | _OPTIONAL_FIELDS) or type(data["schema"]) is not int or data["schema"] != 1:
+    if not isinstance(data, dict) or not _FIELDS.issubset(data) or type(data["schema"]) is not int or data["schema"] != 1:
         raise ValueError("Unknown delivery layout schema or fields")
     task, engineering, runtime, install = (_directory(data[key]) for key in ("task_root", "engineering_root", "runtime_root", "install_root"))
     if task == Path(task.anchor) or runtime == task or not runtime.is_relative_to(task):
@@ -169,9 +176,10 @@ def validate_mapping(data, configuration_file, configuration_sha256):
     transport = _absolute(data["transport_client_file"])
     if not (transport.is_relative_to(task) or transport.is_relative_to(engineering)):
         raise ValueError("Transport source is outside both declared roots")
-    if data["transport_client_sha256"] != TRANSPORT_SHA256:
+    transport_sha = shipped_transport_sha256()
+    if data["transport_client_sha256"] != transport_sha:
         raise ValueError("Verified at-most-once transport source differs")
-    _verify_file(transport, CLR_MAX_LENGTH, TRANSPORT_SHA256)
+    _verify_file(transport, CLR_MAX_LENGTH, transport_sha)
     editor = _selected_editor(data, install)
     binding, binding_sha = None, None
     if _PORTABLE_FIELDS.intersection(data):
@@ -183,7 +191,7 @@ def validate_mapping(data, configuration_file, configuration_sha256):
         if not binding.is_relative_to(engineering) or not isinstance(binding_sha, str) or re.fullmatch("[a-f0-9]{64}", binding_sha) is None:
             raise ValueError("Portable binding must declare actual SHA and an engineering-payload path")
         _verify_file(binding, CLR_MAX_LENGTH, binding_sha)
-    return DeliveryLayout(path, configuration_sha256, task, engineering, runtime, install, transport, TRANSPORT_SHA256, editor, binding, binding_sha)
+    return DeliveryLayout(path, configuration_sha256, task, engineering, runtime, install, transport, transport_sha, editor, binding, binding_sha)
 
 
 def configure(path, expected_sha256):

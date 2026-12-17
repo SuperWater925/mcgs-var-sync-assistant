@@ -26,7 +26,7 @@ namespace McgsInternalBridge.StuDeletion {
         private bool stopped;
 
         private static Scalar Copy(Scalar s) {
-            return new Scalar { Id=s.Id, Name=s.Name, Kind=s.Kind };
+            return new Scalar { Id=s.Id, Name=s.Name, Kind=s.Kind, IsSystem=s.IsSystem };
         }
 
         private static Channel Copy(Channel c, int index) {
@@ -51,23 +51,16 @@ namespace McgsInternalBridge.StuDeletion {
 
         private static Inventory WithoutChannels(Inventory before, Decision plan) {
             var removed=new HashSet<Channel>(plan.Selected);
-            var next=new Dictionary<string,int>(StringComparer.Ordinal);
-            var rows=new List<Channel>();
-            foreach(var c in before.Channels) {
-                if(removed.Contains(c)) continue;
-                if(c.Status) { rows.Add(Copy(c,c.Index)); continue; }
-                int n;
-                next.TryGetValue(c.Device,out n);
-                rows.Add(Copy(c,n));
-                next[c.Device]=n+1;
-            }
+            // Physical vector positions may compact. Channel indices are independent
+            // identifiers, and an unrelated device may use sparse indices.
+            var rows=before.Channels.Where(c=>!removed.Contains(c)).Select(c=>Copy(c,c.Index));
             return new Inventory { Vars=before.Vars.Select(Copy).ToArray(), Channels=rows.ToArray() };
         }
 
         private static Inventory WithoutScalars(Inventory middle, Decision plan) {
             var ids=new HashSet<uint>(plan.Scalars.Select(v=>v.Id));
             var names=new HashSet<string>(plan.Scalars.Select(v=>v.Name),StringComparer.OrdinalIgnoreCase);
-            if(middle.Channels.Any(c=>ids.Contains(c.Id) || names.Contains(c.Target)))
+            if(middle.Channels.Any(c=>c.Bound && (ids.Contains(c.Id) || names.Contains(c.Target))))
                 throw new InvalidOperationException("remaining_device_binding");
             return new Inventory {
                 Vars=middle.Vars.Where(v=>!ids.Contains(v.Id)).Select(Copy).ToArray(),
@@ -77,7 +70,7 @@ namespace McgsInternalBridge.StuDeletion {
 
         private static bool Known(Witness w, Inventory i) {
             return w!=null && w.AllConsumers && w.AllDevices && w.SameSession && w.SameProject &&
-                w.ExactEngine && w.AllGuards && w.Preimage && w.Fresh && w.DriverSynced &&
+                w.AllGuards && w.Preimage && w.Fresh && w.DriverSynced &&
                 w.Business!=null && w.DeviceEdges!=null && w.Editable!=null && Guard.RowsMatch(i,w.DeviceRows);
         }
 
@@ -88,7 +81,7 @@ namespace McgsInternalBridge.StuDeletion {
 
         private static bool SurvivorsConsistent(Inventory i, Witness prior, Witness latest) {
             if(!Known(latest,i) || Guard.InventoryError(i)!=null) return false;
-            var group=i.Channels.Where(c=>c.Target!="").ToLookup(c=>c.Id);
+            var group=i.Channels.Where(c=>c.Bound).ToLookup(c=>c.Id);
             var remaining=new HashSet<uint>(i.Vars.Select(v=>v.Id));
             if(latest.Business.Keys.Concat(latest.DeviceEdges.Keys).Any(id=>!remaining.Contains(id))) return false;
             foreach(var v in i.Vars) {
@@ -96,7 +89,8 @@ namespace McgsInternalBridge.StuDeletion {
                 if(!prior.Business.TryGetValue(v.Id,out oldConsumers) ||
                    !latest.Business.TryGetValue(v.Id,out consumers) || !SameEdges(oldConsumers,consumers) ||
                    !latest.DeviceEdges.TryGetValue(v.Id,out devices) ||
-                   !SameEdges(devices,group[v.Id].Select(c=>c.Device).Distinct().ToArray())) return false;
+                   devices==null || !new HashSet<string>(devices,StringComparer.OrdinalIgnoreCase)
+                       .SetEquals(group[v.Id].Select(c=>c.Device))) return false;
             }
             return true;
         }

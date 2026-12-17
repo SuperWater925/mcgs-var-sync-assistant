@@ -12,14 +12,18 @@ def _strings(items):
 def _count16(cur):
     count = cur.u16()
     if count == 0xffff:
-        raise CodecError("Extended MFC collection count is unverified for this Pro layout")
+        count = cur.u32()
+    if count > cur.remaining:
+        raise CodecError("MFC collection exceeds its enclosing archive")
     return count
 
 
+def encode_count(count):
+    return struct.pack("<HI", 0xffff, count) if count >= 0xffff else struct.pack("<H", count)
+
+
 def _array(items, encoder):
-    if len(items) >= 0xffff:
-        raise CodecError("Unverified extended MFC collection")
-    return struct.pack("<H", len(items)) + b"".join(encoder(i) for i in items)
+    return encode_count(len(items)) + b"".join(encoder(i) for i in items)
 
 
 @dataclass
@@ -33,7 +37,7 @@ class ProProcessing:
         methods = []
         for _ in range(_count16(cur)):
             start = cur.pos
-            read_class(cur, b"CDevDealMethodGCZH")
+            read_class(cur, None)
             token = cur.data[start:cur.pos]
             # Four pairs; first DWORD stores the bits of a float32.
             methods.append((token, struct.unpack("<8I", cur.read(32))))
@@ -116,7 +120,7 @@ def parse_leaf(data: bytes, offset: int, *, read_method_class=None):
             if tag != 0xffff:
                 raise CodecError("Processing class reference requires the enclosing MFC class map")
             schema, size = cur.u16(), cur.u16()
-            if schema or cur.read(size) != expected:
+            if not cur.read(size):
                 raise CodecError("Unexpected Pro processing class")
     name, key = cur.read_mfc_string(), cur.read_mfc_string()
     fields = struct.unpack("<3I", cur.read(12))

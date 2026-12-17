@@ -15,6 +15,7 @@ import tempfile
 import unittest
 import warnings
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -44,7 +45,7 @@ class PortableTurnkey(unittest.TestCase):
         self.enterContext(patch.object(self.cli, "processes", side_effect=AssertionError("real editor discovery")))
         self.enterContext(patch.dict(sys.modules))
         self.info = {"schema": self.helper.SCHEMA, "portable": True, "products": [],
-                     "release": self.helper._PORTABLE_RELEASE, "bridge_artifacts": "engine/bridge",
+                     "release": "portable-dev", "bridge_artifacts": "engine/bridge",
                      "business_engine": "engine/business/McgsEngineering.Portable.dll",
                      "business_engines": {"stu": "engine/business/stu/McgsStuBusinessEngine.dll"}}
 
@@ -61,7 +62,7 @@ class PortableTurnkey(unittest.TestCase):
         (self.skill / "scripts").mkdir()
         shutil.copyfile(SCRIPTS / "turnkey_delivery.py", self.skill / "scripts/turnkey_delivery.py")
         bridge = self.root / self.info["bridge_artifacts"]
-        h._BRIDGE_FILES = {name: self.write(bridge / name, name) for name in h._BRIDGE_FILES}
+        h._BRIDGE_FILES = {name: self.write(bridge / name, name) for name in ("client.exe", "bridge.dll", "hook.dll")}
         contract = "mcgs-portable-bridge/v6"
         identity = dict(zip(("client_file", "bridge_file", "hook_file"), h._BRIDGE_FILES), release=contract)
         self.write(bridge / "portable-bridge-manifest.json", {
@@ -72,9 +73,8 @@ class PortableTurnkey(unittest.TestCase):
                     "sources": [{"name": "Point.cs", "sha256": hashlib.sha256(b"class Point {}").hexdigest()}],
                     "owned_artifacts": [{"task_relative_file": "sample.json",
                                         "sha256": hashlib.sha256(b"{}").hexdigest()}]}
-        h._PRO_INPUTS = {k: (rel, self.write(self.pro_assets / rel, manifest if k == "source_manifest_sha256" else k))
-                         for k, (rel, _) in h._PRO_INPUTS.items()}
-        pins = {k: sha for k, (_, sha) in h._PRO_INPUTS.items()}
+        pins = {k: self.write(self.pro_assets / rel, manifest if k == "source_manifest_sha256" else k)
+                for k, rel in h._PRO_INPUTS.items()}
         pro = self.root / self.info["business_engine"]
         h._PRO_SHA = self.write(pro, "Pro")
         self.write(pro.with_name("portable-engine-manifest.json"), {
@@ -85,7 +85,6 @@ class PortableTurnkey(unittest.TestCase):
                    for path in ("assets/stu-native/src/build-engine.py", "assets/stu-native/profile/reference.json")]
         self.write(stu.with_name("stu-engine-manifest.json"), {
             "family": "stu", "file": stu.name, "sha256": h._STU_SHA, "sources": sources})
-        h._MANIFESTS = {name: h._sha(self.root / name) for name in h._MANIFESTS}
         h._STU_SOURCE = h.stu_engine_source_sha256(self.skill)
         self.write(self.skill / "turnkey-location.json", {
             "schema": 1, "bundle_root": "bundle", "release": self.info["release"], "source_contract": pins,
@@ -103,7 +102,7 @@ class PortableTurnkey(unittest.TestCase):
         with patch.object(self.cli, "online_target", return_value=(None, None, None, {"status": "mock"})) as target, \
              patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
             report = self.cli_result("verify", "--full")
-            self.assertEqual(report["files_verified"], 8)
+            self.assertEqual(report["files_verified"], sum(p.is_file() and p.name != "bundle.json" for p in self.root.rglob("*")))
             self.assertFalse(report["vendor_media_verified"])
             for family in ("stu", "pro"):
                 result = self.cli_result("fetch-bundle", "--family", family, "--no-download")
@@ -211,7 +210,7 @@ class PortableTurnkey(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         doctor._portable_pro_inputs(self.helper, self.skill)
                 else:
-                    self.assertEqual(self.cli_result("verify", "--full")["files_verified"], 8)
+                    self.assertEqual(self.cli_result("verify", "--full")["files_verified"], sum(p.is_file() and p.name != "bundle.json" for p in self.root.rglob("*")))
                     self.assertEqual(doctor._portable_pro_inputs(self.helper, self.skill)["profiles_verified"], 1)
             self.assertFalse((stage / "artifacts").exists())
             self.assertFalse((stage / "sources").exists())
@@ -243,6 +242,119 @@ class ProSourcePack(unittest.TestCase):
 
     def read(self):
         return self.support.verified_source_files(self.stage, self.manifest)
+
+    def make_public_pack(self):
+        raw = b'{"local_official_help":{"path":"publisher-only"},"v":1}'
+        self.data[self.profile] = b'{"local_official_help":{"path":""},"v":1}'
+        self.origin = self.support.digest(raw)
+        self.public = self.support.digest(self.data[self.profile])
+        self.manifest["owned_artifacts"][0]["sha256"] = self.origin
+        self.contract = self.stage / "source-and-dependency-manifest.json"
+        self.raw = self.support.encoded(self.manifest)
+        self.contract.write_bytes(self.raw)
+        self.index = self.stage / "pro-source-public.json"
+        self.mapping = dict(schema="mcgs-public-proof/v1", source_manifest_sha256=self.support.digest(self.raw),
+                            files=[dict(path=self.profile, origin_sha256=self.origin, sha256=self.public)])
+        self.index.write_bytes(self.support.encoded(self.mapping))
+        self.pack(self.data.items())
+
+    def test_public_pack_direct_turnkey_and_repeated_reads_keep_original_pins(self):
+        self.make_public_pack()
+        (self.stage / "turnkey_bundle.py").write_text("raise AssertionError('untrusted stage')", encoding="utf8")
+        before = {p: p.read_bytes() for p in self.stage.iterdir()}
+        with patch.dict(sys.modules, {"turnkey_bundle": None}):
+            self.assertEqual(self.read(), self.data)
+            self.assertEqual(self.read(), self.data)
+            self.assertEqual(load("turnkey_bundle")._verified_pro_pack(self.stage), set(self.data))
+        row = self.manifest["owned_artifacts"][0]
+        self.assertEqual(row["sha256"], self.public)
+        self.assertEqual(row["origin_sha256_aliases"], [self.origin])
+        aliases = self.support.reference_aliases(self.stage, self.manifest, {self.origin: row["task_relative_file"]})
+        self.assertEqual(aliases[self.origin], aliases[self.public])
+        self.assertEqual({p: p.read_bytes() for p in self.stage.iterdir()}, before)
+
+    def test_verified_engine_inputs_verify_original_before_applying_public_proofs(self):
+        self.make_public_pack()
+        # Only the managed metadata reader is simulated. Materialization's
+        # digest, manifest, archive and alias checks run on synthetic bytes.
+        module_path = Path(self.support.__file__).with_name("materialize.py")
+        spec = importlib.util.spec_from_file_location("test_pro_materialize", module_path)
+        materialize = importlib.util.module_from_spec(spec)
+        catalog = self.stage / "abi-adapter/catalogs/source-addresses.json"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_bytes(b"{}")
+        values = {"SourceManifestSha256": self.support.digest(self.raw),
+                  "SourceCatalogSha256": self.support.digest(catalog.read_bytes()), "EvidenceLayout": "flat-v1"}
+        managed = SimpleNamespace(
+            verify_scope_binding=lambda *_: {"runtime_scope_binding": self.support.CONTRACT},
+            ManagedImage=lambda _: SimpleNamespace(string_constant=lambda _, key, **kw: values[key]))
+        engine = b"synthetic"
+        with patch.dict(sys.modules, {"portable_support": self.support, "managed_pe": managed}):
+            spec.loader.exec_module(materialize)
+            materialize.ROOT = self.stage
+            args = (self.stage, engine, self.support.digest(engine))
+            raw, manifest, files, compact = materialize.verified_engine_inputs(*args)
+            self.assertEqual(raw, self.raw)
+            self.assertTrue(compact)
+            self.assertEqual(files, self.data)
+            self.assertEqual(self.read(), files)
+            self.assertEqual(manifest, self.manifest)
+            for field in ("SourceManifestSha256", "SourceCatalogSha256"):
+                with self.subTest(field=field), patch.dict(values, {field: "0"*64}), self.assertRaises(ValueError):
+                    materialize.verified_engine_inputs(*args)
+            with self.assertRaises(ValueError):
+                materialize.verified_engine_inputs(self.stage, b"changed", args[-1])
+
+    def test_public_pack_rejects_invalid_indexes_without_mutating_the_caller(self):
+        self.make_public_pack()
+        item = self.mapping["files"][0]
+        for invalid in ({"schema": "unknown"}, {"source_manifest_sha256": "0"*64},
+                        {"files": [item, item]}, {"files": [dict(item, path=self.code)]},
+                        {"files": [dict(item, origin_sha256="a"*64)]}, {"files": [dict(item, sha256="b"*64)]},
+                        {"files": None}, {"files": [{}]}):
+            with self.subTest(invalid=invalid):
+                self.index.write_bytes(self.support.encoded({**self.mapping, **invalid}))
+                with self.assertRaises(ValueError):
+                    self.read()
+                self.assertEqual(self.manifest, json.loads(self.raw))
+        self.index.unlink()
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_public_input_fingerprint_tracks_index_and_archive(self):
+        self.make_public_pack()
+        root = self.stage / "runtime"
+        for name in ("abi-adapter/catalogs/reference.json.gz", "abi-adapter/catalogs/source-addresses.json",
+                     "abi-adapter/catalogs/profile-field-modules.json", "portable-engine/materialize.py",
+                     "delivery/bind_common_delivery.v5.py", "delivery/delivery_file_support.py",
+                     "delivery/device-entry-v2/native_delivery_config.py"):
+            file = root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"inert")
+        with patch.object(self.support, "ROOT", root), patch.dict(sys.modules, {
+                "capstone": SimpleNamespace(__version__="synthetic")}):
+            original = self.support.preparation_input_sha256(self.stage)
+            for file in (self.index, self.archive):
+                with self.subTest(file=file.name):
+                    data = file.read_bytes()
+                    file.write_bytes(data + b" ")
+                    self.assertNotEqual(self.support.preparation_input_sha256(self.stage), original)
+                    file.write_bytes(data)
+                    self.assertEqual(self.support.preparation_input_sha256(self.stage), original)
+
+    def test_public_pack_checks_scrubbed_content_and_manifest_identity(self):
+        self.make_public_pack()
+        self.manifest["sources"][0]["sha256"] = "0"*64
+        with self.assertRaises(ValueError):
+            self.read()
+        self.manifest = json.loads(self.raw)
+        for data in (b"not-json", b"{}", b'{"local_official_help":{"path":"still-private"}}'):
+            self.mapping["files"][0]["sha256"] = self.support.digest(data)
+            self.index.write_bytes(self.support.encoded(self.mapping))
+            self.pack([(self.code, self.data[self.code]), (self.profile, data)])
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.read()
+            self.assertEqual(self.manifest, json.loads(self.raw))
 
     def test_zip_only_reads_long_names_without_creating_directories(self):
         self.pack(self.data.items())

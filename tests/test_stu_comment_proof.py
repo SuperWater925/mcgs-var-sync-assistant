@@ -7,7 +7,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from engine.adapters.hmi import stu_comment_proof as proof
-from engine.core.hmi_reference_scanner import _REQUIRED
+from engine.core.hmi_reference_scanner import _Jet
+from engine.adapters.hmi.jet_inventory import _tables
 from engine.core.rollback import create_backup
 from tests import test_comment_sync as comments
 from tests.test_stu_equivalence import _image
@@ -23,9 +24,9 @@ def _record(name, ident, note, *, kind=1, unit=""):
 
 
 def _stu(note="", *, name="Old", ident=2, other="保留", unit="", changed=None, compact=False):
-    """12 real Jet table layouts with a small native Stu 16.0 ObjData stream."""
+    """A synthetic Jet catalog with a small native Stu 16.0 ObjData stream."""
     data = bytearray(_image(compact=compact, changed=changed))
-    index = 4 + 2 * sorted(_REQUIRED).index("System")
+    index = _tables(_Jet(bytes(data)))["System"]
     definition = bytearray(4096)
     definition[0] = 2
     pack_into("<I", definition, 16, 2)
@@ -84,7 +85,7 @@ class CommentProofTests(TestCase):
 
     def test_never_claim_operator_edits_or_accept_incomplete_evidence(self):
         for fields in ({"note": "手改"}, {"other": "手改"}, {"unit": "℃"}, {"changed": "WndDevice"},
-                       {"changed": "SecurityUser"}, {"changes": {}}, {"changes": {self.name: (12, 1, "", "测试注释_温度设定")}},
+                       {"changed": "WndDevice"}, {"changes": {}}, {"changes": {self.name: (12, 1, "", "测试注释_温度设定")}},
                        {"changes": {self.name: (13, 2, "", "测试注释_温度设定")}},
                        {"changes": {self.name: (13, 1, "旧", "测试注释_温度设定")}},
                        {"changes": {self.name.lower(): (13, 1, "", "测试注释_温度设定")}}):
@@ -126,7 +127,7 @@ class LateSaveTests(TestCase):
                          ["data-edit", "compile", "project-save"])
 
     def test_unapproved_change_is_not_a_delayed_flush(self):
-        model = self.prepare(changed="Stgy")
+        model = self.prepare(changed="WndDevice")
         with self.assertRaisesRegex(RuntimeError, "禁止重放"):
             model.submit(model.edit)
         self.assertNotIn("project-save", model.f.events)

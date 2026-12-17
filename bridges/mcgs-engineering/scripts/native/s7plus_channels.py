@@ -1,4 +1,4 @@
-"""Read the S7Plus 8.1.0.27 inner driver map and shared host channel records.
+"""Read the S7Plus inner driver map and shared host channel records.
 
 The private wire layout is backed by the original reader/writer. The two map
 values are kept as key/value strings because the provided project samples have

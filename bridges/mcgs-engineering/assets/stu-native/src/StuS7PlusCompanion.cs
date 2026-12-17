@@ -31,11 +31,16 @@ internal sealed partial class StuS7PlusRoleBinding
     internal bool CompanionInitializedForRequest { get; private set; }
     internal int? CompanionActivationStatus { get; private set; }
 
+    private static readonly string[] CompanionExports = {
+        "AGL_Activate", "AGL_Symbolic_LoadTIAProjectSymbols", "AGL_Symbolic_LoadAGLinkSymbolsFromFile",
+        "AGL_Symbolic_SaveAGLinkSymbolsToFile", "AGL_Symbolic_FreeHandle"
+    };
+
     internal IDisposable EnsureCompanion()
     {
         Check(UiBase != IntPtr.Zero && ag != null, "S7Plus companion requires the live, verified driver image.");
-        string sibling = Path.Combine(Path.GetDirectoryName(path), "AGLink40.dll");
-        Check((File.GetAttributes(sibling) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0,
+        string sibling = companionPath;
+        Check(File.Exists(sibling),
             "S7Plus companion is not a regular driver-sibling file.");
 
         IntPtr existing;
@@ -87,11 +92,7 @@ internal sealed partial class StuS7PlusRoleBinding
     private void VerifyCompanionModule(IntPtr module, string sibling)
     {
         RequireModulePath(module, sibling);
-        foreach (string name in new[] {
-            "AGL_Activate", "AGL_Symbolic_LoadTIAProjectSymbols",
-            "AGL_Symbolic_LoadAGLinkSymbolsFromFile", "AGL_Symbolic_SaveAGLinkSymbolsToFile",
-            "AGL_Symbolic_FreeHandle",
-        })
+        foreach (string name in CompanionExports)
         {
             Export(ag, module, name);
             ag.VerifyLoaded(module, new Site { Rva = ag.ExportRva(name), Length = 12, Code = true });

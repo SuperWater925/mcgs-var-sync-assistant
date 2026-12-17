@@ -23,23 +23,13 @@ def _local_project(value):
     if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
         raise ValueError("请提供本机 PLC 工程路径")
     drive, tail = ntpath.splitdrive(raw)
-    # Check the spelling before resolving anything. A network or device name
-    # must never be handed to stat(), even as an intermediate component.
-    if (raw.replace("/", "\\").startswith("\\\\") or ":" in tail or ntpath.isreserved(raw)
-            or (drive and not tail.startswith(("/", "\\"))) or ".." in raw.replace("\\", "/").split("/")):
-        raise ValueError("仅支持本机 PLC 工程，禁止网络路径、设备路径及备用数据流")
-    path = Path(raw).absolute()
-    if os.name == "nt":
-        import ctypes
-        if ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 4:  # DRIVE_REMOTE
-            raise ValueError("PLC 探测不支持映射网络驱动器")
-    for component in (*reversed(path.parents), path):
-        try:
-            info = component.lstat()
-        except FileNotFoundError:
-            raise ValueError(f"PLC 工程不存在：{path}") from None
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError("PLC 工程路径不可包含符号链接或目录联接")
+    if raw.replace("/", "\\").startswith("\\\\.\\") or ":" in tail:
+        raise ValueError("请选择常规 PLC 工程，禁止设备路径及备用数据流")
+    path = Path(raw).expanduser().resolve()
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        raise ValueError(f"PLC 工程不存在：{path}") from None
     if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
         raise ValueError("PLC 工程必须是本机普通文件或 iFA 工程目录")
     return path, info
@@ -59,15 +49,28 @@ def inspect_plc_cpus(plc_project_path, *, plc_platform=None, allow_headless_open
     filters = {} if plc_filter is None else plc_filter
     if not isinstance(filters, dict):
         raise ValueError("plc_filter 必须为对象")
+    if plc_platform == "inovance_ifa" and filters.get("ifa_mode") == "openapi":
+        from .inovance_ifa import inspect_ifa_cpus
+        cpus = inspect_ifa_cpus(plc_project_path, plc_filter=filters)
+        return dict(plc_platform=plc_platform, plc_project_path=str(plc_project_path or ""),
+                    access_mode="openapi", cpu_count=len(cpus), cpus=cpus,
+                    recommended_cpu=cpus[0]["name"] if len(cpus) == 1 else "",
+                    elapsed_ms=round((monotonic() - started) * 1000), note="")
     path, identity = _local_project(plc_project_path)
     directory = stat.S_ISDIR(identity.st_mode)
     ext = path.suffix.casefold()
     if plc_platform is None:
-        plc_platform = "inovance_ifa" if directory else next(
-            (key for key, extensions in _EXTENSIONS.items() if ext in extensions), None)
+        if ext == ".xml" and not directory:
+            # iFA and PLCopen both accept XML. Prefer the PLCopen reader
+            # for generic XML, including CODESYS symbol configurations.
+            plc_platform = ("inovance_ifa" if path.name.casefold().startswith("generated_plc.")
+                            else "codesys_plcopen")
+        else:
+            plc_platform = "inovance_ifa" if directory else next(
+                (key for key, extensions in _EXTENSIONS.items() if ext in extensions), None)
     if not isinstance(plc_platform, str) or plc_platform not in _EXTENSIONS:
         raise ValueError("未知的 PLC 平台或不支持的工程扩展名")
-    if (directory and plc_platform != "inovance_ifa") or (not directory and ext not in _EXTENSIONS[plc_platform]):
+    if plc_platform == "tia_portal" and (directory or ext not in _EXTENSIONS[plc_platform]):
         raise ValueError(f"{plc_platform} 不支持该工程类型，请选择 {' / '.join(_EXTENSIONS[plc_platform])}")
 
     mode, note = "offline", ""

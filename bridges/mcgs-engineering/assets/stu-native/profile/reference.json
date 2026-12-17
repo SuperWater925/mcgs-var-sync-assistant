@@ -14053,6 +14053,7 @@
         "serial_device_name": 40,
         "serial_device_driver": 44,
         "serial_device_children": 68,
+        "pointer_array_data": 4,
         "serial_device_array_count": 8,
         "serial_device_binding_count": 96,
         "serial_device_port": 164,

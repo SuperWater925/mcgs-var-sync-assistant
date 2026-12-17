@@ -31,7 +31,7 @@ def report(var, **changes):
 
 class FlowPlannerTests(unittest.TestCase):
     def setUp(self):
-        self.b = BindingConfig(hmi_mode="offline_mcs")
+        self.b = BindingConfig(hmi_device="设备0", hmi_mode="offline_mcs", plc_cpu="PLC")
         self.tag = point("原点", db_bit_offset=32)
         self.ch = channel(self.tag)
         self.var = HmiVariableRecord("旧名", 10, 2, bound_channels=(self.ch.hmi_channel_path,))
@@ -128,7 +128,7 @@ class FlowPlannerTests(unittest.TestCase):
         self.assertTrue(all(i.execution_tier == "require_confirm" for i in blocked))
         self.assertEqual(blocked[0].cleanup_mode, "cascade_conflict")
 
-    def test_actual_business_hits_are_visible_and_auto_skip_every_edit(self):
+    def test_business_hits_block_removals_but_allow_identity_preserving_edits(self):
         for tags in ([], [point("新点", db_bit_offset=32)], [replace(self.tag, comment="新注释")],
                      [replace(self.tag, access="RO", external_writable=False)],
                      [replace(self.tag, external_accessible=False)],
@@ -137,9 +137,10 @@ class FlowPlannerTests(unittest.TestCase):
                 ref = report(self.var, external_references=["画面/输入框"])
                 plan, _ = plan_inventory(self.b, "r", [self.old], tags, [self.ch], [self.var], {"旧名": ref})
                 item, = plan.items
-                self.assertEqual(item.execution_tier, "require_confirm")
+                preserving = item.action.value in ("UPDATE_METADATA", "UPDATE_ACCESS")
+                self.assertEqual(item.execution_tier, "auto_apply" if preserving else "require_confirm")
                 self.assertEqual(item.hmi_references, ["画面/输入框"])
-                self.assertTrue(item.blocked_by_references)
+                self.assertEqual(item.blocked_by_references, not preserving)
 
     def test_manual_override_cannot_override_object_or_device_identity(self):
         ch = replace(self.ch, references=["策略/变量"])
@@ -156,12 +157,14 @@ class FlowPlannerTests(unittest.TestCase):
                 validate_cleanup_references(self.var, ch, hit | bad, linked_paths=paths, manual=True)
         for name in ("InputSTime", "InputETime", "InputUser1", "INPUTUSER2", "设备0_通讯状态"):
             var = HmiVariableRecord(name, 31, 2)
-            with self.subTest(name=name), self.assertRaises(ValueError):
+            with self.subTest(name=name):
                 validate_cleanup_references(var, None, report(var), manual=True)
+            with self.assertRaises(ValueError):
+                validate_cleanup_references(replace(var, is_system=True), None, report(var), manual=True)
 
     def test_incomplete_or_missing_evidence_and_explicit_alias_lock(self):
         self.assertTrue(business_scanned(report(self.var)))
-        for gaps in ([], ["SecurityUser:protected", "WndControl:decode"], ["SecurityGroup:missing"],
+        for gaps in ([], ["SecurityUser:protected", "WndControl:decode"], ["WndDevice:missing"],
                      ["未核验全部设备通道"], None):
             bad = report(self.var, uncovered_areas=gaps)
             self.assertFalse(business_scanned(bad))

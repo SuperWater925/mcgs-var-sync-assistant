@@ -56,7 +56,7 @@ class BindingConfig(JsonModel):
     plc_filter: dict = field(default_factory=dict)
     hmi_platform: str = "mcgs_stu"
     hmi_project_path: str = ""
-    hmi_device: str = "设备0"
+    hmi_device: str = ""
     sync_policy: Literal["option_a", "option_b"] = "option_a"
     s7plus_direction_policy: Literal["native", "tia"] = "native"
     auto_watch_enabled: bool = False
@@ -69,7 +69,8 @@ class BindingConfig(JsonModel):
     def __post_init__(self):
         if not self.binding_id:
             self.binding_id = new_id("bind")
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", self.binding_id):
+        if (not isinstance(self.binding_id, str) or not self.binding_id.strip(". ")
+                or re.search(r"[/\\:\x00-\x1f]", self.binding_id)):
             raise ValueError("无效的 binding_id")
         if self.sync_policy not in ("option_a", "option_b"):
             raise ValueError("无效的 sync_policy")
@@ -79,19 +80,23 @@ class BindingConfig(JsonModel):
             raise ValueError("plc_filter 必须为对象，auto_watch_enabled 必须为布尔值")
         if self.plc_platform not in PLC_PLATFORMS or self.hmi_platform not in HMI_PLATFORMS:
             raise ValueError("未知的 PLC 或 HMI 平台")
-        if self.hmi_mode not in HMI_MODES or not isinstance(self.hmi_options, dict):
+        if (not isinstance(self.hmi_mode, str) or not self.hmi_mode.strip()
+                or self.hmi_mode.strip().casefold() == "simulation" or not isinstance(self.hmi_options, dict)):
             raise ValueError("无效的 hmi_mode 或 hmi_options")
         for key, value in vars(self).items():
             if key not in ("plc_filter", "auto_watch_enabled", "hmi_options") and not isinstance(value, str):
                 raise ValueError(f"{key} 必须为字符串")
         if not self.plc_cpu.strip():
             self.plc_cpu = ""
-        # Keep the requested driver, including 'auto', for revalidation at execution time.
-        from engine.adapters.hmi.driver_registry import evaluate_driver_compatibility
-        compatibility = evaluate_driver_compatibility(
-            self.plc_platform, self.hmi_platform, hmi_driver=self.hmi_driver, hmi_mode=self.hmi_mode)
-        if not compatibility["compatible"]:
-            raise ValueError(compatibility["reason"])
+
+    @property
+    def cache_key(self):
+        """Keep long, reserved and case-distinct identifiers out of Windows paths."""
+        import hashlib
+        if (re.fullmatch(r"[a-z0-9_-]{1,96}", self.binding_id)
+                and not re.fullmatch(r"(con|nul|aux|prn|com[0-9]|lpt[0-9])", self.binding_id)):
+            return self.binding_id
+        return "id." + hashlib.sha256(self.binding_id.encode("utf-8")).hexdigest()
 
 
 @dataclass

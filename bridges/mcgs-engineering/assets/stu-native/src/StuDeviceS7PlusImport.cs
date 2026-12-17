@@ -5,35 +5,41 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace McgsInternalBridge {
     public static partial class EngineEntry {
         private const string S7PlusPlanAction = "device-s7plus-plan";
         private const string S7PlusImportAction = "device-s7plus-import";
-        private const string S7PlusDriverName = "Siemens_S7plus_1200_1500_Tag.ui";
         private const string S7PlusWrapperRtti = ".?AV?$interface_wraper@VSiemensS7PlusDeviceCtrl@SiemensS7Plus@@@@";
         private const string S7PlusControllerRtti = ".?AVSiemensS7PlusDeviceCtrl@SiemensS7Plus@@";
 
         private sealed partial class StuDocument {
             private sealed class S7PlusRequest {
-                internal string Device, ProjectFile, CacheFile, CacheOut;
+                internal string ProjectFile, CacheFile, CacheOut, Cpu, VarPrefix;
+                internal DeviceSelector Target;
+                internal bool EmptySelection, AllowDirty, Reuse, Compile;
+                internal StatusSlots Status = new StatusSlots();
+                internal Dictionary<string, string> Aliases = new Dictionary<string, string>(StuNameComparer.Instance);
                 internal bool All, IncludeUdts, SkipExisting, CreateVariables, Bind, Save;
                 internal int Batch;
                 internal readonly List<string> Prefixes = new List<string>();
-                internal readonly Dictionary<string, string> Tags = new Dictionary<string, string>(StringComparer.Ordinal);
-                internal readonly Dictionary<string, int> Directions = new Dictionary<string, int>(StringComparer.Ordinal);
+                internal readonly Dictionary<string, string> Tags = new Dictionary<string, string>(StuNameComparer.Instance);
+                internal readonly Dictionary<string, int> Directions = new Dictionary<string, int>(StuNameComparer.Instance);
             }
 
             private sealed class S7PlusPlan {
                 internal int TagsCount, BlocksCount, UdtsSkipped, EmptySkipped, Preserved, Retained, Add, Create;
                 internal readonly List<object> Conflicts = new List<object>(), Unsupported = new List<object>();
                 internal readonly List<S7PlusItem> Items = new List<S7PlusItem>();
+                internal readonly List<object> Warnings = new List<object>();
                 internal bool CanApply { get { return Conflicts.Count == 0 && Unsupported.Count == 0; } }
             }
 
             private sealed class S7PlusItem {
                 internal StuS7PlusNative.Channel Leaf;
                 internal string Variable;
+                internal ChannelRecord Previous;
                 internal int Direction;
                 internal bool Existing, CompletePlaceholder, Create, Link;
             }
@@ -57,8 +63,10 @@ namespace McgsInternalBridge {
                     if (write) result["batch_size"] = request.Batch;
                     VerifyFeature(Abi, action);
                     IntPtr deviceManager = DeviceManager(), document = DeviceDocument(deviceManager);
-                    var target = FindS7PlusDevice(document, request.Device);
-                    result["device"] = target.Name;
+                    var devices = EnumerateDevices(document, true);
+                    var target = FindS7PlusDevice(devices, request.Target);
+                    request.Status = StatusSlots.Collect(devices);
+                    WriteDeviceIdentity(result, target);
                     result["driver_path"] = target.UiPath;
                     result["channels_before_count"] = target.Channels.Count;
                     result["operation_phase"] = "locate_driver";
@@ -69,7 +77,7 @@ namespace McgsInternalBridge {
                         return;
                     }
                     IntPtr dataManager = DataManager();
-                    var variables = BuildVariableLookup(dataManager);
+                    var variables = BuildVariableLookup(dataManager, request.Status);
                     result["operation_phase"] = "initialize_vendor_companion";
                     result["vendor_companion_initialization_required"] = roles.AgLinkBase == IntPtr.Zero;
                     using (roles.EnsureCompanion()) {
@@ -81,11 +89,27 @@ namespace McgsInternalBridge {
                             byte[] cache = source.Read();
                             result["tia_project_alias_used"] = source.AliasUsed;
                             result["cache_sha256"] = S7PlusSource.Sha256(cache);
-                            var detached = StuS7PlusNative.Build(roles, cache, source.StageDirectory, 0);
+                            Dictionary<string, string> savedRoots = null;
+                            string persistedKey = null;
+                            if (!request.EmptySelection) {
+                                try {
+                                    persistedKey = ReadS7PlusLiveProjectKey(target, roles, out savedRoots);
+                                } catch (InvalidOperationException error) {
+                                    if (write) throw;
+                                    result["apply_unavailable_reason"] = error.Message;
+                                } catch (InvalidDataException error) {
+                                    if (write) throw;
+                                    result["apply_unavailable_reason"] = error.Message;
+                                }
+                            }
+                            result["persisted_project_key"] = persistedKey;
+                            var detached = StuS7PlusNative.Build(roles, cache, source.StageDirectory, 0,
+                                request.Aliases, request.Cpu, savedRoots, !request.EmptySelection);
+                            request.Aliases = detached.RootAliases;
                             result["aglink_loaded"] = true;
                             result["aglink_status"] = 0;
                             Require(detached.InnerBytes != null && detached.InnerBytes.Length > 0 &&
-                                detached.Channels != null && detached.Channels.Count > 0, "S7Plus native tree returned no symbols.");
+                                detached.Channels != null, "S7Plus native tree could not be decoded.");
                             result["native_parser_records"] = detached.NativeParserRecords;
                             if (request.CacheOut != null) {
                                 S7PlusSource.SaveNew(request.CacheOut, cache);
@@ -104,22 +128,22 @@ namespace McgsInternalBridge {
                                 }
                                 return;
                             }
+                            string projectKey = SelectS7PlusProjectKey(request, plan, persistedKey);
+                            result["live_project_key"] = projectKey;
                             if (plan.Items.Count == 0) {
-                                result["status"] = "no_selected_channels";
-                                result["apply_unavailable_reason"] = "No eligible S7Plus channels matched the request.";
-                                if (write) {
-                                    result["ok"] = false;
-                                    result["error"] = result["apply_unavailable_reason"];
-                                }
+                                CompleteEmptyS7Plus(result, target.Channels, write);
                                 return;
                             }
 
                             result["operation_phase"] = "prepare_publication";
                             S7PlusPublishLease lease;
                             try {
-                                CheckS7PlusProjectKey(target, roles, detached.RootAliases, result);
+                                // A detached catalog is useful even if the live owner cannot be attested.
+                                Require(persistedKey != null, Convert.ToString(GetS7PlusOption(result, "apply_unavailable_reason")));
+                                Require(!String.IsNullOrEmpty(projectKey),
+                                    "Select one S7Plus PLC to initialize the device project key.");
                                 lease = PrepareS7PlusPublication(target, roles, detached.InnerBytes, cache,
-                                    Path.Combine(runtimeRoot, "s7plus-publish"), result);
+                                    Path.Combine(runtimeRoot, "s7plus-publish"), result, persistedKey, projectKey);
                             } catch (InvalidOperationException error) {
                                 if (write) throw;
                                 result["status"] = "planned";
@@ -134,7 +158,7 @@ namespace McgsInternalBridge {
                                     result["operation_phase"] = "complete";
                                     return;
                                 }
-                                S7PlusCheckWriteRoles(target, deviceManager, document, dataManager, request.Save);
+                                S7PlusCheckWriteRoles(target, deviceManager, document, dataManager, request.Save, request.AllowDirty);
                                 context.RequireProject();
                                 S7PlusExecute(lease, target, deviceManager, dataManager, request, plan, variables, result);
                             }
@@ -144,6 +168,10 @@ namespace McgsInternalBridge {
                     result["aglink_status"] = String.Format(CultureInfo.InvariantCulture, "0x{0:X8}", unchecked((uint)error.NativeStatus));
                     FailS7PlusAction(result, error);
                 } catch (InvalidOperationException error) {
+                    FailS7PlusAction(result, error);
+                } catch (InvalidDataException error) {
+                    FailS7PlusAction(result, error);
+                } catch (OverflowException error) {
                     FailS7PlusAction(result, error);
                 } catch (IOException error) {
                     FailS7PlusAction(result, error);
@@ -161,42 +189,61 @@ namespace McgsInternalBridge {
                     Object.Equals(result["write_attempted"], true) ? "write_failed" : "preflight_rejected";
             }
 
-            private DeviceRecord FindS7PlusDevice(IntPtr document, string name) {
+            internal static bool MatchesS7PlusDriver(string path) {
+                return !String.IsNullOrEmpty(path) &&
+                    Regex.IsMatch(Path.GetFileName(path), @"s7[ _.-]*(?:plus|\+).*\.ui\z",
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            }
+
+            private static DeviceRecord FindS7PlusDevice(IEnumerable<DeviceRecord> devices, DeviceSelector selector) {
                 DeviceRecord target = null;
-                foreach (var row in EnumerateDevices(document, true)) {
-                    if (!String.Equals(row.Name, name, StringComparison.Ordinal)) continue;
-                    Require(target == null, "Multiple Stu devices matched name: " + name);
+                foreach (var row in devices) {
+                    if (!row.IsTagDevice || !MatchesS7PlusDriver(row.UiPath) || !selector.Matches(row)) continue;
+                    Require(target == null, "Multiple S7Plus devices match. Specify a unique parent/device path.");
                     target = row;
                 }
-                Require(target != null && target.IsTagDevice && target.HelperPointer != IntPtr.Zero &&
-                    target.DataTagPointer != IntPtr.Zero, "S7Plus CDeviceDllTag device is unavailable: " + name);
-                Require(String.Equals(Path.GetFileName(target.UiPath), S7PlusDriverName, StringComparison.OrdinalIgnoreCase),
-                    "The selected device uses another driver.");
+                Require(target != null && target.HelperPointer != IntPtr.Zero &&
+                    target.DataTagPointer != IntPtr.Zero, "S7Plus CDeviceDllTag device is unavailable: " + selector.Device);
                 Require(target.WrapperPointer != IntPtr.Zero && target.UiModuleHandle != IntPtr.Zero,
                     "S7Plus driver must already be loaded by the current Stu device.");
                 return target;
             }
 
-            private void CheckS7PlusProjectKey(DeviceRecord target, StuS7PlusRoleBinding roles,
-                Dictionary<string, string> candidate, Dictionary<string, object> result) {
-                Require(candidate != null && candidate.Count == 1, "S7Plus publication requires an unambiguous source PLC project.");
-                string existing = ReadS7PlusLiveProjectKey(target, roles);
-                Require(!String.IsNullOrEmpty(existing), "S7Plus live device has no verified project key.");
-                result["live_project_key"] = existing;
-                Require(candidate.ContainsKey(existing),
-                    "S7Plus source PLC project key does not match the device's persisted project key: " + existing);
+            private static string SelectS7PlusProjectKey(S7PlusRequest options, S7PlusPlan plan, string existing) {
+                string cpu = S7PlusTypeTree.SelectKey(options.Aliases.Keys, options.Cpu);
+                if (cpu != null) return cpu;
+                string prior = S7PlusTypeTree.SelectKey(options.Aliases.Keys, existing);
+                var roots = new HashSet<string>(StuNameComparer.Instance);
+                foreach (var item in plan.Items) {
+                    string key = S7PlusTypeTree.ProjectForPath(options.Aliases, item.Leaf.Path);
+                    if (key != null) roots.Add(key);
+                }
+                if (roots.Count == 1) foreach (string key in roots) return key;
+                if (prior != null) return prior;
+                if (options.Aliases.Count == 1) foreach (string key in options.Aliases.Keys) return key;
+                return null;
+            }
+
+            private static void CompleteEmptyS7Plus(Dictionary<string, object> result, List<ChannelRecord> current, bool write) {
+                result["selected_count"] = 0;
+                result["operation_phase"] = "complete";
+                result["apply_available"] = true;
+                result["read_only"] = true;
+                result["status"] = write ? "no_changes" : "planned";
+                result["channels_after_count"] = current.Count;
+                result["write_attempted"] = result["tree_published"] = result["saved"] = false;
+                result["bound_channels_after_count"] = current.FindAll(c => !String.IsNullOrEmpty(c.VarName)).Count;
+                result["no_changes"] = true;
             }
 
             private static S7PlusRequest ReadS7PlusRequest(object raw, bool write) {
                 var options = raw == null ? new Dictionary<string, object>() : StuNativeProfile.Map(raw);
-                foreach (var key in options.Keys) {
-                    Require(key == "device" || key == "project_file" || key == "cache_file" || key == "cache_out" ||
-                        key == "import_all" || key == "include_udts" || key == "path_prefixes" || key == "tags" ||
-                        key == "skip_existing_channels" || key == "auto_create_variables" || key == "bind_variables" ||
-                        (write && (key == "batch_size" || key == "save")), "Unknown S7Plus option: " + key);
-                }
                 var request = new S7PlusRequest {
-                    Device = S7PlusText(options, "device", 256, false) ?? "设备0",
+                    Target = DeviceSelector.Read(options),
+                    Cpu = S7PlusText(options, "cpu", 32767, false),
+                    VarPrefix = Object.Equals(GetS7PlusOption(options, "var_prefix"), "") ? "" : S7PlusText(options, "var_prefix", 32767, false),
+                    AllowDirty = ReadBoolOption(options, "allow_dirty", false),
+                    Reuse = ReadBoolOption(options, "reuse_existing_obj", false),
                     ProjectFile = S7PlusPath(options, "project_file"),
                     CacheFile = S7PlusPath(options, "cache_file"),
                     CacheOut = S7PlusPath(options, "cache_out"),
@@ -208,14 +255,22 @@ namespace McgsInternalBridge {
                     Save = ReadBoolOption(options, "save", false),
                     Batch = options.ContainsKey("batch_size") ? StuNativeProfile.Number(options["batch_size"]) : 2000
                 };
-                Require(request.Batch >= 1 && request.Batch <= 4500, "S7Plus batch_size must be in 1..4500.");
+                request.Compile = ReadBoolOption(options, "compile", request.Save);
+                if (options.ContainsKey("root_aliases"))
+                    foreach (var pair in StuNativeProfile.Map(options["root_aliases"])) {
+                        var alias = pair.Value as string;
+                        Require(!String.IsNullOrWhiteSpace(pair.Key) && !String.IsNullOrWhiteSpace(alias) &&
+                            !request.Aliases.ContainsKey(pair.Key), "Invalid or duplicate S7Plus root mapping.");
+                        request.Aliases.Add(pair.Key, alias);
+                    }
+                Require(request.Batch > 0, "S7Plus batch_size must be positive.");
                 Require(request.ProjectFile == null || request.CacheFile == null, "Choose project_file or cache_file.");
                 bool hasSource = request.ProjectFile != null || request.CacheFile != null;
                 Require(hasSource || (!write && request.CacheOut == null && !options.ContainsKey("tags") &&
                     !options.ContainsKey("path_prefixes")), "S7Plus selection, import and cache_out require a symbol source.");
                 if (request.ProjectFile != null)
                     Require(S7PlusSource.IsProjectFile(request.ProjectFile) && File.Exists(request.ProjectFile),
-                        "project_file must be an existing .apNN file. Restore TIA archives before import.");
+                        "project_file must be an existing TIA project, archive or local session.");
                 if (request.CacheFile != null) {
                     S7PlusCachePath(request.CacheFile);
                     Require(File.Exists(request.CacheFile), "S7Plus cache_file was not found.");
@@ -226,43 +281,46 @@ namespace McgsInternalBridge {
                         "cache_out must be a new .aglink file in an existing directory.");
                 }
                 if (options.ContainsKey("path_prefixes")) {
-                    var seen = new HashSet<string>(StringComparer.Ordinal);
+                    var seen = new HashSet<string>(StuNameComparer.Instance);
                     foreach (object rawPrefix in S7PlusList(options["path_prefixes"], "path_prefixes")) {
                         var prefix = rawPrefix as string;
                         Require(!String.IsNullOrWhiteSpace(prefix) && prefix.Length <= 32767 &&
                             prefix.IndexOfAny(new[] { '\0', '\r', '\n' }) < 0, "S7Plus prefix is invalid.");
                         prefix = prefix.TrimEnd('.');
-                        Require(prefix.Length > 0 && seen.Add(prefix), "Repeated or empty S7Plus prefix: " + prefix);
-                        request.Prefixes.Add(prefix);
+                        Require(prefix.Length > 0, "Empty S7Plus prefix.");
+                        if (seen.Add(prefix)) request.Prefixes.Add(prefix);
                     }
                 }
                 if (options.ContainsKey("tags")) {
                     foreach (object rawTag in S7PlusList(options["tags"], "tags")) {
                         var tag = StuNativeProfile.Map(rawTag);
-                        foreach (string key in tag.Keys)
-                            Require(key == "tag" || key == "var_name" || key == "rw_dir",
-                                "S7Plus tag selectors accept tag, optional var_name and optional rw_dir.");
                         string path = S7PlusText(tag, "tag", 32767, true);
                         string variable = S7PlusText(tag, "var_name", 256, false);
-                        Require(request.Bind || variable == null, "var_name requires bind_variables.");
+                        Require(variable == null || (request.Bind && ValidStuName(variable)), "Invalid S7Plus user binding.");
                         Require(!request.Tags.ContainsKey(path), "Repeated S7Plus tag selector: " + path);
                         request.Tags.Add(path, variable);
                         object direction;
                         if (tag.TryGetValue("rw_dir", out direction)) {
-                            Require(direction is int && ((int)direction == 0 || (int)direction == 2),
-                                "S7Plus rw_dir must be 0 (read) or 2 (read/write).");
+                            Require(direction is int && (int)direction >= 0 && (int)direction <= 2,
+                                "S7Plus rw_dir must be 0 (read), 1 (write) or 2 (read/write).");
                             request.Directions.Add(path, (int)direction);
                         }
                     }
                 }
-                Require(!hasSource || request.All || request.Prefixes.Count != 0 || request.Tags.Count != 0,
+                request.EmptySelection = options.ContainsKey("tags") && request.Tags.Count == 0 && request.Prefixes.Count == 0;
+                Require(!hasSource || request.All || request.EmptySelection || request.Prefixes.Count != 0 || request.Tags.Count != 0,
                     "import_all=false requires path_prefixes or tags.");
                 return request;
             }
 
+            private static object GetS7PlusOption(Dictionary<string, object> options, string key) {
+                object value;
+                return options.TryGetValue(key, out value) ? value : null;
+            }
+
             private static IList S7PlusList(object raw, string field) {
                 var list = raw as IList;
-                Require(list != null && list.Count <= MaxCatalogEntries, "S7Plus " + field + " must be an array.");
+                Require(list != null, "S7Plus " + field + " must be an array.");
                 return list;
             }
 
@@ -290,8 +348,13 @@ namespace McgsInternalBridge {
 
             private static bool S7PlusBelow(string path, string prefix) {
                 return path.Length > prefix.Length && path[prefix.Length] == '.' &&
-                    path.StartsWith(prefix, StringComparison.Ordinal);
+                    path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
             }
+
+            private static readonly HashSet<string> S7PlusKeywords = new HashSet<string>((
+                "if then else elseif endif for to step next while wend endwhile do loop true false and or not xor " +
+                "select case endselect sub endsub function endfunction return mod dim const break continue end"
+                ).Split(' '), StringComparer.OrdinalIgnoreCase);
 
             private static string S7PlusSanitizeAlias(string value) {
                 var text = new StringBuilder(value.Length + 1);
@@ -300,41 +363,67 @@ namespace McgsInternalBridge {
                     bool letter = category == UnicodeCategory.UppercaseLetter || category == UnicodeCategory.LowercaseLetter ||
                         category == UnicodeCategory.TitlecaseLetter || category == UnicodeCategory.ModifierLetter ||
                         category == UnicodeCategory.OtherLetter || category == UnicodeCategory.LetterNumber;
-                    bool digit = category == UnicodeCategory.DecimalDigitNumber;
+                    bool digit = category == UnicodeCategory.DecimalDigitNumber || category == UnicodeCategory.OtherNumber;
                     bool pair = Char.IsHighSurrogate(value[i]) && i + 1 < value.Length && Char.IsLowSurrogate(value[i + 1]);
-                    if (text.Length == 0 && digit) text.Append('_');
+                    if (text.Length == 0 && digit) text.Append("PLC_");
                     if (letter || digit) {
                         text.Append(value[i]);
                         if (pair) text.Append(value[i + 1]);
                     } else text.Append('_');
                     if (pair) i++;
                 }
-                return text.ToString();
+                string stem = text.ToString();
+                if (stem.Trim('_').Length == 0) return "PLC_Tag";
+                return S7PlusKeywords.Contains(stem) ? "PLC_" + stem : stem;
+            }
+
+            private static string S7PlusGeneratedAlias(S7PlusRequest options, StuS7PlusNative.Channel leaf,
+                Dictionary<string, VariableRecord> occupied, HashSet<string> reserved) {
+                string stem = S7PlusSanitizeAlias(options.VarPrefix + (String.IsNullOrEmpty(leaf.Alias) ? leaf.Path : leaf.Alias));
+                if (ValidStuName(stem) && !options.Status.Protects(stem) &&
+                    (options.Reuse || !occupied.ContainsKey(stem)) && !reserved.Contains(stem)) return stem;
+                for (int attempt = 0; ; attempt++) {
+                    string suffix = "_" + S7PlusSource.Sha256(Encoding.UTF8.GetBytes(leaf.Path + "\0" +
+                        attempt.ToString(CultureInfo.InvariantCulture))).Substring(0, 10);
+                    int length = Math.Min(stem.Length, 256 - suffix.Length);
+                    if (Char.IsHighSurrogate(stem[length - 1])) length--;
+                    string candidate = stem.Substring(0, length) + suffix;
+                    if (!occupied.ContainsKey(candidate) && !reserved.Contains(candidate) && !options.Status.Protects(candidate))
+                        return candidate;
+                }
+            }
+
+            private static bool S7PlusAccess(int native, int requested) {
+                return requested >= 0 && requested <= 2 && (native == requested || native == 2);
+            }
+
+            private static string S7PlusSection(string path, string alias) {
+                if (alias != null) return path.Substring(alias.Length + 1);
+                // Also support a leaf catalog supplied without a tree by a managed caller.
+                var match = Regex.Match(path, @"(?:^|\.)(Tags|Blocks|UDTs)\.", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                return match.Success ? path.Substring(match.Groups[1].Index) : path;
             }
 
             private static S7PlusPlan BuildS7PlusPlan(S7PlusRequest options, IList<StuS7PlusNative.Channel> leaves,
                 List<ChannelRecord> current, Dictionary<string, VariableRecord> variableRecords) {
                 var plan = new S7PlusPlan();
-                var all = new Dictionary<string, StuS7PlusNative.Channel>(StringComparer.Ordinal);
-                var existing = new Dictionary<string, ChannelRecord>(StringComparer.Ordinal);
-                var occupied = new Dictionary<string, VariableRecord>(StringComparer.Ordinal);
-                var owners = new Dictionary<string, string>(StringComparer.Ordinal);
+                plan.Retained = current.Count;
+                if (options.EmptySelection) return plan;
+                var comparer = StuNameComparer.Instance;
+                var all = new Dictionary<string, StuS7PlusNative.Channel>(comparer);
+                var existing = IndexS7PlusChannels(current);
+                options.Status.Add(current);
+                var occupied = new Dictionary<string, VariableRecord>(comparer);
                 foreach (var variable in variableRecords.Values) {
-                    string key = StuS7PlusCaseFold.Fold(variable.Name);
-                    if (!occupied.ContainsKey(key)) occupied.Add(key, variable);
-                    else plan.Conflicts.Add(S7PlusProblem("", variable.Name, "existing_casefold_collision"));
+                    VariableRecord duplicate;
+                    if (occupied.TryGetValue(variable.Name, out duplicate)) duplicate.Ambiguous = true;
+                    else occupied.Add(variable.Name, variable);
                 }
-                foreach (var row in current) {
-                    if (String.IsNullOrEmpty(row.TagName) || existing.ContainsKey(row.TagName)) {
-                        plan.Conflicts.Add(S7PlusProblem(row.TagName, row.VarName, "ambiguous_current_channel"));
-                        continue;
-                    }
-                    existing.Add(row.TagName, row);
-                    if (!String.IsNullOrEmpty(row.VarName)) {
-                        string key = StuS7PlusCaseFold.Fold(row.VarName);
-                        if (!owners.ContainsKey(key)) owners.Add(key, row.TagName);
-                    }
-                }
+                var reserved = new HashSet<string>(comparer);
+                foreach (var alias in options.Tags.Values) if (alias != null) reserved.Add(alias);
+                var matched = new HashSet<string>(comparer);
+                string selected = S7PlusTypeTree.SelectKey(options.Aliases.Keys, options.Cpu);
+                Require(String.IsNullOrEmpty(options.Cpu) || selected != null, "Selected PLC is absent.");
 
                 foreach (var leaf in leaves) {
                     if (leaf == null || String.IsNullOrEmpty(leaf.Path)) {
@@ -346,20 +435,22 @@ namespace McgsInternalBridge {
                         continue;
                     }
                     all.Add(leaf.Path, leaf);
-                    bool isTag = S7PlusBelow(leaf.Path, "PLC.Tags");
-                    bool isBlock = S7PlusBelow(leaf.Path, "PLC.Blocks");
-                    bool isUdt = S7PlusBelow(leaf.Path, "PLC.UDTs");
-                    if (isTag) plan.TagsCount++;
-                    if (isBlock) plan.BlocksCount++;
-                    if (isUdt && !options.IncludeUdts) plan.UdtsSkipped++;
-                    bool allowed = isTag || isBlock || (isUdt && options.IncludeUdts);
-                    if (!allowed) continue;
+                    string root = S7PlusTypeTree.ProjectForPath(options.Aliases, leaf.Path);
+                    if (selected != null && !comparer.Equals(root, selected)) continue;
+                    string section = S7PlusSection(leaf.Path, root == null ? null : options.Aliases[root]);
+                    if (S7PlusBelow(section, "Tags")) plan.TagsCount++;
+                    if (S7PlusBelow(section, "Blocks")) plan.BlocksCount++;
+                    if (S7PlusBelow(section, "UDTs") && !options.IncludeUdts) {
+                        plan.UdtsSkipped++;
+                        continue;
+                    }
                     string requestedVar;
                     bool named = options.Tags.TryGetValue(leaf.Path, out requestedVar);
                     if (!named && !S7PlusPrefixSelected(options.Prefixes, leaf.Path) &&
                         !(options.All && options.Prefixes.Count == 0 && options.Tags.Count == 0)) continue;
-                    if (leaf.NativeType < 1 || leaf.NativeType > 3) {
-                        plan.Unsupported.Add(new Dictionary<string, object> {
+                    matched.Add(leaf.Path);
+                    if (leaf.NativeType < 1 || leaf.NativeType > 3 || leaf.DataType < 0 || !S7PlusAccess(leaf.RwDir, leaf.RwDir)) {
+                        (named ? plan.Unsupported : plan.Warnings).Add(new Dictionary<string, object> {
                             {"tag", leaf.Path}, {"var_name", leaf.Alias}, {"reason", "unsupported_native_type"},
                             {"native_type", leaf.NativeType}, {"data_type", leaf.DataType}, {"rw_dir", leaf.RwDir}
                         });
@@ -367,30 +458,29 @@ namespace McgsInternalBridge {
                     }
                     ChannelRecord previous;
                     existing.TryGetValue(leaf.Path, out previous);
-                    PlanS7PlusChannel(options, plan, occupied, owners, leaf, previous, requestedVar);
+                    PlanS7PlusChannel(options, plan, occupied, reserved, leaf, previous, requestedVar);
                 }
                 foreach (string path in options.Tags.Keys) {
                     if (!all.ContainsKey(path)) plan.Conflicts.Add(S7PlusProblem(path, null, "tag_not_found"));
-                    else if (!(S7PlusBelow(path, "PLC.Tags") || S7PlusBelow(path, "PLC.Blocks") ||
-                        (options.IncludeUdts && S7PlusBelow(path, "PLC.UDTs"))))
+                    else if (!matched.Contains(path))
                         plan.Conflicts.Add(S7PlusProblem(path, null, "tag_excluded"));
                 }
+                if (plan.Items.Count == 0) return plan;
                 foreach (var row in existing.Values) {
                     StuS7PlusNative.Channel leaf;
                     if (!all.TryGetValue(row.TagName, out leaf))
                         plan.Conflicts.Add(S7PlusProblem(row.TagName, row.VarName, "new_tree_would_orphan_channel"));
                     else if (!CanCompleteS7PlusPlaceholder(options, row, leaf) &&
-                        (!S7PlusCompatible(row, leaf, row.RwDir) ||
-                        (row.RwDir != leaf.RwDir && !(row.RwDir == 0 && leaf.RwDir == 2))))
+                        (row.VarType != leaf.NativeType || row.DataType != leaf.DataType ||
+                         !S7PlusAccess(leaf.RwDir, row.RwDir)))
                         plan.Conflicts.Add(S7PlusProblem(row.TagName, row.VarName, "existing_channel_type_mismatch"));
                 }
-                plan.Retained = existing.Count;
                 return plan;
             }
 
             private static bool S7PlusPrefixSelected(List<string> prefixes, string path) {
                 foreach (var prefix in prefixes)
-                    if (String.Equals(path, prefix, StringComparison.Ordinal) || S7PlusBelow(path, prefix)) return true;
+                    if (String.Equals(path, prefix, StringComparison.OrdinalIgnoreCase) || S7PlusBelow(path, prefix)) return true;
                 return false;
             }
 
@@ -418,7 +508,7 @@ namespace McgsInternalBridge {
             }
 
             private static void PlanS7PlusChannel(S7PlusRequest options, S7PlusPlan plan,
-                Dictionary<string, VariableRecord> occupied, Dictionary<string, string> owners,
+                Dictionary<string, VariableRecord> occupied, HashSet<string> reserved,
                 StuS7PlusNative.Channel leaf, ChannelRecord previous, string explicitName) {
                 string old = previous == null ? String.Empty : previous.VarName ?? String.Empty;
                 bool completePlaceholder = CanCompleteS7PlusPlaceholder(options, previous, leaf);
@@ -426,39 +516,36 @@ namespace McgsInternalBridge {
                 int direction = preserveDirection ? previous.RwDir : leaf.RwDir;
                 int requested;
                 if (options.Directions.TryGetValue(leaf.Path, out requested)) {
-                    if (requested != direction && (preserveDirection || requested != 0 || direction != 2)) {
+                    if (!S7PlusAccess(leaf.RwDir, requested) ||
+                        (preserveDirection && requested != direction &&
+                         (options.SkipExisting || (old.Length != 0 && options.Status.Protects(old, previous.ObjId))))) {
                         plan.Conflicts.Add(S7PlusProblem(leaf.Path, old, "requested_direction_would_change_existing_or_exceed_native"));
                         return;
                     }
                     direction = requested;
                 }
                 var item = new S7PlusItem { Leaf = leaf, Existing = previous != null, Variable = old,
-                    Direction = direction, CompletePlaceholder = completePlaceholder };
+                    Previous = previous, Direction = direction, CompletePlaceholder = completePlaceholder };
                 if (item.Existing && options.SkipExisting) {
-                    if (explicitName != null && !String.Equals(explicitName, old, StringComparison.Ordinal))
+                    if (explicitName != null && !StuNameComparer.Instance.Equals(explicitName, old))
                         plan.Conflicts.Add(S7PlusProblem(leaf.Path, explicitName, "skip_existing_preserves_binding"));
                     if (old.Length != 0) plan.Preserved++;
                 } else if (options.Bind) {
-                    string raw = explicitName ?? (old.Length > 0 ? old : leaf.Alias);
-                    string name = String.IsNullOrEmpty(raw) ? "" : S7PlusSanitizeAlias(raw);
-                    if (name.Length == 0 || name.Length > 256) {
-                        plan.Conflicts.Add(S7PlusProblem(leaf.Path, raw, "invalid_alias"));
+                    string name = explicitName ?? (old.Length > 0 ? old :
+                        S7PlusGeneratedAlias(options, leaf, occupied, reserved));
+                    if (!ValidStuName(name) || options.Status.Protects(name) ||
+                        (old.Length > 0 && options.Status.Protects(old, previous.ObjId))) {
+                        plan.Conflicts.Add(S7PlusProblem(leaf.Path, name, "invalid_or_protected_alias"));
                         return;
                     }
-                    string key = StuS7PlusCaseFold.Fold(name);
-                    string owner;
                     VariableRecord variable;
-                    if (owners.TryGetValue(key, out owner) && owner != leaf.Path) {
-                        plan.Conflicts.Add(S7PlusProblem(leaf.Path, name, "casefold_alias_collision"));
-                        return;
-                    }
-                    if (occupied.TryGetValue(key, out variable)) {
-                        if (variable.Kind != leaf.NativeType) {
-                            plan.Conflicts.Add(S7PlusProblem(leaf.Path, name, "existing_variable_type_mismatch"));
+                    if (occupied.TryGetValue(name, out variable)) {
+                        if (variable.IsSystem || variable.Ambiguous || options.Status.Protects(variable.Name, variable.Id)) {
+                            plan.Conflicts.Add(S7PlusProblem(leaf.Path, name, "protected_or_ambiguous_variable"));
                             return;
                         }
-                        if (explicitName == null && old.Length == 0) {
-                            plan.Conflicts.Add(S7PlusProblem(leaf.Path, name, "generated_alias_matches_existing_variable"));
+                        if (variable.Kind != leaf.NativeType) {
+                            plan.Conflicts.Add(S7PlusProblem(leaf.Path, name, "existing_variable_type_mismatch"));
                             return;
                         }
                         name = variable.Name;
@@ -468,8 +555,10 @@ namespace McgsInternalBridge {
                     } else {
                         item.Create = true;
                         plan.Create++;
+                        // Insert the future owner now. Later rows (including later batches)
+                        // share its canonical spelling and native kind without recreating it.
+                        occupied.Add(name, new VariableRecord(IntPtr.Zero, -1) { Name = name, Id = -1, Kind = leaf.NativeType });
                     }
-                    owners[key] = leaf.Path;
                     item.Variable = name;
                     item.Link = !String.Equals(old, name, StringComparison.Ordinal);
                 }
@@ -491,6 +580,7 @@ namespace McgsInternalBridge {
                 result["selected_count"] = plan.Items.Count;
                 result["naming_conflicts"] = plan.Conflicts;
                 result["unsupported_types"] = plan.Unsupported;
+                result["warnings"] = plan.Warnings;
                 var rows = new List<object>(plan.Items.Count);
                 foreach (var item in plan.Items) {
                     rows.Add(new Dictionary<string, object> {
@@ -503,7 +593,7 @@ namespace McgsInternalBridge {
             }
 
             private void S7PlusCheckWriteRoles(DeviceRecord target, IntPtr manager, IntPtr document,
-                IntPtr data, bool save) {
+                IntPtr data, bool save, bool allowDirty) {
                 Abi.CheckSlot(target.HelperPointer, "device_dll_tag_helper", 30, "device_helper_set_modified");
                 Abi.CheckSlot(target.Pointer, "device_dll_tag", 27, "dev_obj_refresh_view");
                 Abi.CheckSlot(target.Pointer, "device_dll_tag", 37, "dev_obj_set_modified");
@@ -516,6 +606,7 @@ namespace McgsInternalBridge {
                 Abi.CheckSlot(IntPtr.Add(data, Abi.Offset("data_manager_service")), "data_service", 4, "data_create_variable");
                 if (!save) return;
                 VerifyFeature(Abi, ProjectSaveAction);
+                if (allowDirty) return;
                 Abi.CheckSlot(context.Root, "root", 26, "lifecycle_root_is_modified");
                 Abi.CheckSlot(document, "lifecycle_device_document", 26, "lifecycle_root_is_modified");
                 var isModified = Abi.Bind<LifecycleIsModified>("lifecycle_root_is_modified");
@@ -526,6 +617,15 @@ namespace McgsInternalBridge {
             private void S7PlusExecute(S7PlusPublishLease lease, DeviceRecord target, IntPtr deviceManager,
                 IntPtr dataManager, S7PlusRequest options, S7PlusPlan plan,
                 Dictionary<string, VariableRecord> variables, Dictionary<string, object> result) {
+                Dictionary<string, int> baseline = null;
+                if (options.Compile) {
+                    result["operation_phase"] = "check_before_import";
+                    VerifyFeature(Abi, "compile");
+                    var check = new Dictionary<string, object> { {"ok", true} };
+                    CompileProject(context, check);
+                    result["compile_before"] = check;
+                    baseline = S7PlusCompileErrors(check);
+                }
                 result["operation_phase"] = "publish_tree";
                 lease.Publish();
                 // From this point new channels may reference the new tree. Retire the old
@@ -535,9 +635,9 @@ namespace McgsInternalBridge {
                 IntPtr service = IntPtr.Add(dataManager, Abi.Offset("data_manager_service"));
                 var creator = Abi.Bind<CreateNativeVariable>("data_create_variable");
                 var comment = Abi.Bind<SetVariableText>("set_data_comment");
-                for (int start = 0; start < plan.Items.Count; start += options.Batch) {
+                for (int start = 0; start < plan.Items.Count; ) {
                     result["batch_index"] = start / options.Batch;
-                    int end = Math.Min(start + options.Batch, plan.Items.Count);
+                    int end = start + Math.Min(options.Batch, plan.Items.Count - start);
                     result["operation_phase"] = "create_variables";
                     for (int i = start; i < end; i++) {
                         var item = plan.Items[i];
@@ -577,6 +677,7 @@ namespace McgsInternalBridge {
                             Require(Abi.Bind<BatchLinkChannelsFn>("device_data_batch_link")(
                                 target.DataTagPointer, n.Header, x.Header), "S7Plus native binding batch returned false.");
                     }
+                    start = end;
                 }
 
                 result["operation_phase"] = "mark_dirty_and_refresh";
@@ -588,48 +689,44 @@ namespace McgsInternalBridge {
                     Abi.Bind<RefreshDeviceView>("dev_obj_refresh_view")(target.Pointer);
 
                 result["operation_phase"] = "verify_channels";
-                var final = IndexS7PlusChannels(ReadDeviceChannels(target.DataTagPointer, true));
+                var finalRows = ReadDeviceChannels(target.DataTagPointer, true);
+                var final = IndexS7PlusChannels(finalRows);
                 var finalVariables = BuildVariableLookup(dataManager);
                 var samples = new List<object>();
                 foreach (var item in plan.Items) {
                     ChannelRecord record;
                     Require(final.TryGetValue(item.Leaf.Path, out record) && S7PlusCompatible(record, item.Leaf, item.Direction) &&
-                        String.Equals(item.Variable ?? String.Empty, record.VarName ?? String.Empty, StringComparison.Ordinal),
+                        (item.Previous == null || item.Previous.ChIndex == record.ChIndex) &&
+                        StuNameComparer.Instance.Equals(item.Variable ?? String.Empty, record.VarName ?? String.Empty),
                         "S7Plus final channel or binding differs: " + item.Leaf.Path);
                     if (!String.IsNullOrEmpty(item.Variable)) {
                         VariableRecord boundVariable;
                         Require(finalVariables.TryGetValue(item.Variable, out boundVariable) &&
-                            boundVariable.Kind == item.Leaf.NativeType,
+                            !boundVariable.Ambiguous && boundVariable.Kind == item.Leaf.NativeType &&
+                            (record.ObjId == 0 || record.ObjId == boundVariable.Id),
                             "S7Plus final binding variable is absent or has the wrong kind: " + item.Variable);
                     }
                     if (samples.Count < 32) samples.Add(record.Value());
                 }
-                Require(final.Count == target.Channels.Count + plan.Add, "S7Plus channel count differs after write.");
-                var intended = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var item in plan.Items) intended.Add(item.Leaf.Path);
-                foreach (var before in target.Channels) {
-                    if (intended.Contains(before.TagName)) continue;
-                    ChannelRecord existing;
-                    Require(final.TryGetValue(before.TagName, out existing) && existing.VarType == before.VarType &&
-                        existing.DataType == before.DataType && existing.RwDir == before.RwDir &&
-                        String.Equals(existing.VarName, before.VarName, StringComparison.Ordinal),
-                        "An unselected S7Plus channel changed: " + before.TagName);
-                }
+                VerifyS7PlusPreserved(target.Channels, finalRows, plan);
                 int bound = 0;
-                foreach (var record in final.Values)
+                foreach (var record in finalRows)
                     if (!String.IsNullOrEmpty(record.VarName)) bound++;
-                result["channels_after_count"] = final.Count;
+                result["channels_after_count"] = finalRows.Count;
                 result["bound_channels_after_count"] = bound;
                 result["sample_readback"] = samples;
                 result["bindings_verified"] = true;
 
-                if (options.Save) {
-                    result["operation_phase"] = "check_before_save";
-                    VerifyFeature(Abi, "compile");
+                if (options.Compile) {
+                    result["operation_phase"] = "check_after_import";
                     var compiled = new Dictionary<string, object> { {"ok", true} };
                     CompileProject(context, compiled);
                     result["compile"] = compiled;
-                    Require(S7PlusCompileClean(compiled), "S7Plus channels are in memory. Original check did not confirm zero errors.");
+                    Require(NoNewS7PlusErrors(baseline, S7PlusCompileErrors(compiled)),
+                        "S7Plus channels are in memory. The project check found new errors.");
+                    result["new_compile_errors"] = 0;
+                }
+                if (options.Save) {
                     result["operation_phase"] = "save";
                     PersistProject(true, DataDirty(dataManager) != 0, true, true, result);
                     result["saved"] = Object.Equals(result["project_saved"], true);
@@ -641,9 +738,11 @@ namespace McgsInternalBridge {
 
             private void ConfigureS7PlusHostChannel(ChannelRecord actual, S7PlusItem item) {
                 if (S7PlusCompatible(actual, item.Leaf, item.Direction)) return;
-                bool canConfigure = !item.Existing || item.CompletePlaceholder;
-                Require(canConfigure && (IsS7PlusHostPlaceholder(actual, item.Leaf) ||
-                    S7PlusCompatible(actual, item.Leaf, item.Leaf.RwDir)),
+                bool selectedExisting = item.Previous != null && actual.ChIndex == item.Previous.ChIndex &&
+                    actual.VarType == item.Leaf.NativeType && actual.DataType == item.Leaf.DataType &&
+                    actual.RwDir == item.Previous.RwDir;
+                Require(selectedExisting || ((!item.Existing || item.CompletePlaceholder) &&
+                    (IsS7PlusHostPlaceholder(actual, item.Leaf) || S7PlusCompatible(actual, item.Leaf, item.Leaf.RwDir))),
                     "S7Plus channel differs from the original native creation layout: " + item.Leaf.Path);
                 Abi.CheckSlot(actual.Info, "chl_info_tag", 16, "chl_info_get_s7plus_rw_dir");
                 Abi.CheckSlot(actual.Info, "chl_info_tag", 9, "chl_info_get_data_type");
@@ -659,18 +758,77 @@ namespace McgsInternalBridge {
                     "S7Plus channel metadata did not read back after configuration: " + item.Leaf.Path);
             }
 
-            private static bool S7PlusCompileClean(Dictionary<string, object> receipt) {
-                object errors;
-                object verified;
-                return Object.Equals(receipt["ok"], true) &&
-                    receipt.TryGetValue("native_compile_verified", out verified) && Object.Equals(verified, true) &&
-                    receipt.TryGetValue("errors", out errors) &&
-                    Object.Equals(errors, 0);
+            private static Dictionary<string, int> S7PlusCompileErrors(Dictionary<string, object> receipt) {
+                var errors = new Dictionary<string, int>(StringComparer.Ordinal);
+                object value;
+                Require(receipt.TryGetValue("ok", out value) && Object.Equals(value, true) &&
+                    receipt.TryGetValue("errors", out value) && value is int && (int)value >= 0,
+                    "Incomplete S7Plus project check.");
+                int expected = (int)value;
+                if (expected == 0) {
+                    Require(receipt.TryGetValue("native_compile_verified", out value) && Object.Equals(value, true),
+                        "Unverified S7Plus project check.");
+                    return errors;
+                }
+                Require(receipt.TryGetValue("native_compile_executed", out value) && Object.Equals(value, true) &&
+                    receipt.TryGetValue("diagnostics", out value) && value is IList,
+                    "Missing S7Plus project diagnostics.");
+                int count = 0;
+                foreach (var item in (IList)value) {
+                    var row = StuNativeProfile.Map(item);
+                    string severity = Convert.ToString(GetS7PlusOption(row, "severity")).Trim().ToLowerInvariant();
+                    if (severity == "info" || severity == "warning" || severity == "提示" || severity == "信息" || severity == "警告")
+                        continue;
+                    var key = new StringBuilder();
+                    foreach (string field in new[] { "object", "message", "line_text", "severity", "marker" }) {
+                        string text = Convert.ToString(GetS7PlusOption(row, field));
+                        key.Append(text.Length).Append(':').Append(text);
+                    }
+                    string signature = key.ToString();
+                    int prior;
+                    errors.TryGetValue(signature, out prior);
+                    errors[signature] = prior + 1;
+                    count++;
+                }
+                Require(count == expected, "The S7Plus project error list is incomplete.");
+                return errors;
+            }
+
+            private static bool NoNewS7PlusErrors(Dictionary<string, int> before, Dictionary<string, int> after) {
+                foreach (var pair in after) {
+                    int prior;
+                    if (!before.TryGetValue(pair.Key, out prior) || prior < pair.Value) return false;
+                }
+                return true;
+            }
+
+            private static void VerifyS7PlusPreserved(List<ChannelRecord> before, List<ChannelRecord> after, S7PlusPlan plan) {
+                Require(after.Count == before.Count + plan.Add, "S7Plus channel count differs after write.");
+                var byId = new Dictionary<int, ChannelRecord>();
+                foreach (var record in after) {
+                    Require(!byId.ContainsKey(record.ChIndex), "Duplicate S7Plus channel index after write.");
+                    byId.Add(record.ChIndex, record);
+                }
+                var intended = new HashSet<string>(StuNameComparer.Instance);
+                foreach (var item in plan.Items) intended.Add(item.Leaf.Path);
+                foreach (var row in before) {
+                    if (row.ChIndex != -2 && intended.Contains(row.TagName)) continue;
+                    ChannelRecord current;
+                    Require(byId.TryGetValue(row.ChIndex, out current) && current.TagName == row.TagName &&
+                        current.VarName == row.VarName && current.VarType == row.VarType && current.ObjId == row.ObjId &&
+                        current.DataType == row.DataType && current.RwDir == row.RwDir &&
+                        current.Comment == row.Comment && current.ExtraName == row.ExtraName,
+                        "An unselected S7Plus channel or status slot changed: " + row.TagName);
+                }
             }
 
             private static Dictionary<string, ChannelRecord> IndexS7PlusChannels(List<ChannelRecord> rows) {
-                var index = new Dictionary<string, ChannelRecord>(StringComparer.Ordinal);
+                var index = new Dictionary<string, ChannelRecord>(StuNameComparer.Instance);
+                var ids = new HashSet<int>();
                 foreach (var row in rows) {
+                    Require((row.ChIndex == -2 || row.ChIndex >= 0) && ids.Add(row.ChIndex),
+                        "Invalid or duplicate S7Plus channel index.");
+                    if (row.ChIndex == -2) continue;
                     Require(!String.IsNullOrEmpty(row.TagName) && !index.ContainsKey(row.TagName),
                         "S7Plus channel directory has an ambiguous key: " + row.TagName);
                     index.Add(row.TagName, row);

@@ -45,6 +45,7 @@ def parser():
         if name in ("stu-exit", "stu-exit-result"):
             stu.add_argument("--stu-pid", type=int, required=True)
             stu.add_argument("--creation-filetime", type=int, required=True)
+    server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=DEFAULT_PORT)
     server.add_argument("--allow-real-binding", dest="allow_real_bindings", action="append", default=[],
                         metavar="ID", help="兼容旧启动参数，已无需单独授权")
@@ -115,6 +116,7 @@ def parser():
     command("backups", binding=True)
     rollback = command("rollback", binding=True)
     rollback.add_argument("--backup-id", required=True)
+    rollback.add_argument("--force", action="store_true", help="确认备份当前工程后强制恢复指定快照")
     rollback.add_argument("--published-copy", type=Path, help="本机在线回滚，提供与保存回执摘要一致的独立 MCS 副本")
     watch = command("watch", binding=True)
     watch.add_argument("--debounce", type=float)
@@ -224,7 +226,7 @@ def execute(args, engine):
         case "backups":
             return dict(backups=db.list_backups(bid))
         case "rollback":
-            return engine.rollback(bid, args.backup_id, published_copy=args.published_copy)
+            return engine.rollback(bid, args.backup_id, published_copy=args.published_copy, force=args.force)
         case "watch":
             engine.start_watch(bid)
             print(encode(dict(ok=True, binding_id=bid, watching=True)), flush=True)
@@ -271,7 +273,7 @@ def main(argv=None):
             print(encode(dict(result, ok=ok)))
             return 0 if ok else 2
         if args.command == "serve":
-            serve(path, args.port, collector_path=collector, allow_real_bindings=args.allow_real_bindings)
+            serve(path, args.port, host=args.host, collector_path=collector, allow_real_bindings=args.allow_real_bindings)
             return 0
         with closing(RegistryDB(path)) as db:
             with closing(Orchestrator(db, collector_path=collector,

@@ -15,7 +15,7 @@ class StuInitializationTests(TestCase):
         self.work = Path(__file__).resolve().parent / "not-on-disk"
         self.project = self.work / "blank.MCS"
         self.before, self.published, self.saved, self.cache = (c * 64 for c in "abcd")
-        self.binding = BindingConfig(
+        self.binding = BindingConfig(hmi_device="设备0",
             plc_cpu="G2_PLC_1", hmi_mode="online_stu", hmi_project_path=str(self.project),
             hmi_options=dict(connection=str(self.work / "connection.json"),
                              aglink_cache=str(self.work / "symbols.aglink"),
@@ -88,7 +88,7 @@ class StuInitializationTests(TestCase):
         self.events.append("preview" if dry_run else "publish")
         info = dict(initialized_symbol_store=True, preflight_passed=True, committed=not dry_run,
                     project_sha256=self.before if dry_run else self.published, aglink_sha256=self.cache,
-                    proofs=dict.fromkeys(real.PROOFS, True), table_count=12, direction_policy="native",
+                    proofs=dict.fromkeys(real.PROOFS, True), table_count=3, direction_policy="native",
                     allocations=deepcopy(self.allocations), native_compile_verified=False,
                     execution_mode="offline_mcs", dry_run=dry_run)
         upserts = []

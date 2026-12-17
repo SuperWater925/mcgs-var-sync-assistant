@@ -4,62 +4,80 @@ import json
 from pathlib import Path
 import sys
 
-from engine.core.naming import native_name
+from engine.core.naming import alias_error, same_native_path
 from engine.bridge_paths import portable_bundle
 
 
 # Local Pro S7Plus managed scalar-name validation, not a general ObjData limit.
-_PRO_SOURCE = {
-    "source_manifest_sha256": "a105299430a3d350425bf3d8362931eedf55c655c93e40e2bdf140a5dd7d7940",
-    "source_catalog_sha256": "0dfea2aa4af384b247ed3c0c253d03d0c98b550d43527e5fefca0f51720ae75a",
+_PRO_INPUTS = {
+    "source_manifest_sha256": "delivery/source/source-and-dependency-manifest.json",
+    "source_catalog_sha256": "abi-adapter/catalogs/source-addresses.json",
 }
-PRO_LONG_ENGINE = "e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83"
 PRO_LEGACY_REASON = ("当前加载的是旧版 Pro 在线桥或长名桥未通过核验（62 字节限制），"
                      "请更新或重载桥，或关闭工程改用离线 offline_mcp 保留原名")
 _INSTALL_ONLY = object()
 
 
-def _installed_pro_bridge():
+def _installed_pro_bridge(expected=_INSTALL_ONLY):
     """Re-read the active skill pointer, release contract and actual packaged DLL."""
     from .mcgs_stu_bridge import _skill_root
     from .s7_cache import _local
 
     try:
-        skill = _skill_root()
-        pointer = json.loads(_local(skill / "turnkey-location.json").read_bytes())
-        if (pointer["schema"] != 1 or pointer["packaged_engine_sha256"] != PRO_LONG_ENGINE
-                or any(pointer["source_contract"][k] != v for k, v in _PRO_SOURCE.items())):
+        def component(base, relative):
+            path = (base / relative).resolve(strict=True)
+            if not path.is_relative_to(base):
+                raise ValueError("release path outside component")
+            return _local(path)
+
+        skill = _skill_root().resolve(strict=True)
+        pointer = json.loads(component(skill, "turnkey-location.json").read_bytes())
+        engine = pointer["packaged_engine_sha256"].lower()
+        contract = pointer["source_contract"]
+        if expected is not _INSTALL_ONLY and (not isinstance(expected, str) or expected.lower() != engine):
             return False
         root = portable_bundle(skill) or Path(pointer["bundle_root"])
         if not root.is_absolute():
             return False
-        bundle = json.loads(_local(root / "bundle.json").read_bytes())
-        if (bundle["release"] != pointer["release"]
-                or bundle["business_engine"] != "engine/business/McgsEngineering.Portable.dll"):
+        root = root.resolve()
+        bundle = json.loads(component(root, "bundle.json").read_bytes())
+        dll = (root / bundle["business_engine"]).resolve()
+        if (not dll.is_relative_to(root) or bundle["release"] != pointer["release"]
+                or not pointer["release"]):
             return False
-        folder = root / "engine/business"
-        release = json.loads(_local(folder / "portable-engine-manifest.json").read_bytes())
-        if (release["schema"] != "mcgs-portable-engine-release/v1"
-                or release["file"] != "McgsEngineering.Portable.dll"
-                or release["sha256"] != PRO_LONG_ENGINE
-                or any(release[k] != v for k, v in _PRO_SOURCE.items())):
+        metadata = dll.parent / "portable-engine-manifest.json"
+        if not metadata.resolve().is_relative_to(root):
             return False
-        with _local(folder / release["file"]).open("rb") as dll:
-            return hashlib.file_digest(dll, "sha256").hexdigest() == PRO_LONG_ENGINE
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        release = json.loads(_local(metadata).read_bytes())
+        if release["file"].casefold() != dll.name.casefold() or release["sha256"].lower() != engine:
+            return False
+        for key, relative in _PRO_INPUTS.items():
+            expected_sha = contract[key].lower()
+            if release[key].lower() != expected_sha:
+                return False
+            file = component(skill, Path("assets/pro-native-bridge") / relative)
+            if hashlib.sha256(file.read_bytes()).hexdigest() != expected_sha:
+                return False
+        with _local(dll).open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == engine
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return False
 
 
 def check_selection(family, device, path, alias, locked, reviewed_path=""):
     """Re-validate against the actual tree, including the device's current root."""
-    if reviewed_path and reviewed_path != path:
+    if not isinstance(path, str) or not path.strip() or any(ord(c) < 32 for c in path):
+        raise ValueError("原厂通道路径为空或含控制字符")
+    if reviewed_path and not same_native_path(reviewed_path, path):
         raise ValueError(f"原厂通道路径已变化，请重新扫描。计划 {reviewed_path}，实际 {path}")
-    if not locked and alias != native_name(family, "siemens_s7plus", device, path):
-        raise ValueError(f"变量名与原厂通道 {path} 不一致，请重新扫描")
+    if alias_error(alias):
+        raise ValueError("变量名为空、受系统保护或含首尾空白或控制字符")
+    # The caller verifies the selected PLC symbol and the planned name.
+    # Older requests may lack a reviewed path. An alias is never a path proof.
 
 
-def check_online_budget(platform, items, *, engine_sha256=_INSTALL_ONLY):
-    """Check the entire batch. The Pro dispatcher must also pass its live digest."""
+def check_online_budget(platform, items, *, engine_sha256=None, capabilities=None):
+    """A long Pro name needs a live capability before dispatch. Previews need no installation."""
     mode = {"mcgs_pro": "offline_mcp", "mcgs_stu": "offline_mcs"}[platform]
     longest = max((len((item["var_name"] if isinstance(item, dict) else item.hmi_var_name)
                        .encode("utf-16-le")) for item in items), default=0)
@@ -67,9 +85,19 @@ def check_online_budget(platform, items, *, engine_sha256=_INSTALL_ONLY):
         raise ValueError(f"S7Plus 在线变量名最长为 512 字节 UTF-16LE（256 个 UTF-16 单元），"
                          f"本批最长 {longest} 字节，请关闭工程后使用离线模式 {mode} 保留原名")
     if platform == "mcgs_pro" and longest > 62:
-        if ((engine_sha256 is not _INSTALL_ONLY and engine_sha256 != PRO_LONG_ENGINE)
-                or not _installed_pro_bridge()):
-            raise ValueError(PRO_LEGACY_REASON)
+        if capabilities is not None:
+            features = capabilities.get("features", capabilities) if isinstance(capabilities, dict) else {}
+            name = "pro-s7plus-name-512/v1"
+            feature = features.get(name) if isinstance(features, dict) else None
+            supported = (feature is True or isinstance(features, (list, tuple)) and name in features or
+                         isinstance(feature, dict) and feature.get("registered", True) is True
+                         and feature.get("state") in (None, "located", "available", "supported")
+                         and (feature.get("state") is not None or feature.get("supported") is True
+                              or feature.get("available") is True)
+                         and feature.get("supported", True) is True and feature.get("available", True) is True
+                         and feature.get("native_action_executed", False) is False)
+            if not supported:
+                raise ValueError(PRO_LEGACY_REASON)
         return True
     return False
 

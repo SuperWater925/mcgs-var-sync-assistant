@@ -6,7 +6,7 @@
 
 ## 构建
 
-在 Windows 上准备 .NET SDK、.NET Framework 4.8 Targeting Pack 和 TIA Portal V21 的 net48 PublicAPI。在仓库根目录打开 PowerShell，切换到采集器目录。下文的相对路径都以该目录为起点，另有说明的除外。
+在 Windows 上准备 .NET SDK 和 .NET Framework 4.8 Targeting Pack。编译和脱机验证无需安装博图。在仓库根目录打开 PowerShell，切换到采集器目录。下文的相对路径都以该目录为起点，另有说明的除外。
 
 ```powershell
 Set-Location -LiteralPath .\collectors\TiaOpennessCollector
@@ -14,11 +14,7 @@ dotnet build .\TiaOpennessCollector.csproj -c Release
 $exe = '.\bin\Release\net48\TiaOpennessCollector.exe'
 ```
 
-项目默认使用标准安装目录。若 PublicAPI 安装在其他位置，可将环境变量 `TIA_OPENNESS_DIR` 设为包含 `Siemens.Engineering.Base.dll` 和 `Siemens.Engineering.Step7.dll` 的目录，再显式传给构建命令。采集器不会把这两个程序集复制到输出目录。
-
-```powershell
-dotnet build .\TiaOpennessCollector.csproj -c Release "-p:OpennessDir=$env:TIA_OPENNESS_DIR"
-```
+实际采集时，程序会从 32 位及 64 位注册表、已安装产品目录和常规安装位置发现 PublicAPI。也可用 `TIA_OPENNESS_DIR` 覆盖搜索范围，多个目录用分号分隔，既可指向 Portal 安装目录，也可指向 PublicAPI 或程序集所在目录。支持单体和模块化程序集，按程序集名称及主次版本路由。实际可打开的工程类型、支持的版本和服务取决于本机 Openness。
 
 ## 采集已授权的工程
 
@@ -31,10 +27,12 @@ dotnet build .\TiaOpennessCollector.csproj -c Release "-p:OpennessDir=$env:TIA_O
 & $exe export --project $projectPath --cpu $cpuName --out-dir $rawRoot --cache-index "$rawRoot\collector_receipt.json"
 ```
 
-- `$projectPath` 为完整的 .ap18 至 .ap21 文件路径。默认只附着匹配该路径的会话。多台 CPU 时用 `--cpu` 指定软件名称。枚举进程时需要附着才能查询工程修改状态，若权限不足，无法读取的字段返回 null。
-- 显式指定 `--allow-headless-open` 时仍优先附着。找不到匹配工程才将工程所在目录完整复制到 exe 旁的独立 `.snapshots` 子目录。只打开工作副本，结束时关闭并清理副本。需保证有写入工作副本的空间和权限。Openness 首次连接或可执行文件改变后可能需要交互授权。
-- 采集器不编译、不修改、不保存工程。未保存的工程可 inspect，export 会拒绝。采集前后校验原路径的工程和 PEData 文件元数据，以及博图返回的修改状态与保存时间。异常时不会把不稳定的结果作为成功回执发布。
-- `$rawRoot` 是独立于工程的专用缓存目录。接受完整回执或裸 `cache_index` 对象，默认读取输出目录上次的回执。完整回执还会核对工程和 CPU。无可靠时间戳、缺文件、SHA-256 不一致都会重新导出。只移除有缓存记录的过期 XML，未知 XML 触发 `UNMANAGED_CACHE`。缓存写入时会暂存变化文件，最后发布回执。
+- 识别 `.ap`、`.als`、`.ams` 和 `.zap` 后接数字版本及可选次版本的工程，如 `.ap15_1`、`.als22`。保留 `tia_major_version` 和精确的 `tia_version_key`。默认仅附着到路径匹配的工程。无权访问的进程会在会话列表内单独报告 `TIA_ACCESS_DENIED`。
+- CPU 可用软件名、站点名或 `站点名/软件名` 选择。同名软件使用限定的 `name` 和 `cpu_name`，另附 `device_name` 与 `plc_name`。名称以双连字符开头时可使用 `--cpu=--示例`。
+- `--allow-headless-open` 允许在未匹配到会话时复制工程到临时目录或本地应用数据目录，可用 `TIA_SNAPSHOT_DIR` 指定首选位置。归档只复制单文件，并调用 Openness 的 Retrieve 还原到隔离目录。只关闭并清理自建副本，首次连接可能需要交互授权。
+- 采集器不编译、不修改、不保存原工程。inspect 可读取未保存工程。export 可用 `--allow-unsaved` 预览未保存内容，此时 `project.is_modified` 和 `capture.preview_only` 为 true，禁用预览缓存复用。 `saved_revision_stable` 仅表示采集期间保存修订未变化。旧版不可用的修改状态或标签权限返回 null。
+- `$rawRoot` 为专用缓存目录。接受完整回执或裸 `cache_index`，默认读取上次回执。无可靠时间戳、缺文件或摘要不一致时重新导出。 `--force-full` 可重建损坏的索引，无法确认归属的旧 XML 保留在 `.recovered-*` 内。并发写入仍由独占文件锁保护。
+- 不可导出的块记入回执 `skipped_blocks` 和 `warnings`，并将 `capture.complete` 置为 false。不要将部分清单用于判定 PLC 已删除变量。不同软件单元内的同名表按单元区分，`cache_index` 含 `unit_name`、`source_name` 及与权限侧文件对应的 `name`。
 - DB 使用 ModifiedDate，UDT 取 ModifiedDate 与 InterfaceModifiedDate 的较晚值，变量表支持 ModifiedTimeStamp。每次导出均从原生 API 重读 PLC 标签外部权限和工艺对象清单。工艺对象仅提供 typed_inventory.json，不能据此确认可用的 HMI 通道。
 
 ## 常驻模式 `daemon`
@@ -52,11 +50,11 @@ dotnet build .\TiaOpennessCollector.csproj -c Release "-p:OpennessDir=$env:TIA_O
 | `ping` | 无 | 进程 `pid` 和 `attached_sessions`，每项含 `project`、`tia_major_version`、`process_id` |
 | `list-sessions` | 无 | 同一次性命令。读取工程修改状态时可能申请附着授权 |
 | `inspect` | 必填 `project`，可选 `allow_headless_open` | 原清单及 `reused_connection`、`connect_ms`、`inventory_ms` |
-| `export` | 必填 `project`、`out_dir`，可选 `cpu`、`cache_index`、`force_full`、`allow_headless_open` | 原回执及 `reused_connection`、`connect_ms`、`collection_ms`。磁盘回执保持 v1 格式 |
+| `export` | 必填 `project`、`out_dir`，可选 `cpu`、`cache_index`、`force_full`、`allow_headless_open`、`allow_unsaved` | 原回执及 `reused_connection`、`connect_ms`、`collection_ms`。磁盘回执保持 v1 格式 |
 | `disconnect` | 可选 `project`，省略或空值表示全部 | `disconnected` 为已释放的连接数 |
 | `shutdown` | 无 | 先释放全部连接，再响应并以 0 退出。关闭 stdin 也会释放并退出，不另发响应 |
 
-解析或采集失败会返回 `ok=false`、`error_code` 和 `error`，下一行仍可继续。只复用与工程完整路径和博图主版本匹配的附着句柄。复用前核对 PID、进程启动时间和当前工程路径，更新保存修订信息。每次采集重新读取 CPU 和块清单，连接失效最多重新附着一次。用户工程不会被保存或关闭。授权使用的无头隔离副本只存在于当前请求期间。
+解析或采集失败会返回 `ok=false`、`error_code` 和 `error`，下一行仍可继续。只复用与工程完整路径和博图版本键匹配的附着句柄。复用前核对 PID、进程启动时间和当前工程路径，更新保存修订信息。每次采集重新读取 CPU 和块清单，连接失效最多重新附着一次。用户工程不会被保存或关闭。授权使用的无头隔离副本只存在于当前请求期间。
 
 ## 无需打开工程的检查
 
@@ -73,7 +71,7 @@ dotnet build .\PoolChecks\PoolChecks.csproj -c Release -warnaserror
 
 ## 使用授权工程副本验收
 
-`SmokeTest.ps1` 要求 PowerShell 7.5 或更高版本。默认执行构建、会话枚举和非法参数检查。若已用自定义的 `OpennessDir` 构建，可加 `-SkipBuild`。只有传入 `-Project` 才会执行完整导出和缓存复用检查。
+`SmokeTest.ps1` 要求 PowerShell 7 或更高版本。默认执行构建及纯脱机检查。已构建采集器和 PoolChecks 时可加 `-SkipBuild`。只有传入 `-Project` 才会执行完整导出和缓存复用检查。
 
 ```powershell
 .\SmokeTest.ps1
@@ -107,4 +105,4 @@ python -B -X utf8 .\VerifyManifest.py $run --engine
 
 ## 公开分享前
 
-`.smoke/`、`.snapshots/`、`bin/`、`obj/`、用户指定的缓存目录和原始回执都可能包含私有工程文件、绝对路径或设备信息。请勿随源码提交。分享问题时，使用虚构工程名、相对路径和必要的错误代码，并移除现场文件与身份信息。
+`.smoke/`、`bin/`、`obj/`、用户指定的缓存目录和原始回执都可能包含私有工程文件、绝对路径或设备信息。请勿随源码提交。分享问题时，使用虚构工程名、相对路径和必要的错误代码，并移除现场文件与身份信息。

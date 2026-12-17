@@ -35,7 +35,12 @@ def fake_pro_delivery(case, *, set_root=True):
     stub = folder / "McgsEngineering.Portable.dll"
     stub.write_bytes(b"unit test data, not an executable")
     sha = hashlib.sha256(stub.read_bytes()).hexdigest()
-    contract = dict(native_aliases._PRO_SOURCE)
+    contract = {}
+    for key, relative in native_aliases._PRO_INPUTS.items():
+        record = root / "assets/pro-native-bridge" / relative
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_bytes(key.encode())
+        contract[key] = hashlib.sha256(record.read_bytes()).hexdigest()
     pointer = dict(schema=1, bundle_root=str(bundle), release=bundle.name,
                    source_contract=contract, packaged_engine_sha256=sha)
     (root / "turnkey-location.json").write_text(json.dumps(pointer), encoding="utf8")
@@ -43,7 +48,6 @@ def fake_pro_delivery(case, *, set_root=True):
         release=bundle.name, business_engine=stub.relative_to(bundle).as_posix())), encoding="utf8")
     (folder / "portable-engine-manifest.json").write_text(json.dumps(dict(
         schema="mcgs-portable-engine-release/v1", file=stub.name, sha256=sha, **contract)), encoding="utf8")
-    case.enterContext(patch.object(native_aliases, "PRO_LONG_ENGINE", sha))
     if set_root:
         case.enterContext(patch.dict(os.environ, MCGS_ENGINEERING_ROOT=str(root)))
     return pointer

@@ -59,7 +59,7 @@ class FreeTagReuse(TestCase):
             leaf = next(r for r in self.leaves if r["path"] == spec["tag"])
             f.rows.append(dict(f.rows[1], vector_index=n, ch_index=n + 6,
                                var_type=spec["native_type"], data_type=leaf["tcode"],
-                               tag_name=spec["tag"], var_name=spec["var_name"]))
+                               tag_name=spec["tag"], var_name=spec["var_name"], rw_dir=leaf["rw_dir"]))
             if spec["var_name"] != self.name:
                 f.records.append(dict(index=3, name=spec["var_name"], native_id=10, native_type=1,
                                       comment=spec["comment"]))
@@ -148,7 +148,7 @@ class FreeTagReuse(TestCase):
         tag, = result.upserts
         self.assertEqual((tag.hmi_var_id, tag.hmi_var_name, tag.hmi_channel_path),
                          (7, self.name, self.scope + "dddd"))
-        self.assertEqual((tag.access, tag.rw_dir, tag.canonical_type), ("RO", 2, "Float32"))
+        self.assertEqual((tag.access, tag.rw_dir, tag.canonical_type), ("RO", 0, "Float32"))
         self.assertEqual(result.receipt["created_variable_count"], 0)
         self.assertEqual(result.receipt["reused_variable_count"], 1)
 

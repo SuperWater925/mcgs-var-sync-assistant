@@ -224,7 +224,7 @@
     },
     {
       "name": "NativeEngineeringBatch.cs",
-      "sha256": "855b56de7ab1d464a108d1a0b3bc27f9d6dec55e37be96629b974e892bc2a7c9"
+      "sha256": "f100b77ae9c89b1b829d8d4d971999d5556e6e272e6d38e05ba8445c3f85109d"
     },
     {
       "name": "NativeEngineeringComparisonEvidence.cs",
@@ -672,7 +672,7 @@
     },
     {
       "name": "NativeUsableDeviceBatch.S7Plus.cs",
-      "sha256": "18767b158c6408dfcc8a167fe115242875014c698a1b1bb7b4bef05be5c8ea2a"
+      "sha256": "3ec78e08b530aec299dbca3e17442c5826b83d6adaf212be1cbf8a4f2d0374bb"
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusData.cs",
@@ -680,15 +680,15 @@
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusHost.cs",
-      "sha256": "499917a4d24ae1764448d3eee6f8f9bc7cf495690275547414b0ee9ea0471f0f"
+      "sha256": "f9f8519192549e5a3a60ba3adb0e1cc06674471a1ea9ebbe1f13342bbae852a9"
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusPayload.cs",
-      "sha256": "b62fd14962a7d37a4f83158796fe55d8147f7805a29349cd15d50d85aa1083f3"
+      "sha256": "846dcc547476b57c17afb1393ebc80541e5b3dbe8070e050e8e411c8540514ac"
     },
     {
       "name": "NativeUsableDeviceBatch.S7PlusPlan.cs",
-      "sha256": "50e7230f38651e8ffa5a6a8ff548e2e75582305f3aa9e6e7e31fed9f9e53fcde"
+      "sha256": "1c01dca6653ab455720668c4ab6888939d39b544b28fc0c3034a750365eb0f87"
     },
     {
       "name": "ProS7Companion.cs",
@@ -696,11 +696,11 @@
     },
     {
       "name": "ProS7Driver.cs",
-      "sha256": "63f78bcd42e1f4347327d54814cff5eabf49867bf4a6ef37530a054b160c56f5"
+      "sha256": "6e672deba942fcab115135e971c2ea8f76b64bc54a837ca70ec0aae836581e88"
     },
     {
       "name": "ProS7Native.cs",
-      "sha256": "258ab26ddabb5634fbc7e72a3ad5c820028d898ac1ca05086b8721c51ff60453"
+      "sha256": "72691c0da89fb6ef4f96f93974a401ca1c68848767cbe556edc438bdf137006a"
     },
     {
       "name": "ProS7RoleBinding.cs",
@@ -708,7 +708,7 @@
     },
     {
       "name": "ProS7Source.cs",
-      "sha256": "206d34ca4e652eca67312b78fee7c2e933f68e70a5cb347313a3ae15953f49cd"
+      "sha256": "e59f2b074dee31064d6132af20b1df18a294003da8a2580df1f327d255a30c36"
     },
     {
       "name": "StuS7PlusCaseFold.cs",

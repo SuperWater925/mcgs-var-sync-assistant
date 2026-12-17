@@ -208,8 +208,12 @@
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                             </ToggleButton>
-                            <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                            <ContentPresenter x:Name="SelectedText" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                 ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" Margin="10,0,30,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                            <TextBox x:Name="PART_EditableTextBox" Visibility="Collapsed" Margin="9,1,29,1"
+                                     Height="Auto" Padding="0" Style="{x:Null}" Focusable="True"
+                                     IsReadOnly="{TemplateBinding IsReadOnly}" Background="Transparent"
+                                     BorderThickness="0" VerticalContentAlignment="Center"/>
                             <Popup x:Name="PART_Popup" Placement="Bottom" AllowsTransparency="True" IsOpen="{TemplateBinding IsDropDownOpen}" Focusable="False">
                                 <Border Background="White" BorderBrush="{StaticResource FieldEdge}" BorderThickness="1" CornerRadius="7" Padding="3"
                                     MinWidth="{Binding ActualWidth, ElementName=Toggle}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
@@ -218,6 +222,10 @@
                             </Popup>
                         </Grid>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="IsEditable" Value="True">
+                                <Setter TargetName="SelectedText" Property="Visibility" Value="Collapsed"/>
+                                <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible"/>
+                            </Trigger>
                             <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Toggle" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
                             <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".5"/></Trigger>
                         </ControlTemplate.Triggers>

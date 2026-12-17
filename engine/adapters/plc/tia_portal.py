@@ -18,15 +18,36 @@ from .base import IPlcSourceAdapter, PlcCapabilities
 from .simaticml import SimaticML
 from .tia_daemon import SCHEMA, TiaDaemonClient, _default_collector
 
-TIA_VERSIONS = {".ap14": "14sp1", ".ap15": "15", ".ap15_1": "15.1",
-                **{f".ap{major}": str(major) for major in range(16, 22)}}
+_TIA_SUFFIX = re.compile(r"^\.(?:ap|als|ams|zap)([0-9]+)(?:_([0-9]+))?$", re.I)
+
+
+def tia_version_key(suffix):
+    match = _TIA_SUFFIX.fullmatch(str(suffix))
+    if not match:
+        return None
+    major, minor = int(match[1]), int(match[2] or 0)
+    return f"{major}.{minor}" if minor else "14sp1" if major == 14 else str(major)
+
+
+class _TiaFormats(tuple):
+    """Glob hints for pickers, dynamic suffix matching for actual projects."""
+    def __contains__(self, suffix):
+        return tia_version_key(suffix) is not None
+
+    def get(self, suffix, default=None):
+        return tia_version_key(suffix) or default
+
+
+TIA_VERSIONS = _TiaFormats((".ap*", ".als*", ".ams*", ".zap*"))
 
 
 def check_tia_version(path, project, *, require_major=False):
-    key = TIA_VERSIONS.get(Path(path).suffix.casefold())
+    suffix = Path(path).suffix
+    key = tia_version_key(suffix)
+    major = str(int(_TIA_SUFFIX.fullmatch(suffix)[1])) if key else None
     if (key is None or project.get("tia_version_key", key) != key
             or ((require_major or "tia_major_version" in project)
-                and str(project.get("tia_major_version")) != key[:2])):
+                and str(project.get("tia_major_version")) != major)):
         raise ValueError("TIA 工程扩展名与采集版本不符，请重新扫描")
 
 
@@ -53,15 +74,14 @@ def _daemon_fields(options):
     for flag in args:
         if flag == "--attach":
             continue
+        flag, sep, value = flag.partition("=")
         key = flag.removeprefix("--").replace("-", "_")
-        fields[key] = True if flag in ("--allow-headless-open", "--force-full") else str(next(args))
+        fields[key] = value if sep else (True if flag in ("--allow-headless-open", "--force-full", "--allow-unsaved") else str(next(args)))
     return fields
 
 
 def _source_path(project: str | Path) -> Path:
     path = Path(os.path.abspath(project))
-    if any(part.is_symlink() or part.is_junction() for part in (*reversed(path.parents), path)):
-        raise ValueError("TIA 工程路径不能包含符号链接或目录联接")
     return path.resolve()
 
 
@@ -72,8 +92,22 @@ def _cpu_name(cpu: dict) -> str:
     return name
 
 
+def _check_cpu(receipt, requested):
+    name = receipt["cpu_name"].casefold()
+    station = (receipt.get("device_name") or "").casefold()
+    plc = (receipt.get("plc_name") or "").casefold()
+    qualified = f"{station}/{plc}" if station and plc else ""
+    if plc and station and name not in (plc, qualified):
+        raise ValueError("采集回执中的 CPU 与站点身份不一致")
+    if requested and requested.casefold() not in {name, station, plc, qualified}:
+        raise ValueError("采集回执中的 CPU 与绑定不符")
+
+
 def _cpu_summary(cpu: dict) -> dict:
     row = {"name": _cpu_name(cpu)}
+    for key in ("device_name", "plc_name", "warnings"):
+        if cpu.get(key):
+            row[key] = cpu[key]
     for key in ("db", "tag_table", "udt"):
         inventory = cpu.get(f"{key}_inventory")
         if not isinstance(inventory, list):
@@ -84,7 +118,7 @@ def _cpu_summary(cpu: dict) -> dict:
     return row
 
 
-def _validate(receipt: dict, command: str):
+def _validate(receipt: dict, command: str, *, allow_unsaved=False):
     if (not isinstance(receipt, dict) or receipt.get("ok") is not True
             or receipt.get("schema") != SCHEMA or receipt.get("command") != command):
         raise ValueError(f"TIA 采集回执不满足 {SCHEMA} {command} 契约")
@@ -94,32 +128,66 @@ def _validate(receipt: dict, command: str):
         raise ValueError("采集回执缺少 cpus")
     if command == "export":
         project, capture = receipt.get("project"), receipt.get("capture")
-        if isinstance(project, dict) and project.get("is_modified") is True:
+        if not allow_unsaved and ((isinstance(project, dict) and project.get("is_modified") is True)
+                                  or (isinstance(capture, dict) and capture.get("preview_only") is True)):
             raise ValueError(user_message("PROJECT_UNSAVED"))
         if (not isinstance(capture, dict) or capture.get("saved_revision_stable") is not True
-                or not isinstance(project, dict) or project.get("is_modified")):
+                or not isinstance(project, dict)):
             raise ValueError("TIA 采集期间工程未保存或版本不稳定")
+        if any(value is not None and type(value) is not bool for value in
+               (project.get("is_modified"), capture.get("preview_only"), capture.get("complete"))):
+            raise ValueError("TIA 采集回执中的工程状态无效")
+        if not isinstance(project.get("path"), str) or not isinstance(receipt.get("raw_root"), str):
+            raise ValueError("采集回执缺少工程路径或 raw_root")
         for name in ("project_before", "project_after"):
             observed = receipt.get(name, project)
-            if not isinstance(observed, dict) or any(
-                observed.get(field) != project.get(field) for field in
-                ("path", "process_id", "saved_last_modified_utc", "is_modified")
-            ):
+            if (not isinstance(observed, dict) or not isinstance(observed.get("path"), str)
+                    or os.path.normcase(os.path.normpath(observed.get("path") or "")) !=
+                       os.path.normcase(os.path.normpath(project.get("path") or ""))
+                    or any(observed.get(field) != project.get(field) for field in
+                           ("process_id", "saved_last_modified_utc", "is_modified"))):
                 raise ValueError(f"TIA 采集回执 {name} 与项目不一致")
         if (not project.get("path") or not isinstance(receipt.get("cpu_name"), str)
                 or not receipt["cpu_name"].strip() or not receipt.get("raw_root")):
             raise ValueError("采集回执缺少工程路径、CPU 或 raw_root")
+        if any(not isinstance(receipt.get(k), (str, type(None))) for k in ("plc_name", "device_name")):
+            raise ValueError("采集回执中的 CPU 身份无效")
+        if any(not isinstance(receipt.get(k, []), list) for k in ("skipped_blocks", "warnings")):
+            raise ValueError("采集回执中的警告或跳过块信息无效")
         index = receipt.get("cache_index")
         if not isinstance(index, dict) or not all(
-            isinstance(row, dict) and isinstance(row.get("sha256"), str) and row.get("name")
+            isinstance(row, dict) and isinstance(row.get("sha256"), str)
+            and isinstance(row.get("name"), str) and row["name"]
+            and all(row.get(k) is None or isinstance(row[k], str) for k in ("unit_name", "source_name"))
             for row in index.values()
         ):
             raise ValueError("采集回执缺少有效的 cache_index")
 
 
+def _is_preview(receipt):
+    return bool(receipt.get("project", {}).get("is_modified") or receipt.get("capture", {}).get("preview_only"))
+
+
+def _export_warnings(receipt):
+    skipped = receipt.get("skipped_blocks", [])
+    translated = {}
+    for block in skipped:
+        if isinstance(block, dict):
+            name = block.get("name") or "未知块"
+            reason = str(block.get("reason") or "未提供原因")
+            original = f"Skipped {block.get('collection')}/{name}: {reason}"
+            detail = _compile_hint(reason, name) if _INCONSISTENT.search(reason) else f"{name}（{reason}）"
+            translated[original] = f"已跳过无法导出的块 {detail}"
+        else:
+            translated[str(block)] = f"已跳过无法导出的块 {block}"
+    for warning in receipt.get("warnings", []):
+        yield translated.pop(warning, warning) if isinstance(warning, str) else warning
+    yield from translated.values()
+
+
 class TiaPortalAdapter(IPlcSourceAdapter):
     capabilities = PlcCapabilities(
-        platform="tia_portal", project_extensions=tuple(TIA_VERSIONS),
+        platform="tia_portal", project_extensions=TIA_VERSIONS,
         addressing_modes=("symbolic",), live_source="TiaOpennessCollector.exe",
         offline_source="SimaticML raw_root", incremental=True,
     )
@@ -143,30 +211,35 @@ class TiaPortalAdapter(IPlcSourceAdapter):
         # The engine owns a shared pipe. Standalone one-shot invocations and
         # collectors without a daemon use the original, separately checked CLI.
         temp = Path(tempfile.gettempdir()).resolve()
-        if "--project" in options and temp.is_relative_to(Path(options[options.index("--project") + 1]).parent):
-            raise ValueError("临时工作目录须独立于 TIA 工程目录")
         try:
             if self.daemon is not None and command in ("inspect", "export"):
                 reply = self.daemon.request(command, **_daemon_fields(options))
                 if reply is not None:
-                    return self._response(command, reply, 0 if reply.get("ok") else 1)
+                    return self._response(command, reply, 0 if reply.get("ok") else 1, allow_unsaved="--allow-unsaved" in options)
             with tempfile.TemporaryDirectory(prefix="PlcMcgsSync-TIA-", dir=temp) as cwd:
                 result = subprocess.run([str(self.collector_path), command, *map(str, options)],
-                                        capture_output=True, encoding="utf-8-sig", errors="strict",
+                                        capture_output=True,
                                         cwd=cwd,
                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except FileNotFoundError as exc:
             raise FileNotFoundError("未找到 TIA 采集器，请检查本机安装或提供已有 raw_root") from exc
+        try:
+            if isinstance(result.stderr, bytes):
+                try:
+                    result.stderr = result.stderr.decode("utf-8")
+                except UnicodeDecodeError:
+                    result.stderr = result.stderr.decode("gb18030", errors="replace")
+            if isinstance(result.stdout, bytes):
+                result.stdout = result.stdout.decode("utf-8-sig")
+            data = json.loads(result.stdout)
         except UnicodeDecodeError as exc:
             raise RuntimeError(f"TIA 采集器 {command} 的回执编码异常，需要 UTF-8") from exc
-        try:
-            data = json.loads(result.stdout)
         except json.JSONDecodeError as exc:
             raise RuntimeError(subprocess_error(result, stage=f"TIA 采集器 {command}")) from exc
-        return self._response(command, data, result.returncode, result.stderr)
+        return self._response(command, data, result.returncode, result.stderr, allow_unsaved="--allow-unsaved" in options)
 
     @staticmethod
-    def _response(command, data, exit_code, stderr=""):
+    def _response(command, data, exit_code, stderr="", *, allow_unsaved=False):
         if not isinstance(data, dict):
             raise ValueError("采集回执必须为 JSON 对象")
         if exit_code or data.get("ok") is False:
@@ -175,7 +248,7 @@ class TiaPortalAdapter(IPlcSourceAdapter):
             if command == "export" and isinstance(detail, str) and _INCONSISTENT.search(detail):
                 raise RuntimeError(_compile_hint(detail, data.get("block_name")))
             raise RuntimeError(report_tia_error(command, code, detail, exit_code, open_projects=data.get("open_projects")))
-        _validate(data, command)
+        _validate(data, command, allow_unsaved=allow_unsaved)
         return data
 
     def list_sessions(self) -> dict:
@@ -201,21 +274,23 @@ class TiaPortalAdapter(IPlcSourceAdapter):
             raise ValueError("TIA 探测回执的访问模式与请求不符")
         return data
 
-    def export(self, binding: BindingConfig, *, force_full=False, allow_headless_open=False) -> dict:
+    def export(self, binding: BindingConfig, *, force_full=False, allow_headless_open=False, allow_unsaved=False) -> dict:
         """Only export to our own per-binding cache. Never export into a caller's raw_root."""
         if self.cache_root is None:
             raise ValueError("TIA 采集需要独立缓存目录")
-        if type(allow_headless_open) is not bool:
-            raise ValueError("allow_headless_open 必须为布尔值")
-        root = (self.cache_root / binding.binding_id / "raw").resolve()
+        if type(allow_headless_open) is not bool or type(allow_unsaved) is not bool:
+            raise ValueError("allow_headless_open 和 allow_unsaved 必须为布尔值")
+        root = (self.cache_root / binding.cache_key / "raw").resolve()
         project = _source_path(binding.plc_project_path)
-        if (not root.is_relative_to(self.cache_root) or root.is_relative_to(project.parent)
+        if (root == self.cache_root or not root.is_relative_to(self.cache_root)
                 or project.parent.is_relative_to(root)):
             raise ValueError("采集缓存须独立于 TIA 工程目录")
         root.parent.mkdir(parents=True, exist_ok=True)
         args = ["--project", str(project), "--out-dir", str(root), "--attach"]
         if binding.plc_cpu:
-            args.extend(["--cpu", binding.plc_cpu])
+            args.extend(["--cpu=" + binding.plc_cpu] if binding.plc_cpu.startswith("-") else ["--cpu", binding.plc_cpu])
+        if allow_unsaved:
+            args.append("--allow-unsaved")
         if allow_headless_open:
             args.append("--allow-headless-open")
         previous = root / "collector_receipt.json"
@@ -227,6 +302,9 @@ class TiaPortalAdapter(IPlcSourceAdapter):
             args.extend(["--cache-index", str(previous)])
         data = self._invoke("export", *args)
         check_tia_version(project, data["project"])
+        allowed = ("attach", "headless") if allow_headless_open else ("attach",)
+        if "access_mode" in data and data["access_mode"] not in allowed:
+            raise ValueError("TIA 导出回执的访问模式与请求不符")
         if Path(data["raw_root"]).resolve() != root or Path(data["project"]["path"]).resolve() != project:
             raise ValueError("采集回执的工程或缓存目录与请求不符")
         # The JSONL envelope adds transport fields without modifying the v1
@@ -237,17 +315,22 @@ class TiaPortalAdapter(IPlcSourceAdapter):
                          if k not in ("id", "reused_connection", "connect_ms", "collection_ms")}
         if not previous.is_file() or json.loads(previous.read_text("utf-8-sig")) != disk_view:
             raise ValueError("collector_receipt.json 与采集器输出不一致")
+        _check_cpu(data, binding.plc_cpu)
         return data
 
     def collect(self, binding: BindingConfig, *, raw_root: str | Path | None = None,
-                force_full: bool = False) -> list[CanonicalTagIR]:
+                force_full: bool = False, allow_headless_open=None, allow_unsaved=None) -> list[CanonicalTagIR]:
         start = monotonic()
         self.last_receipt = {}
-        if self.db is None:
-            raise ValueError("TIA 采集需要台账")
+        if allow_headless_open is None:
+            allow_headless_open = binding.plc_filter.get("allow_headless_open", False)
+        if allow_unsaved is None:
+            allow_unsaved = binding.plc_filter.get("allow_unsaved", False)
+        if type(allow_headless_open) is not bool or type(allow_unsaved) is not bool:
+            raise ValueError("allow_headless_open 和 allow_unsaved 必须为布尔值")
         if raw_root is None:
             if not (binding.plc_cpu or "").strip():
-                inventory = self.inspect(binding.plc_project_path)
+                inventory = self.inspect(binding.plc_project_path, allow_headless_open=allow_headless_open)
                 names = [_cpu_name(cpu) for cpu in inventory["cpus"]]
                 if not names:
                     raise ValueError("博图工程中未检测到 CPU")
@@ -256,35 +339,53 @@ class TiaPortalAdapter(IPlcSourceAdapter):
                 # Keep the stored binding in automatic mode. Pin this export to the
                 # inspected CPU and verify the returned identity before updating cache.
                 binding = replace(binding, plc_cpu=names[0])
-            receipt = self.export(binding, force_full=force_full)
+            receipt = self.export(binding, force_full=force_full, allow_headless_open=allow_headless_open,
+                                  allow_unsaved=allow_unsaved)
             root = Path(receipt["raw_root"]).resolve()
         else:
             root = Path(raw_root).resolve()
-            if not root.is_dir():
-                raise FileNotFoundError(f"找不到 SimaticML 目录 {root}")
+            if not root.is_dir() and not (root.is_file() and root.suffix.casefold() == ".xml"):
+                raise FileNotFoundError(f"找不到 SimaticML 目录或文件 {root}")
             evidence = root / "collector_receipt.json"
             receipt = {}
             if evidence.is_file():
                 receipt = json.loads(evidence.read_text("utf-8-sig"))
-                _validate(receipt, "export")
-        if (receipt and (binding.plc_cpu or "").strip() and
-                binding.plc_cpu.casefold() != str(receipt.get("cpu_name")).casefold()):
-            raise ValueError("采集回执中的 CPU 与绑定不符")
+                _validate(receipt, "export", allow_unsaved=allow_unsaved)
+                _check_cpu(receipt, binding.plc_cpu)
+                check_tia_version(receipt["project"]["path"], receipt["project"])
 
         tags, rows, hits, warnings = self._xml.read(root, receipt, binding.plc_filter, force_full=force_full)
-        old = {row["xml_rel_path"]: row for row in self.db.list_blocks(binding.binding_id)}
+        gaps = {entry.get("code") for entry in warnings if isinstance(entry, dict)}
+        incomplete = bool(receipt.get("skipped_blocks") or receipt.get("capture", {}).get("complete") is False)
+        if not incomplete and "capture_inventory_disagrees" in gaps:
+            raise ValueError("导出清单中的对象与 XML 不一致，请重新采集")
+        # Known opaque tag types remain present in the tag inventory.
+        # Omitted members, on the other hand, cannot prove a deletion.
+        partial = incomplete or self._xml.pruned or bool(gaps - {"unsupported_or_unresolved_tag_datatype"})
+        old = {row["xml_rel_path"]: row for row in self.db.list_blocks(binding.binding_id)} if self.db else {}
         current = {row["xml_rel_path"]: row["xml_sha256"] for row in rows}
         reused = 0 if force_full else sum(path in old and old[path]["xml_sha256"] == digest
                                          for path, digest in current.items())
-        removed = len(old.keys() - current.keys())
-        # Commit only after the entire CPU view is successfully reconstructed.
-        if force_full or removed or reused != len(rows) or any(
-                old[row["xml_rel_path"]][k] != value for row in rows for k, value in row.items()):
+        preview = _is_preview(receipt)
+        # A skipped native export must not evict previous good blocks. XML
+        # digests remain useful when a detached UDT is pending resolution.
+        removed = 0 if incomplete or preview else len(old.keys() - current.keys())
+        if self.db and not (preview or incomplete) and (force_full or removed or reused != len(rows) or any(
+                old[row["xml_rel_path"]][k] != value for row in rows for k, value in row.items())):
             self.db.replace_blocks(binding.binding_id, rows)
+        resolved = receipt.get("cpu_name") or binding.plc_cpu or ""
+        if (receipt.get("device_name") and receipt.get("plc_name")
+                and (binding.plc_cpu or "").casefold() ==
+                f"{receipt['device_name']}/{receipt['plc_name']}".casefold()):
+            # Keep an explicitly qualified selector pinned across scan/apply
+            # even when a single-station collector reports a bare software name.
+            resolved = f"{receipt['device_name']}/{receipt['plc_name']}"
         self.last_receipt = {
             **receipt, "raw_root": str(root), "xml_cache_hits": hits, "ir_cache_hit": self._xml.ir_cache_hit,
-            "warnings": warnings,
-            "resolved_cpu": receipt.get("cpu_name") or binding.plc_cpu or "",
+            "warnings": [*_export_warnings(receipt), *warnings],
+            "resolved_cpu": resolved,
+            "preview_only": preview,
+            "partial_export": partial,
             "support_counts": dict(Counter(tag.eligibility for tag in tags)),
         }
         if raw_root is not None:
@@ -305,5 +406,5 @@ def inspect_tia_cpus(project: Path, *, allow_headless_open: bool = False,
     if mode not in ("attach", "headless"):
         raise ValueError("TIA 探测回执缺少有效访问模式")
     cpus = [_cpu_summary(cpu) for cpu in receipt["cpus"]]
-    note = "工程存在未保存的更改，请在博图中保存后再扫描。" if receipt.get("project", {}).get("is_modified") else ""
+    note = "工程存在未保存的更改，可只读预览。写入前请在博图中保存后重新扫描。" if receipt.get("project", {}).get("is_modified") else ""
     return mode, cpus, note

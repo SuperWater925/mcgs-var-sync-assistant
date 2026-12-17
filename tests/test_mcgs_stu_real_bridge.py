@@ -22,7 +22,7 @@ class StuOnlineBridgeTests(unittest.TestCase):
         self.enterContext(patch("subprocess.run", side_effect=AssertionError("No external processes")))
         self.enterContext(patch("engine.adapters.hmi.mcgs_stu.mkdtemp",
                                 side_effect=AssertionError("No real queue or files")))
-        self.binding = BindingConfig(
+        self.binding = BindingConfig(hmi_device="设备0",
             hmi_mode="online_stu", hmi_project_path=r"C:\Fixture\副本.MCS",
             hmi_options={"connection": r"C:\Fixture\connection.json", "aglink_cache": r"C:\Fixture\g2.aglink"})
         self.calls = Mock(side_effect=self.reply)
@@ -123,7 +123,7 @@ class StuOnlineBridgeTests(unittest.TestCase):
         data = self.reply("data-catalog", spec={"offset": 0})
         for method, receipt in [("device_catalog", devices), ("data_catalog", dict(data, next_offset=0)),
                                 ("data_catalog", dict(data, next_offset=None))]:
-            with self.subTest(method=method), self.assertRaises(RuntimeError):
+            with self.subTest(method=method), self.assertRaises(ValueError if method == "device_catalog" else RuntimeError):
                 bridge = StuBridge.from_binding(self.binding, runner=Mock(return_value=receipt))
                 getattr(bridge, method)()
 
@@ -221,9 +221,10 @@ class StuPlanningTests(unittest.TestCase):
         self.connection.write_text("{}")
         self.symbols = ["数据块_1.Static_1", "数据块_1.Static_2"]
         self.paths = {s: "G2_PLC_1.Blocks." + s for s in self.symbols}
-        self.binding = BindingConfig(
+        self.binding = BindingConfig(hmi_device="设备0",
             hmi_mode="online_stu", hmi_project_path=str(self.target), plc_cpu="G2_PLC_1",
-            hmi_options=dict(connection=str(self.connection), aglink_cache=str(self.cache), native_paths=self.paths))
+            hmi_options=dict(connection=str(self.connection), aglink_cache=str(self.cache), native_paths=self.paths,
+                             saved_root_alias="PLC"))
         self.tags = [dict(tag="PLC.Blocks." + s, var_name="设备0_PLC_Blocks_" + s.replace(".", "_"), rw_dir=2) for s in self.symbols]
 
     def test_unique_live_root_wins_and_only_first_component_changes(self):
@@ -233,8 +234,10 @@ class StuPlanningTests(unittest.TestCase):
         self.assertEqual(selected, [dict(tag='Line2.Blocks."G2_PLC_1.组".G2_PLC_1.X'), dict(tag="Line2.Tags.表.Y")])
         with self.assertRaisesRegex(ValueError, "歧义"):
             real._selector_root("G2_PLC_1", rows + [replace(rows[0], hmi_channel_path="Other.Tags.表.X")], [])
+        selected = [dict(tag="CPU-10.Blocks.X.Y")]
+        self.assertEqual(real._selector_root("G2_PLC_1", [], selected), {"G2_PLC_1": "CPU-10"})
         with self.assertRaisesRegex(ValueError, "CPU"):
-            real._selector_root("G2_PLC_1", [], [dict(tag="G2_PLC_10.Blocks.X.Y")])
+            real._selector_root("G2_PLC_1", [], [dict(tag="CPU-10.X.Y")])
 
     def _execute(self, bridge, dry_run=True, *, retiring=()):
         manifest = dict(schema="mcgs-plc-tags/v1", driver_family="siemens-s7plus",
@@ -268,7 +271,7 @@ class StuPlanningTests(unittest.TestCase):
             channels=[dict(t, native_type=1, existing_channel=False, create_variable=True) for t in self.tags])
         bridge.online.side_effect = conflict
         retiring = [(path, "已撤销", 17, 1, 2)]
-        with patch("engine.adapters.hmi.s7_cache.match_catalog", return_value=dict(zip(self.paths.values(), self.symbols))):
+        with patch("engine.adapters.hmi.s7_cache.match_catalog", return_value=dict(zip((r["tag"] for r in self.tags), self.symbols))):
             self.assertTrue(self._execute(bridge, retiring=retiring)[2]["requires_replan"])
             for wrong in ([], [(path, "已撤销", 18, 1, 2)]):
                 with self.assertRaises(real.StuPlanConflict):
@@ -431,7 +434,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
                                                        connection=str(self.root / "mock-connection.json")))
             return binding
         self.enterContext(patch.object(self.engine, "_route", side_effect=route))
-        self.binding = self.engine.save_binding(BindingConfig(
+        self.binding = self.engine.save_binding(BindingConfig(hmi_device="设备0",
             binding_id="test", name="fixture", plc_project_path=str(self.root / "test.ap21"),
             plc_cpu="PLC1", hmi_mode="offline_mcs", hmi_project_path=str(self.target),
             hmi_options={"device_row": "7", "cache_receipt": str(self.root / "private.json")}))
@@ -441,10 +444,10 @@ class StuOfflineBridgeTests(unittest.TestCase):
                                   canonical_type="Bool", access="RW", external_accessible=True,
                                   external_visible=True, external_writable=True)
         self.item = DiffItem(canonical_key=self.tag.canonical_key, symbolic_path="T",
-                             hmi_var_name="设备0_PLC_Tags_表_T", new_tag=self.tag)
-        self.native = "PLC.Tags.表.T"
+                             hmi_var_name="设备0_PLC1_Tags_表_T", new_tag=self.tag)
+        self.native = "PLC1.Tags.表.T"
         self.channel = HmiChannelSnapshot(canonical_key="tia::T", symbolic_path="T",
-                                          hmi_channel_path=self.native, hmi_var_id=42, hmi_var_name="设备0_PLC_Tags_表_T",
+                                          hmi_channel_path=self.native, hmi_var_id=42, hmi_var_name="设备0_PLC1_Tags_表_T",
                                           mcgs_kind=1, rw_dir=2, references=None)
         self.delta = [dict(table="WndDevice", key="7", field="lbObjects", action="field_changed"),
                       dict(table="System", key="ObjData", field="lbContext", action="field_changed")]
@@ -469,8 +472,8 @@ class StuOfflineBridgeTests(unittest.TestCase):
             self.assertEqual(real._sha(backups[0]["bak_path"]), real._sha(self.bak))
             candidate.write_bytes(b"controlled after")
         info = dict(direction_policy=binding.s7plus_direction_policy, preflight_passed=True,
-                    committed=not dry_run, table_count=12, proofs=dict.fromkeys(real.PROOFS, True),
-                    allocations=[dict(path=self.native, name="设备0_PLC_Tags_表_T", id=42, kind=1, access=2)],
+                    committed=not dry_run, table_count=11, proofs=dict.fromkeys(real.PROOFS, True),
+                    allocations=[dict(path=self.native, name="设备0_PLC1_Tags_表_T", id=42, kind=1, access=2)],
                     source_sha256=sha, independent_readback=not dry_run, changes=list(self.delta),
                     supported_archives_roundtrip=True, project_sha256=sha if dry_run else real._sha(candidate),
                     execution_mode="offline_mcs", native_compile_verified=False, simulated=False)
@@ -493,8 +496,12 @@ class StuOfflineBridgeTests(unittest.TestCase):
         legacy = BindingConfig.from_dict({"name": "legacy", "hmi_project_path": str(self.target)})
         self.assertEqual(legacy.hmi_mode, "auto")
         self.assertEqual(self.engine.hmi.path(legacy), self.target)
+        newer = BindingConfig(hmi_device="设备0", hmi_mode="future_access")
+        self.assertEqual(BindingConfig.from_dict(newer.to_dict()).hmi_mode, "future_access")
+        caps = self.engine.hmi.capabilities_for(newer)
+        self.assertFalse(caps.add or caps.update or caps.delete or caps.offline_transaction)
         with self.assertRaises(ValueError):
-            BindingConfig(hmi_mode="automatic")
+            BindingConfig(hmi_device="设备0", hmi_mode=" ")
         self.assertFalse(hasattr(self.engine.hmi, "store"))
         self.assertEqual(real._sha(self.target), self.sha)
 
@@ -512,20 +519,24 @@ class StuOfflineBridgeTests(unittest.TestCase):
         self.assertEqual(real._sha(self.target), self.sha)
 
     def test_offline_read_copies_input_and_checks_receipt(self):
+        tables = 0
+
         def worker(work, req):
             self.assertNotEqual(Path(req["project"]), self.target)
             self.assertEqual(real._sha(req["project"]), self.sha)
             self.assertFalse(req["selected"])
             row = self.channel.to_dict()
             del row["canonical_key"]
-            return dict(receipt=dict(device_name="设备0", device_row="7", table_count=12, roundtrip_equal=True,
+            return dict(receipt=dict(device_name="设备0", device_row="7", table_count=tables, roundtrip_equal=True,
                                      project_sha256=self.sha, channel_count=1), channels=[row])
 
         with patch.object(real, "_worker", side_effect=worker):
-            self.assertEqual(self.engine.hmi.snapshot(self.binding), [self.channel])
-        with patch.object(real, "_worker", return_value={"receipt": {"table_count": 11}, "channels": []}):
-            with self.assertRaises(ValueError):
-                self.engine.hmi.snapshot(self.binding)
+            for tables in (2, 11, 17):
+                with self.subTest(tables=tables):
+                    self.assertEqual(self.engine.hmi.snapshot(self.binding), [self.channel])
+            for tables in (0, None, True):
+                with self.subTest(tables=tables), self.assertRaises(ValueError):
+                    self.engine.hmi.snapshot(self.binding)
 
     def test_offline_transaction_and_exact_rollback(self):
         result = self.commit()
@@ -562,10 +573,10 @@ class StuOfflineBridgeTests(unittest.TestCase):
 
     def test_unverified_proofs_delta_or_binding_never_publish(self):
         run = self.scan()
-        for field, value in (("proofs", {"before_roundtrip_exact": True}), ("table_count", 11),
+        for field, value in (("proofs", {"before_roundtrip_exact": True}), ("table_count", 0), ("table_count", True),
                              ("supported_archives_roundtrip", False), ("independent_readback", False),
                              ("changes", self.delta[:1]), ("project_sha256", "f" * 64),
-                             ("allocations", [dict(path=self.native, name="设备0_PLC_Tags_表_T", id=99, kind=1, access=2)])):
+                             ("allocations", [dict(path=self.native, name="设备0_PLC1_Tags_表_T", id=99, kind=1, access=2)])):
             def altered(*args):
                 rows, info = self.staged(*args)
                 if info["committed"]:
@@ -630,7 +641,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
               patch("engine.adapters.hmi.s7_cache.scan_manifest", return_value={}),
               patch.object(real, "SimaticML") as reader):
             reader.return_value.read.return_value = ([self.tag],)
-            for locked, name in ((True, "手工温度"), (False, "设备0_PLC_Tags_表_T")):
+            for locked, name in ((True, "手工温度"), (False, "现场温度")):
                 tag = replace(self.tag, alias_locked=locked, hmi_var_name=name)
                 item = replace(self.item, new_tag=tag, alias_locked=locked, hmi_var_name=name)
                 real._manifest(binding, self.root, [item])
@@ -767,7 +778,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
     def test_online_note_uses_readback_but_offline_unexpected_note_rejected(self):
         item = replace(self.item, new_tag=replace(self.tag, comment="备用", content_hash=""))
         actual = replace(self.channel, comment="")
-        allocations = [dict(name="设备0_PLC_Tags_表_T", kind=1, access=2, path=self.native, id=42)]
+        allocations = [dict(name="设备0_PLC1_Tags_表_T", kind=1, access=2, path=self.native, id=42)]
         with self.assertRaisesRegex(ValueError, "回读不一致"):
             real._verified_adds([item], [actual], allocations, False)
         mapped, = real._verified_adds([item], [actual], allocations, False, online=True)
@@ -827,13 +838,13 @@ class StuOfflineBridgeTests(unittest.TestCase):
     def test_online_compaction_and_rotated_sidecar_are_verified_before_restore(self):
         backup_id, image = self.online_publication()
         self.bak.write_bytes(b"vendor compacted backup")
-        with patch("engine.core.orchestrator._compare_closed_stu") as compare:
+        with patch("engine.core.orchestrator._compare_closed_stu", return_value=14) as compare:
             result = self.engine.rollback(self.bid, backup_id)
         self.assertEqual(compare.call_count, 2)
         self.assertEqual({c.args[1] for c in compare.call_args_list}, {self.target, self.bak})
         self.assertTrue(all(c.args[0] == image for c in compare.call_args_list))
-        self.assertEqual(result["rollback_verification"]["tables_checked"], 12)
-        self.assertEqual(result["rollback_verification"]["bak_tables_checked"], 12)
+        self.assertEqual(result["rollback_verification"]["tables_checked"], 14)
+        self.assertEqual(result["rollback_verification"]["bak_tables_checked"], 14)
         self.assertEqual(real._sha(self.target), self.sha)
         self.assertEqual(self.bak.read_bytes(), b"independent sidecar")
         self.assertFalse(self.db.list_mappings(self.bid))
@@ -846,7 +857,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
             self.engine.rollback(self.bid, backup_id, published_copy=other)
         delta = dict(left_sha256=real._sha(image), right_sha256=real._sha(self.target),
                      count=1, changes=[{"table": "System"}], source_written=False, equal=False)
-        with patch.object(real, "_baseline", return_value=dict(table_count=12, fingerprints="fp")), \
+        with patch.object(real, "_baseline", return_value=dict(table_count=11, fingerprints="fp")), \
                 patch.object(real, "_ps", return_value=delta), self.assertRaises(ValueError):
             self.engine.rollback(self.bid, backup_id)
         self.assertEqual(self.target.read_bytes(), b"compacted")
@@ -858,7 +869,7 @@ class StuOfflineBridgeTests(unittest.TestCase):
         self.bak.unlink()
         delta = dict(left_sha256=real._sha(image), right_sha256=real._sha(self.target),
                      count=0, changes=[], source_written=False, equal=True)
-        with patch.object(real, "_baseline", return_value=dict(table_count=12, fingerprints="fp")), \
+        with patch.object(real, "_baseline", return_value=dict(table_count=11, fingerprints="fp")), \
                 patch.object(real, "_ps", return_value=delta):
             result = self.engine.rollback(self.bid, backup_id)
         self.assertEqual(result["sha256"], self.sha)
@@ -875,7 +886,7 @@ class StuLifecycleTests(unittest.TestCase):
                            editor=str(self.root / "McgsSetStu.exe"))
         self.connection.write_text(json.dumps(dict(family="stu", status="connected", target=self.target)))
         self.project = str(self.root / "fixture.MCS")
-        self.binding = BindingConfig(hmi_mode="online_stu", hmi_project_path=self.project,
+        self.binding = BindingConfig(hmi_device="设备0", hmi_mode="online_stu", hmi_project_path=self.project,
                                      hmi_options={"connection": str(self.connection)})
         self.state = dict(ok=True, engine_family="McgsStu", op=StuBridge.STATE,
                           project_path=self.project, application_project_path=self.project,

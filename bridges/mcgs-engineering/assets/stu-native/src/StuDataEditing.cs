@@ -28,10 +28,57 @@ namespace McgsInternalBridge {
             [return: MarshalAs(UnmanagedType.I1)]
             private delegate bool SaveDataModule(IntPtr service);
 
+            private sealed class StuNameComparer : IEqualityComparer<string> {
+                internal static readonly StuNameComparer Instance = new StuNameComparer();
+                public bool Equals(string a, string b) {
+                    return a == b || (a != null && b != null && StuS7PlusCaseFold.Fold(a) == StuS7PlusCaseFold.Fold(b));
+                }
+                public int GetHashCode(string text) { return StuS7PlusCaseFold.Fold(text).GetHashCode(); }
+            }
+
+            private sealed class StatusSlots {
+                private readonly HashSet<string> names = new HashSet<string>(StuNameComparer.Instance);
+                private readonly HashSet<int> ids = new HashSet<int>();
+
+                internal void Add(IEnumerable<ChannelRecord> rows) {
+                    foreach (var row in rows) {
+                        if (row.ChIndex != -2 || String.IsNullOrEmpty(row.VarName)) continue;
+                        names.Add(row.VarName);
+                        // Zero is also the host's uninitialized channel reference.
+                        if (row.ObjId > 0) ids.Add(row.ObjId);
+                    }
+                }
+
+                internal bool Protects(string name, int id = -1) {
+                    return (name != null && (name.StartsWith("$", StringComparison.Ordinal) || names.Contains(name))) ||
+                        ids.Contains(id);
+                }
+
+                internal static StatusSlots Collect(IEnumerable<DeviceRecord> devices) {
+                    var slots = new StatusSlots();
+                    foreach (var dev in devices) slots.Add(dev.Channels);
+                    return slots;
+                }
+            }
+
+            private StatusSlots ReadStatusSlots() {
+                return StatusSlots.Collect(EnumerateDevices(DeviceDocument(DeviceManager()), true));
+            }
+
+            private StatusSlots CatalogStatusSlots(Dictionary<string, object> result) {
+                try { return ReadStatusSlots(); }
+                catch (InvalidOperationException error) {
+                    // A data-only catalog can still be viewed without a live device document.
+                    result["status_slots_warning"] = error.Message;
+                    return new StatusSlots();
+                }
+            }
+
             private sealed class VariableRecord {
                 internal readonly IntPtr Object;
                 internal int Index, Id, Kind;
                 internal string Name, Comment, Unit, Initial;
+                internal bool IsSystem, Ambiguous;
 
                 internal VariableRecord(IntPtr pointer, int index) { Object = pointer; Index = index; }
                 internal string Field(string field) {
@@ -46,7 +93,8 @@ namespace McgsInternalBridge {
                 internal Dictionary<string, object> Value() {
                     return new Dictionary<string, object> {
                         {"index", Index}, {"native_id", Id}, {"native_type", Kind}, {"name", Name},
-                        {"comment", Comment}, {"unit", Unit}, {"initial_text", Initial}
+                        {"comment", Comment}, {"unit", Unit}, {"initial_text", Initial},
+                        {"is_system", IsSystem || Name.StartsWith("$", StringComparison.Ordinal)}
                     };
                 }
             }
@@ -79,17 +127,21 @@ namespace McgsInternalBridge {
                         return;
                     }
 
-                    Require(options.Count == (editing ? 5 : 3) && options.ContainsKey("name") && options.ContainsKey("native_id") &&
+                    Require(options.ContainsKey("name") && options.ContainsKey("native_id") &&
                         options.ContainsKey("native_type") && (!editing || (options.ContainsKey("before") && options.ContainsKey("after"))),
                         "The Stu data action requires the current variable name, ID and type and exact edit preimage.");
                     string name = NativeEngineeringDeliveryLayout.Value(options, "name");
                     int id = StuNativeProfile.Number(options["native_id"]), kind = StuNativeProfile.Number(options["native_type"]);
                     int index = FindVariable(objects, name, id, kind, editing);
                     original = ReadVariableRecord(objects[index], index);
+                    original.IsSystem = (editing ? ReadStatusSlots() : CatalogStatusSlots(result)).Protects(original.Name, original.Id);
                     result["record"] = original.Value();
                     if (!editing) return;
 
+                    Require(!original.IsSystem, "Cannot edit a system or device status variable.");
                     Require(kind == 1 || kind == 2 || kind == 3, "Only original Stu scalar variables support these edits.");
+                    bool save = ReadBoolOption(options, "save", true);
+                    bool allowDirty = ReadBoolOption(options, "allow_dirty", false);
                     var changes = PlanVariableText(options, original);
                     if (changes.Count == 0) {
                         result["operation_phase"] = "complete";
@@ -105,21 +157,26 @@ namespace McgsInternalBridge {
                         Abi.CheckSlot(service, "data_service", DataTextSetterSlot(change.Field), function);
                         change.Setter = Abi.Bind<SetVariableText>(function);
                     }
-                    Abi.CheckSlot(service, "data_service", 2, "save_data_module");
-                    Abi.CheckSlot(service, "data_service", 40, "set_data_module_dirty");
-                    Abi.CheckSlot(service, "data_service", 42, "prepare_data_save");
+                    if (save) {
+                        Abi.CheckSlot(service, "data_service", 2, "save_data_module");
+                        Abi.CheckSlot(service, "data_service", 40, "set_data_module_dirty");
+                        Abi.CheckSlot(service, "data_service", 42, "prepare_data_save");
+                        Abi.CheckSlot(context.Root, "root", 27, "set_root_modified");
+                        Abi.CheckSlot(context.Root, "root", 34, "save_root");
+                    }
                     Abi.CheckSlot(context.Root, "root", 26, "lifecycle_root_is_modified");
-                    Abi.CheckSlot(context.Root, "root", 27, "set_root_modified");
-                    Abi.CheckSlot(context.Root, "root", 34, "save_root");
                     var baseline = new List<VariableRecord>(objects.Count);
                     for (int i = 0; i < objects.Count; i++) baseline.Add(i == index ? original : ReadVariableRecord(objects[i], i));
                     var isModified = Abi.Bind<LifecycleIsModified>("lifecycle_root_is_modified");
                     IntPtr frame;
                     workbench = OpenAuthoringWorkbench(mainWindow, result, "authoring_data_list_index", "data_window_workbench", out frame);
                     workbench.Activate();
-                    Require(DataManager() == manager && isModified(context.Root) == 0 && DataDirty(manager) == 0,
-                        "The current Stu project or real-time database has unsaved changes.");
-                    result["clean_open_documents"] = VerifyOpenChildrenClean(Abi, frame, isModified, false);
+                    Require(DataManager() == manager, "The active Stu data manager changed.");
+                    if (save && !allowDirty) {
+                        Require(isModified(context.Root) == 0 && DataDirty(manager) == 0,
+                            "The current Stu project or real-time database has unsaved changes.");
+                        result["clean_open_documents"] = VerifyOpenChildrenClean(Abi, frame, isModified, false);
+                    }
                     RequireVariableSelection(manager, original);
                     VerifyVariableRecord(original, ReadVariableRecord(original.Object, index), null);
 
@@ -138,10 +195,10 @@ namespace McgsInternalBridge {
                     RequireVariableSelection(manager, original);
                     VerifyVariableRecord(original, ReadVariableRecord(original.Object, index), changes);
                     workbench.RequireTargetActive();
-                    SaveVariableChanges(manager, service, result);
-                    Require(DataManager() == manager, "The original Stu data manager changed after saving.");
+                    if (save) SaveVariableChanges(manager, service, result);
+                    Require(DataManager() == manager, "The original Stu data manager changed during the edit.");
                     var final = ReadVariablePointers(manager);
-                    Require(final.Count == baseline.Count, "The original Stu data count changed after saving.");
+                    Require(final.Count == baseline.Count, "The original Stu data count changed during the edit.");
                     for (int i = 0; i < final.Count; i++)
                         VerifyVariableRecord(baseline[i], ReadVariableRecord(final[i], i), i == index ? changes : null);
                     result["unselected_native_records_verified"] = true;
@@ -149,7 +206,7 @@ namespace McgsInternalBridge {
                     result["operation_phase"] = "refresh_data_workbench";
                     workbench.RefreshTarget();
                     result["operation_phase"] = "complete";
-                    result["status"] = "applied_and_saved";
+                    result["status"] = save ? "applied_and_saved" : "applied_unsaved";
                 } catch (InvalidOperationException error) {
                     if (editing) {
                         FailPageWrite(result, error);
@@ -226,7 +283,7 @@ namespace McgsInternalBridge {
                     var pointer = objects[i];
                     int currentId = context.Word(pointer, "data_native_id");
                     if (currentId == id) idCount++;
-                    if (context.Text(pointer, "data_name") != name) continue;
+                    if (!StuNameComparer.Instance.Equals(context.Text(pointer, "data_name"), name)) continue;
                     Require(index < 0 && currentId == id && context.Word(pointer, "data_native_type") == kind,
                         "The exact original Stu variable name, ID and type are ambiguous or changed.");
                     index = i;
@@ -247,19 +304,21 @@ namespace McgsInternalBridge {
             }
 
             private void ReadVariableCatalog(IntPtr manager, List<IntPtr> objects, Dictionary<string, object> options, Dictionary<string, object> result) {
-                foreach (string key in options.Keys)
-                    Require(key == "name" || key == "offset" || key == "limit", "The Stu data catalog accepts name, offset and limit.");
                 string name = options.ContainsKey("name") ? NativeEngineeringDeliveryLayout.Value(options, "name") : String.Empty;
                 int offset = options.ContainsKey("offset") ? StuNativeProfile.Number(options["offset"]) : 0;
                 int limit = options.ContainsKey("limit") ? StuNativeProfile.Number(options["limit"]) : 256;
-                Require(offset >= 0 && offset <= objects.Count && limit > 0 && limit <= 4096, "The requested Stu data catalog page is invalid.");
+                Require(offset >= 0 && offset <= objects.Count && limit > 0, "The requested Stu data catalog page is invalid.");
+                var slots = CatalogStatusSlots(result);
                 var records = new List<object>();
                 int next = offset;
                 while (next < objects.Count && records.Count < limit) {
                     int index = next++;
                     var pointer = objects[index];
-                    if (name.Length == 0 || context.Text(pointer, "data_name").IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0)
-                        records.Add(ReadVariableRecord(pointer, index).Value());
+                    if (name.Length == 0 || context.Text(pointer, "data_name").IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) {
+                        var record = ReadVariableRecord(pointer, index);
+                        record.IsSystem = slots.Protects(record.Name, record.Id);
+                        records.Add(record.Value());
+                    }
                 }
                 result["data_count"] = objects.Count;
                 result["offset"] = offset;

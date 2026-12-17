@@ -62,9 +62,9 @@ class CompiledIds(unittest.TestCase):
         work = Path(self.enterContext(TemporaryDirectory()))
         mcs = work / "fixture.MCS"
         mcs.write_bytes(b"local")
-        binding = BindingConfig(hmi_mode="offline_mcs", hmi_project_path=str(mcs))
+        binding = BindingConfig(hmi_device="设备0", hmi_mode="offline_mcs", hmi_project_path=str(mcs))
         bridge = McgsStuCleanupBridge(work_root=work)
-        old = dict(channels=[], variables=[], reference_map={}, receipt={"table_count": 12})
+        old = dict(channels=[], variables=[], reference_map={}, receipt={"table_count": 3})
         with patch.object(bridge, "_stage", return_value=old):
             bridge.read_offline(binding)
             with self.assertRaisesRegex(ValueError, "独立核验"):
@@ -85,7 +85,9 @@ class IsolatedCompiledIds(unittest.TestCase):
     def check_bound(self, source, binding, count):
         bridge, b = self.isolate(source, binding)
         inventory = bridge.read_offline(b, require_compiled_ids=True)
-        self.assertEqual(inventory.receipt["table_count"], 12)
+        from engine.adapters.hmi.jet_inventory import _tables
+        from engine.core.hmi_reference_scanner import _Jet
+        self.assertEqual(inventory.receipt["table_count"], len(_tables(_Jet(Path(b.hmi_project_path).read_bytes()))))
         self.assertTrue(inventory.receipt["channel_obj_ids_verified"])
         self.assertEqual(inventory.receipt["compiled_channel_count"], count)
         self.assertEqual(len(inventory.channels), count)
@@ -94,7 +96,7 @@ class IsolatedCompiledIds(unittest.TestCase):
 
     @unittest.skipUnless(native_enabled() and four_point_sample().is_file(), "需要原厂隔离样本")
     def test_uncompiled_g2_still_readable_for_planning_only(self):
-        b = BindingConfig(hmi_mode="offline_mcs", plc_cpu="G2_PLC_1")
+        b = BindingConfig(hmi_device="设备0", hmi_mode="offline_mcs", plc_cpu="G2_PLC_1")
         reader, b = self.isolate(four_point_sample(), b)
         self.assertEqual(len(reader.read_offline(b).channels), 4)
         with self.assertRaisesRegex(RuntimeError, "原始变量编号"):
@@ -103,9 +105,9 @@ class IsolatedCompiledIds(unittest.TestCase):
     @unittest.skipUnless(native_enabled() and sample("R8_PROJECT").is_file(), "需要 R8 隔离样本")
     def test_s7plus_with_unbound_status(self):
         self.check_bound(sample("R8_PROJECT"),
-                         BindingConfig(hmi_mode="offline_mcs"), 7329)
+                         BindingConfig(hmi_device="设备0", hmi_mode="offline_mcs"), 7329)
 
     @unittest.skipUnless(native_enabled() and sample("FREETAG_PROJECT").is_file(), "需要 FreeTag 隔离样本")
     def test_freetag_wire_ids(self):
         self.check_bound(sample("FREETAG_PROJECT"),
-                         BindingConfig(plc_platform="inovance_ifa", hmi_mode="offline_mcs"), 1264)
+                         BindingConfig(hmi_device="设备0", plc_platform="inovance_ifa", hmi_mode="offline_mcs"), 1264)

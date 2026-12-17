@@ -16,6 +16,7 @@ public partial class BindingWindow
 
     private CancellationTokenSource? _catalogRequest, _inspectionRequest;
     private DriverCompatibility? _engineCheck;
+    private DriverSpec[]? _drivers;
     private string? _catalogError;
     private HmiInspection? _inspection;
     private string? _inspectionPlc;
@@ -32,7 +33,7 @@ public partial class BindingWindow
         PlcPlatform.SelectionChanged += (_, _) =>
         {
             UpdateSource();
-            if (_inspection != null) ShowDevices(SelectedDevice?.DeviceRow);
+            if (_inspection != null) ShowDevices(SelectedDevice);
             RefreshCompatibility();
         };
         HmiPlatform.SelectionChanged += (_, _) =>
@@ -43,10 +44,15 @@ public partial class BindingWindow
         };
         HmiMode.SelectionChanged += (_, _) =>
         {
-            if (_inspection != null) ShowDevices(SelectedDevice?.DeviceRow);
+            if (_inspection != null) ShowDevices(SelectedDevice);
             RefreshCompatibility();
         };
-        HmiPath.TextChanged += (_, _) => ResetInspection();
+        HmiPath.TextChanged += (_, _) =>
+        {
+            if (_inspectionRequest == null && EngineApiClient.SamePath(
+                _inspection?.HmiProjectPath ?? Result.HmiProjectPath, HmiPath.Text)) return;
+            ResetInspection();
+        };
         HmiDevice.TextChanged += (_, _) => UpdateManualHint();
         HmiDriver.SelectionChanged += (_, _) =>
         {
@@ -79,14 +85,11 @@ public partial class BindingWindow
 
     private void SetDriverChoices(string driver, DriverSpec[]? catalog = null)
     {
-        var choices = new Dictionary<string, string>();
-        foreach (var local in DriverCatalog.List(_hmi))
-        {
-            var spec = catalog?.FirstOrDefault(s => s.DriverId == local.DriverId) ?? local;
-            choices[local.DriverId] = local.DriverId == "auto"
-                ? "自动匹配"
-                : $"{Display.Friendly(spec.DisplayName)}   ·   {DriverCatalog.Addressing(spec.AddressingMode)}";
-        }
+        _drivers = catalog ?? _drivers;
+        var choices = new Dictionary<string, string> { ["auto"] = "自动匹配" };
+        foreach (var spec in _drivers ?? DriverCatalog.List(_hmi))
+            if (spec.DriverId != "auto")
+                choices[spec.DriverId] = $"{Display.Friendly(spec.DisplayName ?? spec.DriverId)}   ·   {DriverCatalog.Addressing(spec.AddressingMode)}";
         if (!choices.ContainsKey(driver)) choices[driver] = DriverCatalog.Label(driver);
         _updating = true;
         if (HmiDriver.ItemsSource is not Dictionary<string, string> existing || !existing.SequenceEqual(choices))
@@ -112,7 +115,7 @@ public partial class BindingWindow
             return;
         }
         if (_api == null) { ShowCompatibility(); return; }
-        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         _catalogRequest = request;
         CatalogSource.Text = "正在核对…";
         ShowCompatibility();
@@ -120,7 +123,7 @@ public partial class BindingWindow
         {
             var catalog = await _api.GetDriversAsync(_plc, _hmi, SelectedDriver, Mode, request.Token);
             if (_catalogRequest != request) return;
-            _engineCheck = catalog.Compatibility;
+            _engineCheck = DriverSelection.FromCatalog(catalog, SelectedDriver);
             CatalogSource.Text = catalog.IsFallback ? "内置驱动表 · 服务版本较旧" : "本地服务驱动表";
             SetDriverChoices(SelectedDriver, catalog.Drivers);
         }
@@ -146,9 +149,10 @@ public partial class BindingWindow
     private void ShowCompatibility()
     {
         var result = Compatibility();
-        IfaFields.Visibility = result.ResolvedDriver == "inovance_freetag" ? Visibility.Visible : Visibility.Collapsed;
+        IfaFields.Visibility = _plc == PlatformOptions.Ifa ? Visibility.Visible : Visibility.Collapsed;
         Direction.Visibility = DirectionLabel.Visibility =
-            result.ResolvedDriver == "siemens_s7plus" ? Visibility.Visible : Visibility.Collapsed;
+            (_drivers?.FirstOrDefault(d => d.DriverId == result.ResolvedDriver)?.SupportsS7PlusDirectionPolicy
+                ?? result.ResolvedDriver == "siemens_s7plus") ? Visibility.Visible : Visibility.Collapsed;
         bool readOnly = result.Compatible && !result.RealWriteSupported;
         ModeHint.Text = readOnly ? "更改写入方式也不会修改触摸屏工程。"
             : HmiMode.SelectedValue switch
@@ -156,13 +160,14 @@ public partial class BindingWindow
                 "auto" => "触摸屏工程已打开时在线同步并编译检查。未打开时先备份，再离线写入。",
                 "online" => "请先用 MCGS 打开触摸屏工程。在线同步后，编译检查无错误才保存。",
                 "offline" => "请先关闭触摸屏工程。写入前会自动备份，工程被占用时不会写入。写入后请打开组态软件编译检查。",
-                _ => "请选择写入方式。"
+                _ => "写入方式由服务提供，请核对当前工程和设备。"
             };
         PolicyHint.Text = readOnly ? "当前只能查看对比结果，两种方式都不会写入工程。"
             : "自动同步时，画面或脚本用到的变量仍需手动勾选。手动确认时，所有变更都要先勾选。";
         var (title, ink, fill) = (_catalogError != null || !result.Compatible, readOnly) switch
         {
-            (true, _) => ("暂时无法保存", "#A72532", "#FDE8EC"),
+            (true, _) when !result.Compatible => ("暂时无法保存", "#A72532", "#FDE8EC"),
+            (true, _) => ("驱动信息未核实，保存时由服务检查", "#874500", "#FFF1D3"),
             (_, true) => ("仅查看对比（暂不支持写入）", "#874500", "#FFF1D3"),
             _ => ("支持同步到触摸屏工程", "#086444", "#E3F6EE")
         };
@@ -171,8 +176,8 @@ public partial class BindingWindow
         CompatibilityTitle.Text = SelectedDriver == "auto" && _catalogError == null
             ? $"{title}  ·  推荐 {DriverCatalog.Label(result.RecommendedDriver)}" : title;
         CompatibilityHint.Text = Display.Friendly(_catalogError ?? result.Reason);
-        SaveButton.IsEnabled = _cpuRequest == null && _inspectionRequest == null && _catalogRequest == null && _catalogError == null
-            && result.Compatible && (_inspection == null || SelectedDevice != null);
+        SaveButton.IsEnabled = _cpuRequest == null && _inspectionRequest == null && _catalogRequest == null && HmiMode.SelectedItem != null
+            && result.Compatible && (_inspection is null or { DeviceCount: 0 } || SelectedDevice != null);
         // Keep the reason visible in the fixed footer when the relevant fields have scrolled off screen.
         SaveButton.ToolTip = SaveButton.IsEnabled ? null
             : _cpuRequest != null ? "正在查找 CPU…"
@@ -194,7 +199,7 @@ public partial class BindingWindow
     {
         if (_inspection != null || _inspectionRequest != null ||
             DriverSelection.Row(Result) is not { Length: > 0 } row ||
-            !string.Equals(Result.HmiProjectPath, HmiPath.Text.Trim().Trim('"'), StringComparison.OrdinalIgnoreCase)) return;
+            !EngineApiClient.SamePath(Result.HmiProjectPath, HmiPath.Text)) return;
         DeviceNote(HmiDevice.Text.Trim() == Result.HmiDevice && SelectedDriver == Result.HmiDriver
             ? $"当前设备为第 {row} 行的“{Result.HmiDevice}”。可点“查找设备”核对驱动。"
             : $"设备名称或驱动已更改。保存后不再使用第 {row} 行，可点“查找设备”重新选择。");
@@ -203,7 +208,7 @@ public partial class BindingWindow
     private void ResetInspection()
     {
         CancelRequest(ref _inspectionRequest);
-        if (_inspection != null || DriverSelection.Row(Result) != null && Result.HmiDevice == HmiDevice.Text)
+        if (_inspection is { DeviceCount: > 0 } || DriverSelection.Row(Result) != null && Result.HmiDevice == HmiDevice.Text)
             HmiDevice.Clear();
         _inspection = null;
         _inspectionPlc = null;
@@ -221,15 +226,17 @@ public partial class BindingWindow
         if (_api == null || _inspectionRequest != null) return;
         var path = HmiPath.Text.Trim().Trim('"');
         var ext = _hmi == "mcgs_pro" ? ".MCP" : ".MCS";
-        if (!Path.IsPathFullyQualified(path) || !path.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+        if (!PlatformOptions.IsFullPath(path))
         {
             Reject(HmiPath, $"请先选择 {ext} 工程文件。");
             return;
         }
         ValidationError.Text = "";
         // A failed second probe must not leave a formerly selected row available to submit.
+        var previous = SelectedDevice;
+        var previousName = HmiDevice.Text;
         if (_inspection != null) ResetInspection();
-        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(180));
         _inspectionRequest = request;
         var plc = _plc;
         InspectButton.IsEnabled = false;
@@ -246,7 +253,16 @@ public partial class BindingWindow
             }
             _inspection = found;
             _inspectionPlc = plc;
-            ShowDevices(null);
+            if (previous == null && previousName == Result.HmiDevice)
+                previous = DriverSelection.SavedDevice(Result, found);
+            ShowDevices(previous);
+            if (SelectedDevice is { } selected)
+            {
+                HmiDevice.Text = selected.DeviceName;
+                SetDriverChoices(selected.DriverId);
+                RefreshCompatibility();
+            }
+            else if (found.DeviceCount == 0) HmiDevice.Text = previousName;
         }
         catch (Exception ex)
         {
@@ -267,7 +283,7 @@ public partial class BindingWindow
         }
     }
 
-    private void ShowDevices(string? keepRow)
+    private void ShowDevices(HmiDeviceInfo? previous)
     {
         if (_inspection == null) return;
         // Module and device identity belong to the HMI. Compatibility belongs to the queried PLC only.
@@ -281,16 +297,16 @@ public partial class BindingWindow
                 (true, true) => ("✓ 支持同步", "#086444"), (true, false) => ("仅查看对比（暂不支持写入）", "#874500"), _ => ("× 不匹配", "#A72532")
             };
             return new DeviceChoice(device,
-                $"第 {device.DeviceRow} 行   ·   {device.DeviceName}   ·   {Display.Friendly(device.DriverDisplayName)}   ·   {DriverCatalog.Addressing(device.AddressingMode)}",
+                $"第 {device.DeviceRow} 行   ·   {device.Location}   ·   {Display.Friendly(device.DriverDisplayName)}   ·   {DriverCatalog.Addressing(device.AddressingMode)}",
                 state, color, $"{device.ChannelCount} 个通道\n{Display.Friendly(check.Reason)}");
         }).ToArray();
         _updating = true;
         Devices.ItemsSource = choices;
-        Devices.SelectedItem = choices.FirstOrDefault(x => x.Device.DeviceRow == keepRow);
+        Devices.SelectedItem = choices.FirstOrDefault(x => DriverSelection.SameDevice(x.Device, previous));
         _updating = false;
         Devices.Visibility = DeviceLabel.Visibility = choices.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        HmiDevice.IsReadOnly = true;
-        if (SelectedDevice == null) HmiDevice.Clear();
+        HmiDevice.IsReadOnly = choices.Length > 0;
+        if (choices.Length > 0 && SelectedDevice == null) HmiDevice.Clear();
         ShowSelection();
     }
 
@@ -300,7 +316,7 @@ public partial class BindingWindow
         if (SelectedDevice is { } device)
             DeviceNote($"第 {device.DeviceRow} 行   ·   {device.ChannelCount} 个通道");
         else if (_inspection.DeviceCount == 0)
-            DeviceNote("没有找到设备，请核对触摸屏工程。", true);
+            DeviceNote("没有找到设备，可手动填写名称，留空时自动匹配唯一设备。", true);
         else
             DeviceNote($"找到 {_inspection.DeviceCount} 台设备。选中后会自动填入设备名称、驱动和行号。");
     }

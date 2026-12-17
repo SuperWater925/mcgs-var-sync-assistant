@@ -31,7 +31,9 @@ class SidecarRotationTests(unittest.TestCase):
         Path(str(project) + ".user.bak").write_bytes(b"preferences")
         record = create_backup(project, root / "独立 快照")
         self.assertEqual(record["source_sha256"], sha256(BEFORE).hexdigest())
-        self.assertEqual(json.loads(Path(record["manifest_path"]).read_bytes()), record)
+        from engine.core.rollback import read_manifest
+        self.assertEqual(read_manifest(record["manifest_path"]), record)
+        self.assertEqual(json.loads(Path(record["manifest_path"]).read_bytes())["manifest_path"], "manifest.json")
         self.assertEqual(Path(record["backup_path"]).name, "original" + suffix)
         if present:
             payload = Path(record["bak_path"])

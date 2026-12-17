@@ -4,7 +4,8 @@ using System.Collections.Generic;
 using System.Linq;
 
 namespace McgsInternalBridge.StuDeletion {
-    // Parse application-level options only. No live provider is registered in this candidate.
+    // Shared request schema. The live dispatcher verifies per-action ABI
+    // capabilities. A detached schema check cannot grant native access.
     public static class DeleteContract {
         public const string ChannelAction = "device-channel-delete";
         public const string DataAction = "data-delete-batch";
@@ -12,9 +13,13 @@ namespace McgsInternalBridge.StuDeletion {
 
         public static bool Recognizes(string op) { return op==ChannelAction || op==DataAction; }
         public static void Describe(Dictionary<string,object> features) {
-            foreach(var op in new[]{ChannelAction,DataAction}) features[op]=new Dictionary<string,object> {
-                {"state","unavailable"},{"native_action_executed",false},{"reason",Unavailable}
-            };
+            foreach(var op in new[]{ChannelAction,DataAction}) {
+                // Preserve live capability evidence, including its diagnostic.
+                if(features.ContainsKey(op)) continue;
+                features[op]=new Dictionary<string,object> {
+                    {"state","unavailable"},{"native_action_executed",false},{"reason",Unavailable}
+                };
+            }
         }
 
         private static bool Label(string s) {
@@ -56,7 +61,6 @@ namespace McgsInternalBridge.StuDeletion {
                 if(tags) {
                     var name=target as string;
                     if(!Label(name)) return "bad_name";
-                    if(name=="通讯状态") return "protected_channel";
                     if(!names.Add(name)) return "duplicate_target";
                     channels.Add(name);
                 } else {

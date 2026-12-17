@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 import struct
+import re
 
 
 def require(ok, message):
@@ -38,27 +39,29 @@ def target_device(catalog, device, identity=None):
             and catalog.get("write_attempted") is False and isinstance(devices, list)
             and catalog.get("node_count", len(devices)) == len(devices), "Incomplete Pro device-catalog")
     if identity is not None:
-        require(isinstance(identity, dict) and identity.keys() == {"path", "uid"},
-                "Device identity requires exactly path and uid")
-    matches, others, seen = [], [], set()
+        require(isinstance(identity, dict) and {"path", "uid"} <= identity.keys()
+                and isinstance(identity["path"], list)
+                and all(isinstance(p, str) for p in identity["path"])
+                and isinstance(identity["uid"], str), "Device identity requires path and uid")
+    matches, others = [], []
     for row in devices:
         fields = row["native_fields"]
         name = fields["name"]
         path = row.get("path", [name])
         require(isinstance(path, list) and path and all(isinstance(p, str) and p for p in path)
                 and name == path[-1] == row.get("native_name", row.get("name")), "Inconsistent Pro device path")
-        key = tuple(p.casefold() for p in path)
-        require(key not in seen, "Duplicate Pro device path")
-        seen.add(key)
-        actual = {"path": path, "uid": fields["uid"]}
-        if name == device and (identity is None or actual == identity):
+        uid = fields.get("uid") or ""
+        key = tuple(p.casefold() for p in path), uid.casefold()
+        actual = {"path": path, "uid": uid}
+        if ((not device or device.casefold() in (name.casefold(), "/".join(path).casefold()))
+                and (identity is None or key == (tuple(p.casefold() for p in identity["path"]),
+                                                identity["uid"].casefold()))
+                and re.search(r"s7[ _.-]*(?:plus|\+).*\.ui$", PureWindowsPath(actual["uid"]).name, re.I)):
             matches.append((row, actual))
         else:
             others.append((path, fields, row.get("channels")))
     require(len(matches) == 1, "Select exactly one matching Pro device and UID with --device-path-file")
     row, actual = matches[0]
-    require(PureWindowsPath(actual["uid"]).name.casefold() == "siemens_s7plus_1200_1500_tag.ui",
-            "Target UID does not identify the Siemens S7Plus driver")
     return row, actual, others
 
 
@@ -69,27 +72,28 @@ def channels(row, typed, variables):
     require(isinstance(items, list) and isinstance(records, list)
             and integer(typed.get("channel_count")) and len(items) == len(records) == typed["channel_count"],
             "Incomplete S7Plus driver or SChlInfo catalog")
-    result, scalars = {}, set()
+    result, scalars, channel_ids = {}, set(), set()
     for index, (item, record) in enumerate(zip(items, records)):
         tag, name, ident = item["tag_name"], item["var_name"], item["var_id"]
         require(isinstance(tag, str) and tag and tag not in result and isinstance(name, str)
                 and integer(item["vector_index"]) and item["vector_index"] == index
-                and integer(item["ch_index"]) and item["ch_index"] == index
+                and integer(item["ch_index"]) and item["ch_index"] not in channel_ids
                 and integer(item["scalar_index"]) and item["scalar_index"] not in scalars
                 and integer(item["data_type"]) and integer(item["rw_dir"], high=2)
                 and integer(item["var_type"], 1, 3) and integer(ident), f"Invalid Pro S7Plus row {index}")
         scalars.add(item["scalar_index"])
+        channel_ids.add(item["ch_index"])
         # In memory +10h is the object ID and +14h the type. The following two
         # words have a different serialization order and are preserved verbatim.
         words = bytes.fromhex(record["scalar_uint32_bytes"])
-        require(len(words) == 16 and record["extension_null"] is True and len(record["strings"]) == 4
+        require(len(words) == 16 and len(record["strings"]) == 4
                 and record["strings"][:2] == [tag, name]
                 and struct.unpack_from("<II", words) == (ident, item["var_type"]),
                 f"Pro SChlInfo identity or type differs at {index}")
         variable = variables.get(name.casefold())
         require((not name and ident == 0xffffffff) or
-                (variable is not None and (variable["name"], variable["native_id"], variable["native_type"])
-                 == (name, ident, item["var_type"])), f"Invalid Pro ObjData binding for {tag}")
+                (variable is not None and (variable["native_id"], variable["native_type"])
+                 == (ident, item["var_type"])), f"Invalid Pro ObjData binding for {tag}")
         result[tag] = {k: item[k] for k in (
             "vector_index", "ch_index", "scalar_index", "var_name", "var_id", "var_type", "data_type", "rw_dir")}
     return result

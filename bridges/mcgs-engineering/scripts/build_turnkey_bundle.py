@@ -12,6 +12,8 @@ from pathlib import Path
 import shutil
 import zipfile
 
+from turnkey_bundle import _relative
+from turnkey_installation import executable_version
 from turnkey_publisher_assets import read_directory, shared_bridge_payload, stu_engine_payload
 
 
@@ -25,14 +27,34 @@ def dump(path, value):
 
 
 def copy_tree(source, target, *, exclude=()):
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns('.git', '__pycache__', '*.pyc', 'local-artifacts', *exclude))
+    root = Path(source).resolve(strict=True)
+    omitted = shutil.ignore_patterns('.git', '__pycache__', '*.pyc', 'local-artifacts', *exclude)
+
+    def ignore(folder, names):
+        ignored = omitted(folder, names)
+        current = Path(folder).resolve()
+        for name in set(names) - ignored:
+            entry = (Path(folder) / name).resolve(strict=True)
+            if not entry.is_relative_to(root) or entry == current or entry in current.parents:
+                raise ValueError('Source link escapes or recurses into the input: ' + name)
+        return ignored
+
+    shutil.copytree(root, target, ignore=ignore)
 
 
-def extract_zip(source, target):
-    target.mkdir(parents=True, exist_ok=False)
+def extract_zip(source, target, *, merge=False):
+    target.mkdir(parents=True, exist_ok=merge)
     with zipfile.ZipFile(source) as archive:
+        seen = set()
         for item in archive.infolist():
-            final = (target / item.filename).resolve()
+            parts = _relative(item.orig_filename)
+            if item.filename != item.orig_filename:
+                raise ValueError('Invalid archive member name')
+            folded = '/'.join(parts).casefold()
+            if folded in seen:
+                raise ValueError('Duplicate archive entry: ' + item.filename)
+            seen.add(folded)
+            final = target.joinpath(*parts).resolve()
             if not final.is_relative_to(target.resolve()) or ((item.external_attr >> 16) & 0o170000) == 0o120000:
                 raise ValueError('Non-contained archive entry: ' + item.filename)
         archive.extractall(target)
@@ -60,19 +82,23 @@ def assemble(args):
     if stu_build:
         stu_name, stu_assets = stu_engine_payload(source, read_directory(stu_build))
     target.mkdir(parents=True)
-    copy_tree(source, target / 'skill')
+    copy_tree(source, target / 'skill', exclude=('turnkey-location.json', 'bundle'))
     runtime = target / 'runtime'
     extract_zip(args.python_zip, runtime / 'python')
     extract_zip(args.powershell_zip, runtime / 'pwsh')
     # The embedded distribution isolates sys.path. Keep it portable while adding
     # package scripts/ABI modules without relying on an installed site package.
-    pth = next((runtime / 'python').glob('python*._pth'))
-    lines = pth.read_text(encoding='utf-8').splitlines()
-    lines = [line for line in lines if line.strip() not in ('#import site', 'import site')]
-    lines += ['Lib/site-packages', '../../skill/scripts', 'import site']
-    pth.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    configs = [path for path in (runtime / 'python').glob('python3*._pth')
+               if path.stem[7:].rstrip('t').isdigit() and int(path.stem[7:].rstrip('t')) >= 11]
+    if not configs:
+        raise ValueError('A Python 3.11+ embedded runtime is required')
+    for pth in configs:
+        lines = pth.read_text(encoding='utf-8-sig').splitlines()
+        lines = [line for line in lines if line.strip() not in ('#import site', 'import site')]
+        lines += ['Lib/site-packages', '../../skill/scripts', 'import site']
+        pth.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     packages = runtime / 'python/Lib/site-packages'
-    packages.mkdir(parents=True)
+    packages.mkdir(parents=True, exist_ok=True)
     # ._pth intentionally isolates an embedded interpreter, including dropping
     # the invoked script's sibling imports. Restore only ordinary script-dir
     # semantics (not cwd/PYTHONPATH/user-site) for all existing skill CLIs.
@@ -85,8 +111,7 @@ def assemble(args):
     for wheel in sorted(args.wheels.glob('*.whl')):
         if wheel.name.lower().startswith('rarfile-'):
             continue  # Publisher extraction helper, never a receiver dependency.
-        with zipfile.ZipFile(wheel) as archive:
-            archive.extractall(packages)
+        extract_zip(wheel, packages, merge=True)
     copy_tree(args.business, target / 'engine/business', exclude=('stu',) if stu_assets is not None else ())
     if bridge_assets is None:
         copy_tree(bridge_folder, target / 'engine/bridge')
@@ -105,17 +130,20 @@ def assemble(args):
         shutil.copy2(exe, target / 'tools' / exe.name)
     shutil.copy2(args.tools / 'McgsStart.exe', target / 'McgsStart.exe')
     products = []
-    for family, media, version, label in [
-        ('pro', args.pro_media, '3.5.2.12210', 'McgsPro 3.5.2.12210'),
-        ('stu', args.stu_media, '3.5.3.9198', 'McgsStu 3.5.3.9198 SP1'),
-    ]:
+    for family, media in [('pro', args.pro_media), ('stu', args.stu_media)]:
         dest = target / 'vendor' / family / 'media'
         copy_tree(media, dest)
         setup = dest / 'Setup.exe'
         editor_name = 'McgsSetPro.exe' if family == 'pro' else 'McgsSetStu.exe'
-        editor = dest / 'Bin' / editor_name
-        if not setup.is_file() or not editor.is_file():
-            raise ValueError('Incomplete vendor media: ' + family)
+        editors = [p for p in dest.rglob(editor_name) if p.is_file()]
+        if not setup.is_file() or len(editors) != 1:
+            raise ValueError('Incomplete or ambiguous vendor media: ' + family)
+        editor = editors[0]
+        try:
+            version = executable_version(editor).get('file_version')
+        except (OSError, ValueError, AttributeError):
+            version = None
+        label = ('Mcgs' + family.title() + ' ' + (version or '')).strip()
         products.append({'family': family, 'label': label, 'version': version,
                          'editor_name': editor_name,
                          'default_install_root': 'C:\\Mcgs' + ('Pro' if family == 'pro' else 'Stu'),
@@ -161,6 +189,8 @@ def assemble(args):
     if not args.zip:
         raise ValueError('--zip is required unless --stage-only is used')
     archive_path = args.zip.resolve()
+    if archive_path.is_relative_to(target):
+        raise ValueError('Archive cannot be written inside its input tree')
     if archive_path.exists():
         raise ValueError('Archive already exists')
     archive_path.parent.mkdir(parents=True, exist_ok=True)

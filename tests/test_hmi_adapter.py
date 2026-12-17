@@ -24,7 +24,7 @@ class HooksTests(unittest.TestCase):
             for kind, adapter, suffix in (("mcgs_stu", McgsStuAdapter(root), ".MCS"),
                                           ("mcgs_pro", McgsProAdapter(root), ".MCP")):
                 project = (root / ("test" + suffix)).resolve()
-                binding = BindingConfig(hmi_platform=kind, hmi_project_path=str(project))
+                binding = BindingConfig(hmi_device="设备0", hmi_platform=kind, hmi_project_path=str(project))
                 self.assertEqual(binding.hmi_mode, "auto")
                 self.assertFalse(hasattr(adapter, "store") or hasattr(adapter, "persist"))
                 with patch("engine.adapters.hmi.auto_route.resolve_route", side_effect=AssertionError("attach")):
@@ -51,7 +51,7 @@ class HooksTests(unittest.TestCase):
             root = Path(work)
             project = (root / "test.MCS").resolve()
             project.write_bytes(b"native target")
-            binding = BindingConfig(hmi_project_path=str(project))
+            binding = BindingConfig(hmi_device="设备0", hmi_project_path=str(project))
             resolved = replace(binding, hmi_mode="offline_mcs")
             with patch("engine.adapters.hmi.auto_route.resolve_route", return_value=resolved) as select, \
                     patch("engine.adapters.hmi.mcgs_stu_bridge.read_offline", return_value=([], {})) as read:
@@ -66,7 +66,7 @@ class HooksTests(unittest.TestCase):
         data = dict(records=[dict(name="TEMP", native_id=42, native_type=2)])
         channel, = McgsStuAdapter.from_catalogs(catalog, data, "设备0", cpu="PLC")
         self.assertEqual((channel.hmi_var_id, channel.hmi_var_name, channel.canonical_key),
-                         (42, "Temp", "tia::DB.X"))
+                         (42, "TEMP", "tia::DB.X"))
         self.assertIsNone(channel.references)
         with self.assertRaises(ValueError):
             McgsStuAdapter.from_catalogs(catalog, dict(records=[]), "设备0")
@@ -113,11 +113,11 @@ class TransactionTests(unittest.TestCase):
         self.engine = install_fakes(Orchestrator(self.db))
         self.addCleanup(self.engine.close)
         self.hmi = self.engine.hmi
-        self.b = self.engine.save_binding(BindingConfig(name="test", plc_project_path=str(self.root / "example.ap21"),
+        self.b = self.engine.save_binding(BindingConfig(hmi_device="设备0", plc_cpu="PLC", name="test", plc_project_path=str(self.root / "example.ap21"),
                                                          hmi_project_path=str(self.root / "example.MCS")))
         self.bid = self.b.binding_id
         self.first = self.engine.scan(self.bid, raw_root=self.raw, auto_execute_safe=True)
-        shutil.copyfile(self.raw / "changed_DB.xml", self.raw / "db/DB_工艺.xml")
+        shutil.copyfile(self.raw / "changed_DB.xml.input", self.raw / "db/DB_工艺.xml")
 
     def test_alias_lock_blocks_cascade_not_keep(self):
         channels = self.hmi.snapshot(self.b)
@@ -228,8 +228,7 @@ class TransactionTests(unittest.TestCase):
         explicit = replace(self.b, hmi_options={"naming_rules": rules})
         empty = replace(self.b, plc_filter={"naming_rules": {}})
         locked = replace(item, alias_locked=True, new_tag=replace(tag, alias_locked=True, hmi_var_name="主站_温度"))
-        native = replace(item, hmi_var_name="设备0_PLC_Blocks_DB_温度")
-        for binding, candidate in ((explicit, native), (self.b, locked)):
+        for binding, candidate in ((explicit, item), (self.b, locked)):
             self.assertEqual(self.hmi.execute(binding, [candidate]).accepted_ids, {candidate.item_id})
         for binding, candidate in (
             (explicit, replace(item, hmi_var_name="非规则结果")),

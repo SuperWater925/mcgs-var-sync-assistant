@@ -27,14 +27,14 @@ def _tables(jet):
     for row in jet.records(2):
         name = row["Name"]
         if row["Type"] in (4, 6):
-            raise ValueError("工程含外部链接表，无法使用离线 Jet 设备清单")
+            continue  # Never follow external database links.
         if row["Type"] != 1 or name.startswith("MSys"):
             continue
         if name in local or row["Id"] in local.values():
             raise ValueError("Jet 表名或表标识重复")
         local[name] = row["Id"]
-    if set(local) != _REQUIRED:
-        raise ValueError("需要完整的 12 张 MCGS 本地工程表")
+    if not _REQUIRED.issubset(local):
+        raise ValueError("缺少 System 或 WndDevice 核心表")
     return local
 
 
@@ -76,7 +76,7 @@ class JetInventory:
                     continue
                 if not references and value not in {"ObjData", "MCGSVER"}:
                     continue
-            elif type(value) is not int or (name == "WndDevice" and value <= 0):
+            elif type(value) is not int or (name == "WndDevice" and value < 0):
                 raise ValueError(f"无效的 {name} 行号")
             key = str(value)
             if (name, key) in self.rows:

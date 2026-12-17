@@ -332,11 +332,13 @@ class XmlTests(Inputs):
         for limits, code in [({"max_elements": 3}, "max_elements"), ({"max_depth": 2}, "max_depth")]:
             with self.subTest(limits=limits), self.assertRaisesRegex(ValueError, code):
                 self.reader.collect(binding(FIXTURES / "tc6.xml", **limits))
-        for bounds, code in [("0..999999999", "max_elements"), ("*", "invalid_array"), ("4..1", "invalid_array")]:
+        for bounds, code in [("0..999999999", "max_elements"), ("4..1", "invalid_array")]:
             with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, code):
                 self.parse(f'<NodeList><Node name="GVL.Value" type="ARRAY [{bounds}] OF BOOL"/></NodeList>')
-        with self.assertRaisesRegex(ValueError, "max_elements"):
-            CodesysPlcopenAdapter(max_elements=2).collect(binding(FIXTURES / "codesys.xml", max_elements=999))
+        self.assertGreater(len(CodesysPlcopenAdapter(max_elements=2).collect(
+            binding(FIXTURES / "codesys.xml", max_elements=999))), 2)
+        point, = self.parse('<NodeList><Node name="GVL.Value" type="ARRAY [*] OF BOOL"/></NodeList>')
+        self.assertEqual(point.eligibility, "pending_validation")
 
     def test_corrupt_empty_duplicate_and_dtd_input(self):
         for xml in ["<project>", "<project><globalVars/></project>", "<unknown/>",

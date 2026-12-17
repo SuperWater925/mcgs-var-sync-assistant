@@ -219,9 +219,9 @@ internal static class ReportTests
                 rename,
                 plan.Items[1],
                 new() { ItemId = "a1", Action = "ADD", ExecutionTier = "require_confirm",
-                    SymbolicPath = new string('温', 32), Reason = tooLong },
+                    SymbolicPath = new string('温', 32), CleanupMode = "name_conflict", Reason = tooLong },
                 new() { ItemId = "a2", Action = "ADD", ExecutionTier = "require_confirm",
-                    SymbolicPath = "急停", HmiVarName = "急停", Reason = duplicate },
+                    SymbolicPath = "急停", HmiVarName = "急停", CleanupMode = "name_conflict", Reason = duplicate },
                 orphan with { ItemId = "o5", BoundChannels = ["=设备0", "设备1 | 温度"], Blocked = true,
                     CleanupMode = "review_only", Reason = protectedChannel },
                 orphan with { ItemId = "o6", HmiVarName = "系统时间", IsSystem = true, HmiReferences = ["时钟画面"] }

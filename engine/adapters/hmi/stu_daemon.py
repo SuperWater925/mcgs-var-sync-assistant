@@ -9,7 +9,6 @@ from __future__ import annotations
 import atexit
 from contextlib import redirect_stderr, redirect_stdout
 import importlib
-from importlib.machinery import PathFinder, SourceFileLoader
 import io
 import json
 import os
@@ -27,44 +26,6 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from engine.bridge_paths import bridge_root
 from engine.adapters.hmi import stu_python as cli
-
-
-class _DeliveryReader:
-    """Limit buffered reads only for the audited, file-only layout module.
-
-    The installed sync CLI deliberately unloads this module before each
-    sync. Install this finder only in the private worker. Other versions
-    and all other imports retain their original behaviour.
-    """
-    audited = "073b9a490b5284b43e4cc87ef32e15e79cafe6e9138393fe9d75d0a04d47617d"
-
-    def __init__(self, script):
-        self.source = script.parent / "assets/pro-native-bridge/client/native_delivery_config.py"
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname != "native_delivery_config":
-            return None
-        spec = PathFinder.find_spec(fullname, path)
-        if (not spec or not isinstance(spec.loader, SourceFileLoader)
-                or Path(spec.origin) != self.source or cli.file_sha(self.source) != self.audited):
-            return spec
-        execute = spec.loader.exec_module
-
-        def load(module):
-            execute(module)
-            original = module._regular
-
-            def bounded(file, maximum):
-                # read(INT_MAX+1) allocates 2 GiB even for a 1 KiB scope
-                # file. Only tighten the limit. The vendor still reads one
-                # byte past it, checks stat/fstat before and after, rejects
-                # size changes and verifies every required digest.
-                return original(file, min(maximum, file.stat().st_size))
-
-            module._regular = bounded
-
-        spec.loader.exec_module = load
-        return spec
 
 
 def _env(values):
@@ -127,7 +88,6 @@ def _serve(script):
     sys.stdin = io.StringIO()
     scripts = script.parent / "scripts"
     sys.path.insert(0, str(scripts))
-    sys.meta_path.insert(0, _DeliveryReader(script))
     # Preload the parsers only. No connection reads, PID discovery or queue
     # submissions occur until the engine actually asks for an operation.
     for name in ("stu_native_client", "sync_plc_to_hmi_online"):

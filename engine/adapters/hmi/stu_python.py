@@ -70,13 +70,15 @@ def check_reuse(reuse, records, selected, devices=()):
 
     if not isinstance(reuse, dict) or not reuse.keys() <= selected.keys():
         raise RuntimeError("原地复用清单与选点不一致")
+    from engine.adapters.hmi.stu_bindings import protected_ids
+    protected = protected_ids(devices, records)
     names = set()
     for name, triple in reuse.items():
         if (protected_name(name) or not name or not isinstance(triple, (list, tuple))
                 or len(triple) != 3 or not all(type(n) is int for n in triple)):
             raise RuntimeError("原地复用目标受保护或缺少变量编号、索引、类型")
         ident, index, kind = triple
-        if (not 4 <= ident < 0xffffffff or not 0 <= index < len(records) or kind not in (1, 2, 3)
+        if (not 0 <= ident < 0xffffffff or ident in protected or not 0 <= index < len(records) or kind not in (1, 2, 3)
                 or type(selected[name]) is not int or selected[name] != kind or name.casefold() in names):
             raise RuntimeError(f"原地复用变量 {name} 编号、索引或类型不符")
         row = records[index]
@@ -98,6 +100,7 @@ def check_reuse(reuse, records, selected, devices=()):
 
 def _pre_write(review, receipts, project):
     """Gate the actual import, after the skill's own read-only checks."""
+    from engine.adapters.hmi.stu_bindings import aliases_match, creation_matches, device_candidates, same_cpu
     caps, devices, *pages, plan = receipts
     if (not pages or caps["op"] != "capabilities" or devices["op"] != "device-catalog"
             or plan["op"] != "device-s7plus-plan" or any(p["op"] != "data-catalog" for p in pages)
@@ -124,7 +127,7 @@ def _pre_write(review, receipts, project):
                                       for c in plan["channels"])):
         raise RuntimeError("写前选点与原有变量重名或已复用的原变量缺失，禁止覆盖")
     if review.get("fast") is True or reuse:
-        targets = [d for d in devices["devices"] if d["name"] == review["device"]]
+        targets = device_candidates(devices["devices"], review["device"], review.get("device_options"))
         if (len(targets) != 1 or targets[0]["is_tag_device"] is not True
                 or not (len(devices["devices"]) == devices["device_count"] == devices["total_device_count"])
                 or plan.get("status") != "planned" or plan.get("operation_phase") != "complete"
@@ -137,17 +140,18 @@ def _pre_write(review, receipts, project):
                  == review["channel_count"]) or any(c["tag"].casefold() in existing for c in plan["channels"])):
             raise RuntimeError("写前选点与原有通道或绑定重叠，禁止覆盖")
     actual = {c["tag"]: [c["var_name"], c["native_type"], c["rw_dir"]] for c in plan["channels"]}
-    if (plan["device"] != review["device"] or plan["live_project_key"] != review["cpu"]
-            or review["aliases"] is not None and plan["root_aliases"] != review["aliases"]
+    if (plan["device"] != review["device"] or not same_cpu(plan["live_project_key"], review["cpu"])
+            or review["aliases"] is not None and not aliases_match(plan["root_aliases"], review["aliases"], review["cpu"])
             or plan["apply_available"] is not True or plan["cache_sha256"] != review["cache_sha"]
             or not (plan["channels_before_count"] == review["channel_count"] == plan["existing_channels_preserved"])
             or not (len(requested) == len(plan["channels"]) == plan["selected_count"]
                     == plan["planned_channels_added"])
             or any(type(plan[k]) is not int for k in ("planned_channels_added", "planned_variables_created",
                                                       "selected_count"))
-            or plan["planned_variables_created"] != len(requested) - len(reuse)
+            or plan["planned_variables_created"] != len({v[0].casefold() for v in requested.values()}) - len(reuse)
+            or not creation_matches(plan["channels"], reuse)
             or any(type(c["native_type"]) is not int or type(c["rw_dir"]) is not int
-                   or c["existing_channel"] is not False or c["create_variable"] is not (c["var_name"] not in reuse)
+                   or c["existing_channel"] is not False
                    for c in plan["channels"]) or actual != requested):
         raise RuntimeError("写前设备、缓存、根别名、类型、方向或选点与审批不符")
     if (file_sha(review["connection"]) != review["connection_sha"]
@@ -201,7 +205,7 @@ def _sync(client, key):
                 if request in records:
                     raise RuntimeError("原厂队列请求 ID 重复")
                 records[request] = digest(receipt)
-                if review and receipt.get("read_only") is True:
+                if review and receipt.get("read_only") is True and op != "compile":
                     before.append(receipt)
             return receipt
 
@@ -245,7 +249,5 @@ def _main(script, *args):
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from engine.bridge_paths import portable_bundle
-    from engine.adapters.hmi.stu_daemon import _DeliveryReader
     portable_bundle(Path(sys.argv[1]).parent)
-    sys.meta_path.insert(0, _DeliveryReader(Path(sys.argv[1]).resolve()))
     raise SystemExit(_main(*sys.argv[1:]))

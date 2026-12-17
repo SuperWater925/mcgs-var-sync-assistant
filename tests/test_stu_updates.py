@@ -71,7 +71,7 @@ class UpdateGuards(unittest.TestCase):
                                   if hasattr(tag, k)})
         var = HmiVariableRecord(tag.hmi_var_name, 9, 2, bound_channels=(tag.hmi_channel_path,))
         self.inventory = CleanupInventory([ch], [var], {}, dict(
-            project_sha256="abc", source_sha256="abc", device_name="设备0", table_count=12,
+            project_sha256="abc", source_sha256="abc", device_name="设备0", table_count=14,
             device_row="1", driver="siemens-s7plus", simulated=False, roundtrip_equal=True,
             channel_count=1, variable_count=1))
 
@@ -84,11 +84,11 @@ class UpdateGuards(unittest.TestCase):
         self.assertEqual((cleanup, mixed["adds"], mixed["manual_updates"]), ([], [], []))
         self.assertEqual(mixed["updates"], [change.to_dict()])
 
-    def test_manual_only_overrides_business_reference(self):
+    def test_inplace_access_preserves_identity_with_business_reference(self):
         diff = item(Action.UPDATE_ACCESS, self.tag, replace(self.tag, access="RO", external_writable=False))
         diff.hmi_references = ["画面"]
-        with self.assertRaises(ValueError):
-            self.plan(diff)
+        cleanup, safe = self.plan(diff)
+        self.assertEqual((cleanup, safe["updates"]), ([], [diff.to_dict()]))
         _, mixed = self.plan(diff, manual_item_ids={diff.item_id})
         self.assertEqual(mixed["manual_updates"], [diff.item_id])
         for change in (dict(hmi_var_name="InputUser1"), dict(hmi_var_id=0), dict(hmi_channel_path="other"),
@@ -122,7 +122,7 @@ class RealUpdates(unittest.TestCase):
                                            expected_sha256=digest, reference_map=inventory.reference_map,
                                            backup=backup, **kw)
         rec = result.receipt
-        self.assertEqual(rec["table_count"], 12)
+        self.assertEqual(rec["table_count"], inventory.receipt["table_count"])
         self.assertTrue(all(rec["proofs"][k] for k in PROOFS))
         self.assertTrue(all(rec[k] for k in ("independent_readback", "references_rechecked", "published",
                                               "zero_dangling_channels", "all_unlisted_fields_unchanged")))
@@ -195,7 +195,7 @@ class RealUpdates(unittest.TestCase):
             self.assertTrue(result.receipt["update_symbol_tree_verified"])
             self.assertTrue(result.receipt["independent_readback"])
             self.assertTrue(result.receipt["zero_dangling_channels"])
-            self.assertEqual(result.receipt["table_count"], 12)
+            self.assertEqual(result.receipt["table_count"], inv.receipt["table_count"])
             actual = bridge.read_offline(b, plc_tags=selected)
             updated, = [c for c in actual.channels if c.hmi_var_id == old.hmi_var_id]
             self.assertEqual((updated.hmi_var_name, updated.mcgs_kind, updated.canonical_type),

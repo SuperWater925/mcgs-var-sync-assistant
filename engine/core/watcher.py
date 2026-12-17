@@ -127,14 +127,17 @@ def _check_read_sharing(path: Path) -> None:
         raise ct.WinError(ct.get_last_error())
 
 
-def wait_for_saved_project(path: str | Path, *, timeout=4.0, retry=0.1) -> None:
+def wait_for_saved_project(path: str | Path, *, timeout=None, retry=0.1) -> None:
     """Live TIA watch exports only, after the stat-only watcher has debounced.
 
     Read sharing alone isn't proof of a saved revision. The collector must
     still reject unsaved or moving projects and verify the before/after view.
     """
     project = Path(path)
-    inputs = (project, project.parent / "System" / "PEData.plf")
+    if timeout is None:
+        timeout = float(os.environ.get("TIA_SAVE_TIMEOUT", 15))
+    data = project.parent / "System" / "PEData.plf"
+    inputs = (project, data) if data.exists() or project.suffix.lower().startswith(".ap") else (project,)
     if not math.isfinite(timeout) or timeout < 0 or not math.isfinite(retry) or retry <= 0:
         raise ValueError("无效的保存稳定性检查超时或重试间隔")
 
@@ -189,7 +192,7 @@ class ProjectWatcher:
         # save burst also observe the explicitly named .apXX project's stamp.
         root = Path(project_path)
         self._ap_file = None
-        if re.fullmatch(r"\.ap\d+(?:_\d+)?", root.suffix, re.IGNORECASE):
+        if re.fullmatch(r"\.(?:ap|als|ams|zap)\d+(?:_\d+)?", root.suffix, re.IGNORECASE):
             self._ap_file = root
             root = root.parent
         self.targets = tuple(root / "System" / name for name in ("PEData.plf", "PEData.idx"))

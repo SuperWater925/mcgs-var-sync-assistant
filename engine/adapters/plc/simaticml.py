@@ -68,19 +68,19 @@ _TYPES = {
     "BOOL": "Bool", "BIT": "Bool", "BYTE": "Byte", "WORD": "Word", "DWORD": "DWord",
     "SINT": "Int8", "USINT": "UInt8", "INT": "Int16", "UINT": "UInt16",
     "DINT": "Int32", "UDINT": "UInt32", "LINT": "Int64", "ULINT": "UInt64", "LWORD": "UInt64",
-    "REAL": "Float32", "LREAL": "Float64", "CHAR": "UInt8", "WCHAR": "UInt16",
+    "REAL": "Float32", "LREAL": "Float64", "CHAR": "String", "WCHAR": "WString",
     "TIME": "Time", "LTIME": "Time", "S5TIME": "Time", "TOD": "Time", "LTOD": "Time",
     "DATE": "Date", "DT": "DateTime", "LDT": "DateTime", "DTL": "DateTime",
 }
 
 
 def _values(filters: dict, key: str) -> tuple[str, ...]:
-    values = filters.get(key, [])
+    values = filters.get(key, []) or []
     if isinstance(values, str):
         values = [values]
-    if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
         raise ValueError(f"plc_filter.{key} 必须是非空文本或文本数组")
-    return tuple(v.casefold() for v in values)
+    return tuple(v.casefold() for v in values if v)
 
 
 def _select(filters):
@@ -89,12 +89,26 @@ def _select(filters):
     prefixes = _values(filters, "include_prefixes") or _values(filters, "path_prefix")
     forbidden = _values(filters, "exclude_prefixes")
 
-    def selected(row):
-        group, path = row["gvl"].casefold(), row["plc_tag"].casefold()
-        return ((not containers or group in containers) and group not in excluded and
-                (not prefixes or path.startswith(prefixes)) and not path.startswith(forbidden))
+    def matches(groups, paths, *, branch=False):
+        names = {g.casefold() for g in groups if g}
+        names_ok = (not containers or names.intersection(containers)) and not names.intersection(excluded)
+        paths = [p.casefold() for p in paths if p]
+        if not names_ok or any(p.startswith(forbidden) for p in paths):
+            return False
+        return (not prefixes or any(p.startswith(prefixes) for p in paths) or
+                (branch and any(prefix.startswith(p) for p in paths for prefix in prefixes)))
 
-    return selected
+    def selected(row):
+        unit, group = row.get("unit_name"), row["gvl"]
+        return matches([group, f"{unit}/{group}" if unit else None],
+                       [row["plc_tag"], row.get("source_symbol")])
+
+    def include_branch(info, symbol):
+        unit = info.get("unit_name")
+        return matches([info["name"], info.get("cache_name"), f"{unit}/{info['name']}" if unit else None],
+                       [symbol, f"{unit}/{symbol}" if unit else None], branch=True)
+
+    return selected, include_branch
 
 
 def _ir(row, ordinal, modified, selected):
@@ -105,7 +119,9 @@ def _ir(row, ordinal, modified, selected):
     length = None
     if string:
         canonical = "WString" if string[1] == "WSTRING" else "String"
-        length = int(string[2]) if string[2] else None
+        length = int(string[2]) if string[2] else 254
+    elif iec in ("CHAR", "WCHAR"):
+        length = 1
 
     address = row.get("logical_address")
     area = byte = bit = None
@@ -114,15 +130,16 @@ def _ir(row, ordinal, modified, selected):
         area = "DB"
         if offset is not None:
             byte, bit = divmod(offset, 8)
-    elif address and (loc := re.fullmatch(r"%?([IQMEA])[BWDL]?(\d+)(?:\.(\d+))?", address, re.I)):
-        area, byte, bit = loc[1].upper(), int(loc[2]), int(loc[3]) if loc[3] else None
+    elif address and (loc := re.fullmatch(r"%?([IQMEA])[XBWDL]?(\d+)?(?:\.(\d+))?(?::P)?", address.strip(), re.I)):
+        area = {"E": "I", "A": "Q"}.get(loc[1].upper(), loc[1].upper())
+        byte, bit = int(loc[2]) if loc[2] else None, int(loc[3]) if loc[3] else None
 
     flags = row["external_flags"]
     writable = flags["ExternalWritable"]
-    input_tag = (address or row.get("root_logical_address") or "").upper().startswith(("%I", "%E"))
-    allow_write = flags["ExternalAccessible"] is True and writable is True and not input_tag
+    input_tag = row["is_input"]
+    allow_write = flags["ExternalAccessible"] is not False and writable is not False and not input_tag
     eligibility, reasons = row["support_status"], row["support_reasons"]
-    if iec.startswith("TO_"):
+    if row.get("container_kind", "").casefold() in ("technology_object", "technological_object"):
         eligibility, reasons = "excluded", ["system_or_technology_type"]
     if not selected(row):
         eligibility, reasons = "excluded", [*reasons, "binding_filter"]
@@ -143,38 +160,14 @@ def _ir(row, ordinal, modified, selected):
     )
 
 
-def _foreign_export(root, rel, entry, collections):
-    """Recognize independently indexed CODESYS / PLCopen side exports.
-
-    A shared export directory may include multiple PLC families. Never
-    discount a missing file, a native collection or an unknown XML dialect.
-    """
-    parts = rel.split("/")
-    if (len(parts) != 2 or parts[0] in collections or entry.get("collection") != parts[0]
-            or not parts[0] or not parts[1].lower().endswith(".xml")):
-        return False
-    path = (root / rel).resolve()
-    if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size > 64 * 1024**2:
-        return False
-    raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != entry["sha256"].lower():
-        return False
-    try:
-        tag = ET.fromstring(raw).tag
-    except ET.ParseError:
-        return False
-    return (tag == "{http://www.3s-software.com/schemas/Symbolconfiguration.xsd}Symbolconfiguration"
-            or bool(re.fullmatch(r"\{https?://www\.plcopen\.org/xml/tc6_\d+\}project", tag)))
-
-
 def _sidecar_hashes(root):
     digests = []
     for name in ("tag_attributes.json", "technology/typed_inventory.json"):
         path = root / name
         if not path.is_file():
             digests.append(None)
-        elif path.resolve() != path:
-            raise ValueError(f"导出附加文件不可为链接: {name}")
+        elif not path.resolve().is_relative_to(root):
+            raise ValueError(f"导出附加文件位于 raw_root 外部: {name}")
         else:
             digests.append(hashlib.sha256(path.read_bytes()).digest())
     return tuple(digests)
@@ -196,48 +189,50 @@ class SimaticML:
         self._roots: dict[str, ET.Element] = {}
         self._resolved = None
         self.ir_cache_hit = False
+        self.pruned = False
 
     def read(self, root: Path, receipt: dict, filters: dict, *, force_full=False):
         self.ir_cache_hit = False
         native, rules = _skill()
         capture = receipt.get("capture", {})
-        index = {name.replace("\\", "/"): entry for name, entry in receipt.get("cache_index", {}).items()}
+        root = root.resolve()
+        index = native.export_index(receipt.get("cache_index", {}))
+        foreign = set()
         rows, parsed, modified = [], {}, {}
         files = []
         hits = 0
-        for collection in native.COLLECTIONS:
-            folder = root / collection
-            if not folder.is_dir():
-                continue
-            for path in sorted(folder.iterdir()):
-                if path.suffix.lower() != ".xml" or not path.is_file():
+        for rel, path in native.xml_inputs(root):
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            entry = index.get(rel, {})
+            if entry and entry.get("sha256", "").lower() != digest:
+                raise ValueError(f"采集回执与 XML 不匹配: {rel}")
+            node = self._roots.get(digest) if not force_full else None
+            if node is None:
+                try:
+                    node = ET.fromstring(raw)
+                except ET.ParseError as exc:
+                    raise ValueError(f"SimaticML 解析失败 {rel}: {exc}") from exc
+            else:
+                hits += 1
+            kind = next((k for obj in native.export_objects(node) if (k := native.export_kind(obj))), None)
+            if not kind:
+                # PLCopen and CODESYS side exports can share a directory. A
+                # foreign file must never stand in for a missing native one.
+                if (native.local(node).casefold() in ("symbolconfiguration", "project")
+                        and entry.get("collection") not in native.COLLECTIONS):
+                    foreign.add(rel)
                     continue
-                if not path.resolve().is_relative_to(root):
-                    raise ValueError(f"导出文件位于 raw_root 外部: {path}")
-                rel = path.relative_to(root).as_posix()
-                raw = path.read_bytes()
-                digest = hashlib.sha256(raw).hexdigest()
-                entry = index.get(rel, {})
-                if entry and (entry.get("sha256", "").lower() != digest or entry.get("collection") != collection):
-                    raise ValueError(f"采集回执与 XML 不匹配: {rel}")
-                node = self._roots.get(digest) if not force_full else None
-                if node is None:
-                    try:
-                        node = ET.fromstring(raw)
-                    except ET.ParseError as exc:
-                        raise ValueError(f"SimaticML 解析失败 {rel}: {exc}") from exc
-                else:
-                    hits += 1
-                parsed[digest] = node
-                modified[rel] = (entry.get("modified_utc") if entry else
-                                 datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat())
-                files.append((collection, rel, digest, modified[rel]))
-        if receipt and set(index) != modified.keys():
-            extras = index.keys() - modified.keys()
-            if (not files or modified.keys() - index.keys()
-                    or receipt.get("exported_count", 0) + receipt.get("reused_count", 0) != len(files)
-                    or not all(_foreign_export(root, rel, index[rel], native.COLLECTIONS) for rel in extras)):
-                raise ValueError("采集回执中的 XML 不完整")
+                if entry or rel.split("/")[0] in native.COLLECTIONS:
+                    raise ValueError(f"SimaticML 不含可识别的对象: {rel}")
+                continue
+            collection = native.collection_for(kind)
+            parsed[digest] = node
+            modified[rel] = (entry.get("modified_utc") if entry else
+                             datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat())
+            files.append((collection, rel, digest, modified[rel]))
+        if receipt and index.keys() - foreign != modified.keys():
+            raise ValueError("采集回执中的 XML 不完整")
         if not files and not receipt:
             raise ValueError("未找到导出的 SimaticML 文件，不能据此推断 PLC 已清空")
         # Do not key on elapsed_ms, reuse counters or pipe request IDs. A live
@@ -247,14 +242,15 @@ class SimaticML:
             [receipt.get("project"), receipt.get("cpu_name"), capture, index, filters],
             sort_keys=True, ensure_ascii=False))
         if not force_full and self._resolved is not None and self._resolved[0] == key:
-            _, cached, rows, warnings = self._resolved
+            _, cached, rows, warnings, self.pruned = self._resolved
             self.ir_cache_hit = True
             return [_clone_tag(t) for t in cached], [row.copy() for row in rows], hits, deepcopy(warnings)
 
-        manifest = native.Manifest(root)
+        selected, include_branch = _select(filters)
+        manifest = native.Manifest(root, index=index, include_branch=include_branch, limits=filters)
         for collection, rel, digest, stamp in files:
             node = parsed[digest]
-            manifest.files[collection].append(rel)
+            manifest.files.setdefault(collection, []).append(rel)
             manifest.read_offsets(node, rel)
             setting = native.text(native.direct(native.direct(node, "DocumentInfo"), "ExportSetting"))
             objects = [(obj, kind) for obj in native.export_objects(node) if (kind := native.export_kind(obj))]
@@ -262,34 +258,22 @@ class SimaticML:
                 raise ValueError(f"SimaticML 不含可识别的对象: {rel}")
             for obj, kind in objects:
                 manifest.add_object(obj, kind, rel, setting)
-            name = native.scalar(objects[0][0], "Name") or Path(rel).stem
-            if rel in index and index[rel].get("name") != name:
-                raise ValueError(f"采集回执与块名称不匹配: {rel}")
+            name = index.get(rel, {}).get("name") or native.scalar(objects[0][0], "Name") or Path(rel).stem
             rows.append(dict(collection=collection, block_name=name, modified_utc=stamp,
                              xml_rel_path=rel, xml_sha256=digest))
+        # Detached exports may contain equally named blocks under distinct
+        # subdirectories. Do not overwrite the sibling in the block ledger.
+        counts = Counter((row["collection"], row["block_name"]) for row in rows)
+        for row in rows:
+            if counts[row["collection"], row["block_name"]] > 1:
+                row["block_name"] = row["xml_rel_path"]
         data = manifest.finish(receipt.get("project"), capture)
-        # Fail closed for partial exports. An incomplete CPU view would look
-        # like a set of PLC deletions. Unsupported IEC leaves have their own
-        # support status below and must not invalidate unrelated variables.
-        warnings = data["coverage"]["unresolved"]
-        tolerated = {"technology_object_interface_not_exported", "udt_defaults_not_exported",
-                     "unsupported_or_unresolved_tag_datatype", "unsupported_or_unresolved_datatype"}
-        for issue in warnings:
-            # Open-array InOut parameters ("Array[*] of ...") have no fixed
-            # storage of their own. Do not invent bounds or reject the CPU.
-            if issue["code"] == "array_bounds_unresolved" and re.fullmatch(
-                    r"\s*\*(\s*,\s*\*)*\s*", issue["detail"]):
-                continue
-            if (issue["code"] not in tolerated or
-                    (issue["code"] == "unsupported_or_unresolved_datatype" and
-                     str(issue["detail"]).startswith('"'))):
-                raise ValueError(f"SimaticML 数据不完整: {issue}")
-
+        # Carry item-level issues without treating missing members as deletions.
+        warnings = list(data["coverage"]["unresolved"])
         tags, keys, order = [], set(), Counter()
-        selected = _select(filters)
         for source in data["tags"]:
             _, row = rules.normalize_tag(source)
-            group = row["container_kind"], row["gvl"]
+            group = row.get("unit_name"), row["container_kind"], row["gvl"]
             order[group] += 1
             tag = _ir(row, order[group], modified[row["source"]], selected)
             if tag.normalized_key in keys:
@@ -299,5 +283,6 @@ class SimaticML:
         if sidecars != _sidecar_hashes(root):
             raise ValueError("解析期间 TIA 权限或技术对象清单已变化，请重新扫描")
         self._roots = parsed
-        self._resolved = key, [_clone_tag(t) for t in tags], [r.copy() for r in rows], deepcopy(warnings)
+        self.pruned = manifest.pruned
+        self._resolved = key, [_clone_tag(t) for t in tags], [r.copy() for r in rows], deepcopy(warnings), self.pruned
         return tags, rows, hits, warnings

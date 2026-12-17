@@ -46,7 +46,7 @@ def portable_bundle(skill=None) -> Path | None:
             raise ValueError("便携桥接包缺少 turnkey-location.json，请重新解压完整安装包。")
         return None
     try:
-        if pointer.is_symlink() or pointer.is_junction() or not pointer.is_file():
+        if not pointer.is_file() or not pointer.resolve().is_relative_to(root.resolve()):
             raise ValueError("Invalid delivery pointer")
         value = json.loads(pointer.read_bytes())["bundle_root"]
         if isinstance(value, str) and Path(value).is_absolute():
@@ -80,9 +80,4 @@ def bridge_root(explicit: str | os.PathLike | None = None) -> Path:
     if configured:
         return Path(configured).expanduser().resolve()
     bundled = _bundled_root()
-    if os.path.lexists(bundled / "turnkey-location.json") or (bundled / "bundle/bundle.json").is_file():
-        return bundled.resolve()
-    installed = Path.home() / ".codex" / "skills" / "mcgs-engineering"
-    if (installed / "scripts").is_dir() or not (bundled / "scripts").is_dir():
-        return installed.resolve()
     return bundled.resolve()

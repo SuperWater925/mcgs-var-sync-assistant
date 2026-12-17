@@ -71,14 +71,18 @@ def parse_dialog(dialog, children):
 
 def list_items(api, row, powershell=None):
     helper = Path(__file__).with_name('read_check_result_rows.ps1')
-    exe = powershell or shutil.which('pwsh')
+    exe = powershell or os.getenv("MCGS_PWSH") or shutil.which("pwsh") or shutil.which("powershell.exe")
+    if not exe and os.environ.get("SystemRoot"):
+        system = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        if system.is_file():
+            exe = str(system)
     if exe is None:
         return {'detail_read_error': 'powershell_not_available'}
-    command = [str(exe), '-NoProfile', '-NonInteractive', '-File', str(helper),
+    command = [str(exe), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(helper),
                '-EditorPid', str(api.pid), '-ControlHwnd', str(api.check(row['hwnd']))]
     try:
         completed = subprocess.run(command, capture_output=True, timeout=15, check=False,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if completed.returncode:
             error = completed.stderr.decode('utf-8-sig', errors='replace').strip()
             return {'detail_read_error': 'accessibility_helper_failed',

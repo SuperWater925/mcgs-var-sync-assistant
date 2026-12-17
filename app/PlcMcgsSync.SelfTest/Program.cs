@@ -191,6 +191,7 @@ var alwaysOnTop = AlwaysOnTopTests.Run();
 Console.WriteLine($"PASS  always on top + shared preferences and tray  |  {alwaysOnTop} checks");
 var launcher = EngineLauncherTests.Run() + await ServiceConnectionTests.RunAsync();
 Console.WriteLine($"PASS  portable Python + service startup  |  {launcher} checks  |  no network or service process");
+var flexible = await DesktopCompatibilityTests.RunAsync();
 var wording = WordingTests.Run();
 Console.WriteLine($"PASS  plain Chinese and service messages  |  {wording} checks");
 var platforms = PlatformTests.Run();
@@ -215,4 +216,4 @@ Console.WriteLine($"PASS  §6.6  execution modes + driver capability + native F4
 Console.WriteLine($"PASS  §6.6  execution evidence  |  {execution} checks");
 Console.WriteLine($"PASS  §6.8  preview and one-click sync  |  {workflow.Checks} checks  |  {workflow.Exchanges} mock HTTP exchanges");
 Console.WriteLine($"PASS  review selection and filtered header states  |  {reviewSelection} checks");
-Console.WriteLine($"PASS  offline {legacy + platforms + modes.Checks + execution + reports + product.Checks + tray.Checks + driverApi.Checks + matrix + selection + cpus.Checks + reviewPolicy.Checks + workflow.Checks + reviewSelection + wording + notifications + alwaysOnTop + launcher} checks  |  {wire.Count + product.Exchanges + tray.Exchanges + driverApi.Exchanges + cpus.Exchanges + reviewPolicy.Exchanges + modes.Exchanges + workflow.Exchanges} mock HTTP exchanges");
+Console.WriteLine($"PASS  offline {legacy + flexible.Checks + platforms + modes.Checks + execution + reports + product.Checks + tray.Checks + driverApi.Checks + matrix + selection + cpus.Checks + reviewPolicy.Checks + workflow.Checks + reviewSelection + wording + notifications + alwaysOnTop + launcher} checks  |  {wire.Count + flexible.Exchanges + product.Exchanges + tray.Exchanges + driverApi.Exchanges + cpus.Exchanges + reviewPolicy.Exchanges + modes.Exchanges + workflow.Exchanges} mock HTTP exchanges");

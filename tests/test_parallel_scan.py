@@ -117,7 +117,7 @@ class ParallelTests(unittest.TestCase):
         digest = sha256(b"{}").hexdigest()
         self.trace.fast = True
         match = auto_route._Match(55, 66, frozenset({(55, 66)}), connection, digest, False)
-        cfg = BindingConfig(hmi_project_path=str(project))
+        cfg = BindingConfig(hmi_device="设备0", hmi_project_path=str(project))
         proof = dict(process_id=55, creation_filetime=66, project_path=str(project),
                      application_project_path=str(project))
         with (patch.object(auto_route, "_identity", return_value=(55, 66)),
@@ -208,24 +208,22 @@ class CommandTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "新修改"):
                 stu_fast_sync.confirm_clean(before, 27, dict(dev, **change), page)
 
-    def test_bound_only_tightens_original_size_checks_and_is_version_pinned(self):
+    def test_delivery_files_are_size_bounded_and_bound_to_local_transport(self):
+        import runpy
+        from engine.bridge_paths import _bundled_root
+        asset = _bundled_root() / "assets/pro-native-bridge"
+        transport = asset / "transport/bridge_client.py"
         source = self.home / "scope.json"
         source.write_bytes(b"abcdef")
-        finder = stu_daemon._DeliveryReader(self.home / "run.ps1")
-        folder = finder.source.parent
-        folder.mkdir(parents=True)
-        finder.source.write_text("def _regular(path, maximum): return maximum\n")
-        root = [str(folder)]
-        def get_limit(limit):
-            spec = finder.find_spec("native_delivery_config", root)
-            from importlib.util import module_from_spec
-            module = module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module._regular(source, limit)
-        self.assertEqual(get_limit(999), 999)
-        finder.audited = sha256(finder.source.read_bytes()).hexdigest()
-        self.assertEqual(get_limit(999), 6)
-        self.assertEqual(get_limit(2), 2)
+        for folder in ("client", "delivery/device-entry-v2"):
+            module = runpy.run_path(str(asset / folder / "native_delivery_config.py"))
+            with self.assertRaises(ValueError):
+                module["_regular"](source, 2)
+            self.assertEqual(module["_regular"](source, 1 << 40), b"abcdef")
+            digest = module["shipped_transport_sha256"]()
+            self.assertEqual(digest, sha256(transport.read_bytes()).hexdigest())
+            with self.assertRaises(ValueError):
+                module["_verify_file"](source, 1 << 31, digest)
 
 
 if __name__ == "__main__":

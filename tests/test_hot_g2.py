@@ -2,6 +2,7 @@
 from dataclasses import replace
 from pathlib import Path
 import tempfile
+import os
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +44,32 @@ class DaemonTests(unittest.TestCase):
             client._replies.get.return_value = b'{"id":"id","module_verified":true,"activation":-1}'
             with self.assertRaisesRegex(ValueError, "核验"):
                 client._exchange("ping")
+
+    def test_configurable_timeout_and_invalid_override(self):
+        from engine.adapters.hmi.g2_daemon import g2_timeout
+        with patch.dict(os.environ, {"MCGS_G2_TIMEOUT": "240.5"}):
+            self.assertEqual(g2_timeout(), 240.5)
+        for invalid in ("", "NaN", "-7", "infinity"):
+            with patch.dict(os.environ, {"MCGS_G2_TIMEOUT": invalid}):
+                self.assertGreaterEqual(g2_timeout(), 60)
+
+    def test_pro_only_driver_discovery_and_warmup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        vendor = root / "mcgs_pro" / "Custom" / "驱动目录" / "Line.12.0"
+        vendor.mkdir(parents=True)
+        for file in ("S7-Plus 2.4.ui", "AGLink40.dll", "new.dll", "unrelated.ini"):
+            (vendor / file).write_bytes(file.encode())
+        with patch.dict(os.environ, {"MCGS_S7PLUS_DRIVER_DIR": ""}), patch.object(
+                sc, "driver_directory", side_effect=lambda platform: root / platform), patch.object(
+                sc, "_install_roots", return_value=()), patch.object(sc, "_probe", return_value=("probe", "digest")) as build, \
+                patch.object(sc, "_G2_WORKER") as daemon, patch.object(sc, "_skill"), patch.object(sc, "interpreters", None):
+            self.assertEqual(sc._vendor("mcgs_stu"), vendor.resolve())
+            sc.warm_g2(root)
+            daemon.request.assert_called_once_with("probe", "digest", vendor.resolve())
+            self.assertEqual(set(build.call_args.kwargs["components"]), {"AGLink40.dll", "S7-Plus 2.4.ui", "new.dll"})
+        with patch.dict(os.environ, {"MCGS_S7PLUS_DRIVER_DIR": str(vendor)}), patch.object(
+                sc, "_install_roots", side_effect=AssertionError("unexpected discovery")):
+            self.assertEqual(sc._vendor("mcgs_pro"), vendor.resolve())
 
     def test_no_speculative_work_with_private_evidence_or_other_platform(self):
         for options in ({"tia_tags_manifest": "private"}, {"aglink_cache": "private"}):

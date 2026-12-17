@@ -13,7 +13,7 @@ import sys
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 # 同目录纯字节归档模块（对象归档 / mcgs_native_zip）
@@ -192,6 +192,13 @@ TCODE_TO_HMI_KIND: dict[int, int] = {
 
 # 标准简单类型表（XML T_* 名称规范）
 _BASE_SIMPLE_TYPES: dict[str, IecTypeSpec] = {
+    "BIT":           IecTypeSpec("BIT",           "T_BIT",           0,  1,   1, "iec_storage"),
+    "CHAR":          IecTypeSpec("CHAR",          "T_CHAR",          2,  1,   2, "iec_storage"),
+    "WCHAR":         IecTypeSpec("WCHAR",         "T_WCHAR",         4,  2,   2, "iec_storage"),
+    "DATE":          IecTypeSpec("DATE",          "T_DATE",          6,  4,   2, "iec_storage"),
+    "TIME_OF_DAY":   IecTypeSpec("TIME_OF_DAY",   "T_TIME_OF_DAY",   6,  4,   2, "iec_storage"),
+    "TOD":           IecTypeSpec("TIME_OF_DAY",   "T_TIME_OF_DAY",   6,  4,   2, "iec_storage"),
+    "LTIME":         IecTypeSpec("LTIME",         "T_LTIME",         7,  8,   2, "iec_storage"),
     "BOOL":          IecTypeSpec("BOOL",          "T_BOOL",          0,  1,   1, "golden_channel"),
     "SINT":          IecTypeSpec("SINT",          "T_SINT",          1,  1,   2, "builtin_table"),
     "USINT":         IecTypeSpec("USINT",         "T_USINT",         2,  1,   2, "golden_channel"),
@@ -249,8 +256,8 @@ ACCESS_STR_TO_RW_DIR: dict[str, int] = {
     "w": 1,
     "wo": 1,
     "readwrite": 2,
-    "rw": 2,
-    "public": 2,
+    "rw": 2, "read/write": 2,
+    "public": 2, "0": 0, "1": 1, "2": 2, "3": 2, "full": 2, "fullaccess": 2,
 }
 
 
@@ -315,9 +322,18 @@ def resolve_iec_type(iec_type: str, byte_size: int | None = None) -> IecTypeSpec
     raise CodecError(f"未实证或不支持的 IEC 数据类型: {iec_type!r}")
 
 
+_KEYWORDS = frozenset(
+    "if then else elseif endif for to step next while wend endwhile do loop true false and or not xor "
+    "select case endselect sub endsub function endfunction return mod dim const break continue end".split()
+)
+
+
 def default_hmi_name(dev_name: str, plc_tag: str) -> str:
     """原厂 FreeTag 默认对象命名规则（1264/1264 通道 100% 实证匹配）。"""
-    return f"{dev_name}_" + re.sub(r"[.\[\]]", "_", plc_tag)
+    name = re.sub(r"[^\w]", "_", f"{dev_name}_{plc_tag}" if dev_name else plc_tag)
+    if not name.strip("_"):
+        return "PLC_Tag"
+    return "PLC_" + name if name[0].isdigit() or name.casefold() in _KEYWORDS else name
 
 
 # ============================================================================
@@ -381,10 +397,10 @@ class TlvContainer:
         return header + b"".join(chunks) + b"".join(directory)
 
     def get(self, entry_id: int) -> TlvEntry:
-        for ent in self.entries:
-            if ent.entry_id == entry_id:
-                return ent
-        raise CodecError(f"TLV 容器缺少 entry_id={entry_id}")
+        hits = [ent for ent in self.entries if ent.entry_id == entry_id]
+        if len(hits) != 1:
+            raise CodecError(f"TLV 容器缺少或重复 entry_id={entry_id}")
+        return hits[0]
 
     def set_payload(self, entry_id: int, payload: bytes) -> None:
         self.get(entry_id).payload = payload
@@ -657,14 +673,14 @@ class FreeTagTypeTree:
         return spec.type_name
 
     def add_scalar_tag(self, plc_tag: str, iec_type: str, byte_size: int | None = None) -> IecTypeSpec:
-        """向类型树增量添加一个三段式（Application.<GVL>.<Var>）或多段标量 FreeTag。"""
+        """向类型树增量添加一个标量 FreeTag。"""
         if "[" in plc_tag or "]" in plc_tag:
             raise CodecError(
                 f"增量添加数组成员 {plc_tag!r} 需要完整数组维度/类型定义，请通过 CODESYS <Symbolconfiguration> XML 或类型定义表导入"
             )
         parts = plc_tag.split(".")
-        if len(parts) < 3:
-            raise CodecError(f"PLC 标签路径段数不足（期望至少 Application.<GVL>.<Var>）: {plc_tag!r}")
+        if not all(parts):
+            raise CodecError(f"PLC 标签路径含空名称: {plc_tag!r}")
         spec = resolve_iec_type(iec_type, byte_size=byte_size)
         self.ensure_simple_type(spec)
         table = self.by_name()
@@ -676,7 +692,9 @@ class FreeTagTypeTree:
             existing_field = next((f for f in parent.fields if f.name == seg), None)
             if existing_field is None:
                 # 新建容器结构体（如新 GVL）
-                struct_type_name = seg if depth <= 1 else f"T_AUTO_{'_'.join(parts[1:depth+1])}"
+                struct_type_name = seg
+                while struct_type_name in table:
+                    struct_type_name = "_" + struct_type_name
                 if struct_type_name not in table:
                     new_struct = FreeTagTypeDef(kind=2, tcode=20, name=struct_type_name, flag_a=0, byte_size=0, rw=2)
                     self.types.append(new_struct)
@@ -709,7 +727,7 @@ class FreeTagTypeTree:
             if "[" in tag or "]" in tag:
                 raise CodecError(f"不支持按单元素删除数组成员: {tag!r}")
             parts = tag.split(".")
-            if len(parts) < 3:
+            if not all(parts):
                 raise CodecError(f"非法标签路径: {tag!r}")
             chain: list[tuple[FreeTagTypeDef, str]] = []
             cur = table[self.root_name]
@@ -864,8 +882,179 @@ class TcpipParentTail:
 
 
 @dataclass
+class StuParent:
+    kind: bytes
+    name: MfcString
+    driver: MfcString
+    fields: bytes
+    count: int
+    tail: bytes = b""
+
+    def encode(self):
+        return self.tail
+
+
+@dataclass
+class StuLeaf:
+    kind: bytes
+    path: tuple[str, ...]
+    name: MfcString
+    driver: MfcString
+    parent: StuParent | None
+    fields: bytes
+    ui_path: MfcString
+    parameters: tuple
+    status: Any
+    channels: list
+    payload: bytes
+    start: int
+    end: int
+    trailer: bytes
+
+    def matches(self, device_name=None, full_path=None):
+        if device_name and self.name.value.casefold() != device_name.casefold():
+            return False
+        if not full_path:
+            return True
+        if isinstance(full_path, str):
+            return full_path.casefold() in {sep.join(self.path).casefold() for sep in ("/", "\\", ".")}
+        return tuple(p.casefold() for p in full_path) == tuple(p.casefold() for p in self.path)
+
+
+@dataclass
+class StuWindow:
+    """Decode the common envelope once. Private driver payloads remain opaque."""
+    original: bytes
+    plain: bytes
+    header: tuple
+    leaves: list[StuLeaf]
+
+    @classmethod
+    def parse(cls, data):
+        raw = native_zip.unpack_if_wrapped(data)
+        # The host may serialize leaf properties like the parent, or use
+        # an opaque fixed-width header. Accept a layout only when the
+        # complete MFC stream (including siblings) round-trips exactly.
+        errors = []
+        for fixed in (False, True):
+            for trailer in (True, False):
+                try:
+                    return cls._parse(data, raw, trailer, fixed)
+                except (ValueError, struct.error) as error:
+                    errors.append(error)
+        raise CodecError(str(errors[0])) from errors[0]
+
+    @classmethod
+    def _parse(cls, data, raw, nested_trailer, fixed):
+        from pro_host_leaf import ProChannel
+
+        cur = BinaryCursor(raw)
+        header = (cur.u32(), cur.u8(), cur.f64(), cur.read_mfc_string(), cur.u16())
+        if header[2] != 12345.6 or not header[3].value.startswith("MCGS-SET DOCUMENT;VERSION"):
+            raise CodecError("无效的 WndDevice 文档头")
+        slots, leaves = [None], []
+
+        def read_class(cursor, expected=None):
+            token = cursor.u16()
+            if token == 0xffff:
+                cursor.u16()  # Preserve the original class schema in the prefix.
+                kind = cursor.read(cursor.u16())
+                slots.append(kind)
+            elif token & 0x8000 and (slot := token & 0x7fff) < len(slots) and slots[slot]:
+                kind = slots[slot]
+            else:
+                raise CodecError("无效的 MFC 设备类引用")
+            slots.append(None)
+            if expected is not None and kind != expected:
+                raise CodecError(f"未知的设备通道处理布局 {kind!r}")
+            return kind
+
+        def node(path, parent):
+            kind = read_class(cur)
+            name, driver = cur.read_mfc_string(), cur.read_mfc_string()
+            path = (*path, name.value)
+            fields_start = cur.pos
+            if fixed and kind.startswith(b"CDeviceDll"):
+                # Driver-specific fixed header. Values here are not counts.
+                fields, count = cur.read(20), 0
+            else:
+                cur.read(12)
+                for _ in range(cur.u16()):
+                    cur.read_mfc_string()
+                cur.read(4 * cur.u16())
+                cur.read(4 * cur.u16())
+                fields = raw[fields_start:cur.pos]
+                count = cur.u16()
+                if not count and kind.startswith(b"CDeviceDll"):
+                    fields = raw[fields_start:cur.pos]
+            if kind.startswith(b"CDevHal") or count:
+                host = StuParent(kind, name, driver, fields, count)
+                for _ in range(count):
+                    node(path, host)
+                start = cur.pos
+                if b"tcp" in kind.lower() or b"ether" in kind.lower():
+                    cur.read(6)
+                    cur.read_mfc_string()
+                    cur.read_mfc_string()
+                    cur.read(16)
+                else:
+                    cur.read(74)
+                    cur.read_mfc_string()
+                    cur.read(4)
+                host.tail = raw[start:cur.pos]
+                return
+            if not kind.startswith(b"CDeviceDll"):
+                raise CodecError(f"未知的 Stu 设备记录布局: {kind!r}")
+            tag = kind == b"CDeviceDllTag"
+            ui = cur.read_mfc_string()
+            params = struct.unpack("<IIBI", cur.read(13))
+
+            def channel():
+                offset = cur.pos
+                value = DeviceChannel.parse(cur) if tag else ProChannel.parse(cur, read_class)
+                if value.encode() != raw[offset:cur.pos]:
+                    raise CodecError(f"设备通道无法精确回环: {name.value}")
+                return value
+
+            start = cur.pos
+            status = channel()
+            size = cur.u32()
+            if size > cur.remaining // (30 if tag else 21):
+                raise CodecError("设备通道数量越界")
+            channels = [channel() for _ in range(size)]
+            payload = cur.read(cur.u32())
+            end = cur.pos
+            trailer = cur.read(2) if tag and (not parent or nested_trailer) else b""
+            leaves.append(StuLeaf(kind, path, name, driver, parent, fields, ui, params,
+                                  status, channels, payload, start, end, trailer))
+
+        for _ in range(header[-1]):
+            node((), None)
+        if cur.remaining:
+            raise CodecError("WndDevice 设备树存在未解析尾部")
+        return cls(data, raw, header, leaves)
+
+    def select(self, device_name=None, full_path=None, *, predicate=None):
+        matches = [leaf for leaf in self.leaves if leaf.kind == b"CDeviceDllTag"
+                   and leaf.matches(device_name, full_path) and (not predicate or predicate(leaf))]
+        if len(matches) != 1:
+            raise CodecError(f"未能唯一确定设备 {device_name or ''}，匹配 {len(matches)} 个，请指定完整路径")
+        return matches[0]
+
+    def replace(self, leaf, status, channels, payload):
+        body = b"".join((status.encode(), struct.pack("<I", len(channels)), *(c.encode() for c in channels),
+                         struct.pack("<I", len(payload)), payload))
+        return native_zip.pack_like(self.original, self.plain[:leaf.start] + body + self.plain[leaf.end:])
+
+
+def is_freetag(leaf):
+    stem = PureWindowsPath(leaf.ui_path.value).stem
+    return "freetag" in re.sub(r"[\s._-]", "", (stem + " " + leaf.driver.value).casefold())
+
+
+@dataclass
 class WndDeviceArchive:
-    """McgsStu WndDevice/1/lbObjects 完整原生归档（单 CDevHalTcpip + 单 CDeviceDllTag FreeTag 驱动）。"""
+    """FreeTag selection in a Stu document. Only its channel/payload span is rebuilt."""
     header_version_u32: int          # 4
     header_flag_u8: int              # 0
     header_magic_f64: float          # 12345.6
@@ -892,62 +1081,15 @@ class WndDeviceArchive:
     outer_tlv: TlvContainer          # 外层驱动私有 TLV 容器 (id=1, id=99, id=65535)
     inner_tlv: TlvContainer          # 内层驱动私有 TLV 容器 (id=1..7, id=3 为 FreeTagTypeTree)
     type_tree: FreeTagTypeTree
-    parent_tail: TcpipParentTail
+    parent_tail: TcpipParentTail | StuParent
+    window: StuWindow | None = field(default=None, repr=False)
+    leaf: StuLeaf | None = field(default=None, repr=False)
 
     @classmethod
-    def parse(cls, data: bytes) -> "WndDeviceArchive":
-        if data.startswith(native_zip.MARKER):
-            raise CodecError("WndDevice/1/lbObjects 预期为未压缩原厂流，收到 MCGSZIPE 封装")
-        cur = BinaryCursor(data)
-        header_version_u32 = cur.u32()
-        header_flag_u8 = cur.u8()
-        header_magic_f64 = cur.f64()
-        doc_version = cur.read_mfc_string()
-        if not doc_version.value.startswith("MCGS-SET DOCUMENT;VERSION"):
-            raise CodecError(f"未知 WndDevice 文档头: {doc_version.value!r}")
-
-        parent_count_u16 = cur.u16()
-        if parent_count_u16 != 1:
-            raise CodecError(f"当前编解码器仅支持单父设备（实测={parent_count_u16}），拒绝猜测多父设备布局")
-        tag1 = cur.u16()
-        if tag1 != 0xFFFF:
-            raise CodecError(f"期望 MFC 新类标记 0xFFFF，实际 0x{tag1:04x}")
-        parent_class_schema = cur.u16()
-        pclen = cur.u16()
-        parent_class_name = cur.read(pclen)
-        if parent_class_name != b"CDevHalTcpip":
-            raise CodecError(f"不支持的父设备类: {parent_class_name!r}")
-
-        parent_name = cur.read_mfc_string()
-        parent_type = cur.read_mfc_string()
-        parent_mid_bytes = cur.read(18)
-
-        child_count_u16 = cur.u16()
-        if child_count_u16 != 1:
-            raise CodecError(f"当前编解码器仅支持单子设备（实测={child_count_u16}），拒绝猜测多子设备布局")
-        tag2 = cur.u16()
-        if tag2 != 0xFFFF:
-            raise CodecError(f"期望子设备 MFC 新类标记 0xFFFF，实际 0x{tag2:04x}")
-        child_class_schema = cur.u16()
-        cclen = cur.u16()
-        child_class_name = cur.read(cclen)
-        if child_class_name != b"CDeviceDllTag":
-            raise CodecError(f"不支持的子设备类: {child_class_name!r}")
-
-        dev_name = cur.read_mfc_string()
-        driver_name = cur.read_mfc_string()
-        if driver_name.value != "Inovance_EVOs_Ethernet_FreeTag":
-            raise CodecError(f"非 Inovance_EVOs_Ethernet_FreeTag 驱动: {driver_name.value!r}")
-        dev_mid_bytes = cur.read(20)
-        ui_path = cur.read_mfc_string()
-        poll_interval_ms, dev_init_flag, dev_pad_u8, dev_param_u32 = struct.unpack("<I I B I", cur.read(13))
-        system_channel = DeviceChannel.parse(cur)
-
-        ch_count = cur.u32()
-        channels = [DeviceChannel.parse(cur) for _ in range(ch_count)]
-
-        drv_blob_len = cur.u32()
-        drv_blob = cur.read(drv_blob_len)
+    def parse(cls, data: bytes, device_name=None, full_path=None) -> "WndDeviceArchive":
+        window = StuWindow.parse(data)
+        leaf = window.select(device_name, full_path, predicate=is_freetag if not (device_name or full_path) else None)
+        drv_blob = leaf.payload
         outer_tlv = TlvContainer.parse(drv_blob)
         inner_tlv = TlvContainer.parse(outer_tlv.get(0xFFFF).payload)
         type_tree = FreeTagTypeTree.parse(inner_tlv.get(3).payload)
@@ -960,39 +1102,13 @@ class WndDeviceArchive:
         if uncomp_len != len(z_plain) or comp_len != len(z_raw):
             raise CodecError(f"内层 TLV id=5/6/7 zlib 长度不一致: ({uncomp_len},{comp_len}) vs ({len(z_plain)},{len(z_raw)})")
 
-        parent_tail = TcpipParentTail.parse(cur)
-        if cur.remaining != 0:
-            raise CodecError(f"WndDevice/1/lbObjects 尾部存在 {cur.remaining} 字节未解析数据")
-
-        return cls(
-            header_version_u32=header_version_u32,
-            header_flag_u8=header_flag_u8,
-            header_magic_f64=header_magic_f64,
-            doc_version=doc_version,
-            parent_count_u16=parent_count_u16,
-            parent_class_schema=parent_class_schema,
-            parent_class_name=parent_class_name,
-            parent_name=parent_name,
-            parent_type=parent_type,
-            parent_mid_bytes=parent_mid_bytes,
-            child_count_u16=child_count_u16,
-            child_class_schema=child_class_schema,
-            child_class_name=child_class_name,
-            dev_name=dev_name,
-            driver_name=driver_name,
-            dev_mid_bytes=dev_mid_bytes,
-            ui_path=ui_path,
-            poll_interval_ms=poll_interval_ms,
-            dev_init_flag=dev_init_flag,
-            dev_pad_u8=dev_pad_u8,
-            dev_param_u32=dev_param_u32,
-            system_channel=system_channel,
-            channels=channels,
-            outer_tlv=outer_tlv,
-            inner_tlv=inner_tlv,
-            type_tree=type_tree,
-            parent_tail=parent_tail,
-        )
+        parent = leaf.parent or StuParent(b"", MfcString.new(""), MfcString.new(""), b"", 0)
+        tail = parent
+        if b"tcp" in parent.kind.lower() or b"ether" in parent.kind.lower():
+            tail = TcpipParentTail.parse(BinaryCursor((leaf.trailer or bytes(2)) + parent.tail))
+        return cls(*window.header, 0, parent.kind, parent.name, parent.driver, parent.fields,
+                   parent.count, 0, leaf.kind, leaf.name, leaf.driver, leaf.fields, leaf.ui_path,
+                   *leaf.parameters, leaf.status, leaf.channels, outer_tlv, inner_tlv, type_tree, tail, window, leaf)
 
     def encode(self) -> bytes:
         # 同步重建内层 id=3 -> 内层容器 -> 外层 id=0xFFFF -> 外层容器
@@ -1001,6 +1117,8 @@ class WndDeviceArchive:
         outer_copy = copy.deepcopy(self.outer_tlv)
         outer_copy.set_payload(0xFFFF, inner_copy.encode())
         drv_blob = outer_copy.encode()
+        if self.window is not None:
+            return self.window.replace(self.leaf, self.system_channel, self.channels, drv_blob)
 
         parts = [
             struct.pack("<I B d", self.header_version_u32, self.header_flag_u8, self.header_magic_f64),
@@ -1032,6 +1150,7 @@ class WndDeviceArchive:
         access_overrides: dict[str, int] | None = None,
         new_obj_ids: dict[str, int] | None = None,
         bind_mode: str = "native-import",
+        selected_paths: set[str] | None = None,
     ) -> list[DeviceChannel]:
         """根据当前 type_tree 前序 DFS 重建完整通道表，同时精确保留既有通道的全部属性。
 
@@ -1049,15 +1168,17 @@ class WndDeviceArchive:
 
         rebuilt: list[DeviceChannel] = []
         newly_created: list[DeviceChannel] = []
-        for idx, item in enumerate(flat):
+        next_index = max((ch.ch_index for ch in self.channels), default=-1) + 1
+        for item in flat:
             old = existing_by_tag.get(item.plc_tag)
             if old is not None:
                 ch = copy.deepcopy(old)
-                ch.ch_index = idx
                 ch.obj_kind = item.hmi_kind
                 ch.is_array_elem = item.is_array_elem
                 rebuilt.append(ch)
             else:
+                if selected_paths is not None and item.plc_tag not in selected_paths:
+                    continue
                 hmi_name = hmi_overrides.get(item.plc_tag) or default_hmi_name(self.dev_name.value, item.plc_tag)
                 rw_dir = rw_overrides.get(item.plc_tag, item.rw)
                 if bind_mode == "prebound":
@@ -1076,28 +1197,33 @@ class WndDeviceArchive:
                     bound_flag=bflag,
                     enable_flag=1,
                     pad_u8=0,
-                    ch_index=idx,
+                    ch_index=next_index,
                     rw_dir=rw_dir,
                     is_array_elem=item.is_array_elem,
                 )
                 rebuilt.append(ch)
                 newly_created.append(ch)
-        self.channels = rebuilt
+                next_index += 1
+        # Incremental selection must not reorder unrelated channel records
+        # when the XML tree has a different field order or sparse bindings.
+        self.channels = rebuilt if selected_paths is None else [*self.channels, *newly_created]
         return newly_created
 
     def validate(self, objdata_objects: list[Any] | None = None) -> dict[str, Any]:
         """校验 WndDevice 内部全部结构不变量（可选联动校验 ObjData 绑定一致性）。"""
         flat = self.type_tree.flatten()
-        if len(flat) != len(self.channels):
-            raise CodecError(f"通道数 ({len(self.channels)}) 与驱动类型树展开数 ({len(flat)}) 不一致")
-        seen_tags: set[str] = set()
-        seen_hmi: set[str] = set()
+        by_tag = {item.plc_tag: item for item in flat}
+        if len(by_tag) != len(flat):
+            raise CodecError("驱动类型树存在重复路径")
+        seen_tags, indices = set(), set()
         unbound_count = 0
-        for idx, (ch, item) in enumerate(zip(self.channels, flat)):
-            if ch.ch_index != idx:
-                raise CodecError(f"通道#{idx} 序号不连续: ch_index={ch.ch_index}")
-            if ch.plc_tag.value != item.plc_tag:
-                raise CodecError(f"通道#{idx} 标签名与类型树不一致: {ch.plc_tag.value!r} != {item.plc_tag!r}")
+        for idx, ch in enumerate(self.channels):
+            if ch.ch_index < 0 or ch.ch_index in indices:
+                raise CodecError(f"通道#{idx} 序号无效或重复: {ch.ch_index}")
+            indices.add(ch.ch_index)
+            item = by_tag.get(ch.plc_tag.value)
+            if item is None:
+                raise CodecError(f"通道#{idx} 标签名与类型树不一致: {ch.plc_tag.value!r}")
             if ch.obj_kind != item.hmi_kind:
                 raise CodecError(f"通道#{idx} ({ch.plc_tag.value}) 类型码不一致: {ch.obj_kind} != {item.hmi_kind}")
             if ch.is_array_elem != item.is_array_elem:
@@ -1105,25 +1231,26 @@ class WndDeviceArchive:
             if ch.plc_tag.value in seen_tags:
                 raise CodecError(f"重复 PLC 标签: {ch.plc_tag.value!r}")
             seen_tags.add(ch.plc_tag.value)
-            hkey = ch.hmi_name.value.casefold()
-            if hkey in seen_hmi:
-                raise CodecError(f"重复 HMI 绑定对象名: {ch.hmi_name.value!r}")
-            seen_hmi.add(hkey)
-            if ch.obj_id == 0:
+            if not ch.hmi_name.value or (ch.obj_id, ch.bound_flag) == (0, 0):
                 unbound_count += 1
 
         if objdata_objects is not None:
             _, name_map = obj_arch.validate_objects(objdata_objects)
             for ch in [self.system_channel] + self.channels:
                 hkey = ch.hmi_name.value.casefold()
+                if not hkey and (ch.obj_id, ch.bound_flag) in ((0, 0), (0xffffffff, -1)):
+                    continue
                 if hkey not in name_map:
                     raise CodecError(f"通道 {ch.plc_tag.value!r} 绑定的 ObjData 对象不存在: {ch.hmi_name.value!r}")
                 obj = name_map[hkey]
                 if obj.kind != ch.obj_kind:
                     raise CodecError(f"对象 {obj.name.value!r} 类型不匹配: ObjData={obj.kind}, WndDevice={ch.obj_kind}")
-                if obj.suffix[4] != 1:
-                    raise CodecError(f"设备关联对象 {obj.name.value!r} 的 ObjData suffix[4]={obj.suffix[4]} != 1")
-                if ch.obj_id != 0 and ch.obj_id != obj.id:
+                if ch is self.system_channel:
+                    if ch.obj_kind not in (1, 2):
+                        raise CodecError("FreeTag 通讯状态绑定的变量类型无效")
+                    if (ch.obj_id, ch.bound_flag) == (0xffffffff, -1):
+                        continue
+                if (ch.obj_id, ch.bound_flag) not in ((0, 0), (obj.id, -1)):
                     raise CodecError(f"通道 {ch.plc_tag.value!r} 对象ID冲突: WndDevice={ch.obj_id} != ObjData={obj.id}")
 
         return {
@@ -1131,9 +1258,9 @@ class WndDeviceArchive:
             "type_count": len(self.type_tree.types),
             "unbound_obj_id_channels": unbound_count,
             "bound_obj_id_channels": len(self.channels) - unbound_count,
-            "local_ip": self.parent_tail.local_ip.value,
-            "remote_ip": self.parent_tail.remote_ip.value,
-            "remote_port": self.parent_tail.remote_port,
+            "local_ip": getattr(getattr(self.parent_tail, "local_ip", None), "value", None),
+            "remote_ip": getattr(getattr(self.parent_tail, "remote_ip", None), "value", None),
+            "remote_port": getattr(self.parent_tail, "remote_port", None),
         }
 
 
@@ -1254,19 +1381,57 @@ def parse_symbolconfiguration_xml(xml_path: Path) -> tuple[FreeTagTypeTree, dict
     if type_list_el is None or node_list_el is None:
         raise CodecError("Symbolconfiguration XML 缺少 TypeList 或 NodeList")
 
+    aliases = {}
+    member_access = {}
     for el in type_list_el:
         tag = _strip_ns(el.tag)
-        name = el.attrib["name"]
+        name = el.get("name")
+        if not name:
+            continue
         size = int(el.attrib.get("size", "0"))
-        if tag == "TypeSimple":
+        if tag.casefold() in ("typealias", "typeenum", "typesubrange", "typesubrangesigned", "typesubrangeunsigned"):
+            attrs = {k.casefold(): v for k, v in el.attrib.items()}
+            base = (attrs.get("basetype") or attrs.get("type") or attrs.get("underlyingtype")
+                    or attrs.get("originaltype") or attrs.get("reftype"))
+            if not base:
+                child = next((c for c in el if _strip_ns(c.tag) == "BaseType"), None)
+                if child is not None:
+                    base = child.get("type") or child.get("name") or child.text
+            aliases[name] = base or ("INT" if tag.casefold() == "typeenum" else attrs.get("iecname"))
+        elif tag in ("TypeString", "TypeWString"):
+            wide = (tag == "TypeWString" or "wstring" in (el.get("iecname") or name).casefold()
+                    or el.get("typeclass", "").casefold() == "wstring" or el.get("wide") in ("true", "1"))
+            count = el.get("length") or el.get("maxlength") or el.get("maxlen")
+            label = "WSTRING" if wide else "STRING"
+            if count:
+                label += f"({count})"
+            elif size:
+                label += f"({size // (2 if wide else 1) - 1})"
+            elif n := re.search(r"\d+", el.get("iecname") or name):
+                label += f"({n.group()})"
+            spec = resolve_iec_type(label)
+            if size and spec.byte_size != size:
+                raise CodecError(f"字符串大小与类型不符: {name}")
+            type_defs[spec.type_name] = FreeTagTypeDef(0, spec.tcode, spec.type_name, byte_size=spec.byte_size)
+            if spec.type_name != name:
+                aliases[name] = spec.type_name
+        elif tag == "TypeSimple":
             tc_str = el.attrib.get("typeclass", "")
             iec_name = el.attrib.get("iecname", "")
-            if tc_str in XML_TYPECLASS_TO_TCODE:
-                tcode = XML_TYPECLASS_TO_TCODE[tc_str]
-            elif iec_name:
-                tcode = resolve_iec_type(iec_name, byte_size=size or None).tcode
-            else:
-                raise CodecError(f"无法识别 TypeSimple 的 typeclass/iecname: {el.attrib}")
+            try:
+                spec = resolve_iec_type(iec_name or name)
+            except CodecError:
+                # Only a referenced scalar needs a wire format. Never
+                # manufacture a binding for an unknown vendor extension.
+                continue
+            tcode = next((v for k, v in XML_TYPECLASS_TO_TCODE.items() if k.casefold() == tc_str.casefold()),
+                         spec.tcode)
+            if spec.tcode != tcode or size and size != spec.byte_size:
+                raise CodecError(f"FreeTag IEC 类型码或字节数不匹配: {name}")
+            size = size or spec.byte_size
+            if name != spec.type_name:
+                aliases[name] = spec.type_name
+                name = spec.type_name
             type_defs[name] = FreeTagTypeDef(kind=0, tcode=tcode, name=name, flag_a=0, byte_size=size, rw=2)
         elif tag == "TypeArray":
             basetype = el.attrib["basetype"]
@@ -1279,12 +1444,16 @@ def parse_symbolconfiguration_xml(xml_path: Path) -> tuple[FreeTagTypeTree, dict
             type_defs[name] = FreeTagTypeDef(
                 kind=1, tcode=19, name=name, flag_a=0, byte_size=size, rw=2, elem_type=basetype, dims=dims
             )
-        elif tag == "TypeUserDef":
+        elif tag in ("TypeUserDef", "TypeStruct", "TypeUnion"):
             fields: list[StructFieldDef] = []
             for child in el:
                 if _strip_ns(child.tag) == "UserDefElement":
+                    member = child.get("name") or child.attrib["iecname"]
+                    access = child.get("access", child.get("rw_dir", "public"))
+                    if access.casefold() != "public":
+                        member_access[name, member] = parse_access_rw(access)
                     fields.append(StructFieldDef(
-                        name=child.attrib["iecname"],
+                        name=member,
                         type_name=child.attrib["type"],
                         unk1=0,
                         unk2=0,
@@ -1292,29 +1461,49 @@ def parse_symbolconfiguration_xml(xml_path: Path) -> tuple[FreeTagTypeTree, dict
             type_defs[name] = FreeTagTypeDef(
                 kind=2, tcode=20, name=name, flag_a=0, byte_size=size, rw=2, fields=fields
             )
-        else:
-            raise CodecError(f"TypeList 中存在未支持元素: <{tag}> ({name})")
+        # Unreferenced extension definitions need no wire representation.
+
+    def resolve_ref(name):
+        visited = set()
+        while name in aliases:
+            if name in visited:
+                raise CodecError(f"递归类型别名: {name}")
+            visited.add(name)
+            name = aliases[name]
+        if name not in type_defs:
+            spec = resolve_iec_type(name or "")
+            name = spec.type_name
+            type_defs[name] = FreeTagTypeDef(0, spec.tcode, name, byte_size=spec.byte_size)
+        return name
+
+    for node in list(type_defs.values()):
+        if node.kind == 1:
+            node.elem_type = resolve_ref(node.elem_type)
+        for child in node.fields:
+            child.type_name = resolve_ref(child.type_name)
 
     access_by_tag: dict[str, int] = {}
+    reserved = set(type_defs) | {"MCGS_ROOT"}
 
-    def walk_node(el: ET.Element, prefix: str) -> StructFieldDef:
+    def walk_node(el: ET.Element, prefix: str, inherited=2) -> StructFieldDef:
         node_name = el.attrib["name"]
         full_path = f"{prefix}.{node_name}" if prefix else node_name
         node_type = el.attrib.get("type")
         child_nodes = [c for c in el if _strip_ns(c.tag) == "Node"]
+        own = el.get("access", el.get("rw_dir", "public"))
+        acc = inherited if own.casefold() == "public" else parse_access_rw(own)
         if node_type and not child_nodes:
-            if node_type not in type_defs:
-                raise CodecError(f"Node {full_path!r} 引用未定义类型 {node_type!r}")
-            acc = parse_access_rw(el.attrib.get("access", "ReadWrite"))
+            node_type = resolve_ref(node_type)
             # 展开数组/结构体叶子以记录每条叶子的访问权限
-            _record_leaf_access(type_defs, node_type, full_path, acc, access_by_tag)
+            _record_leaf_access(type_defs, node_type, full_path, acc, access_by_tag, member_access)
             return StructFieldDef(name=node_name, type_name=node_type, unk1=0, unk2=0)
 
         # 容器节点（如 Application / GVL）
         struct_name = node_name
-        if struct_name in type_defs and type_defs[struct_name].kind != 2:
-            struct_name = f"N_{full_path.replace('.', '_')}"
-        sub_fields = [walk_node(c, full_path) for c in child_nodes]
+        while struct_name in reserved:
+            struct_name = "_" + struct_name
+        reserved.add(struct_name)
+        sub_fields = [walk_node(c, full_path, acc) for c in child_nodes]
         total_size = sum(type_defs[sf.type_name].byte_size for sf in sub_fields)
         type_defs[struct_name] = FreeTagTypeDef(
             kind=2, tcode=20, name=struct_name, flag_a=0, byte_size=total_size, rw=2, fields=sub_fields
@@ -1338,6 +1527,7 @@ def _record_leaf_access(
     prefix: str,
     acc: int,
     out: dict[str, int],
+    member_access: dict,
 ) -> None:
     t = type_defs[type_name]
     if t.kind == 0:
@@ -1349,11 +1539,12 @@ def _record_leaf_access(
                 if len(dims) > 1:
                     walk_arr(dims[1:], f"{p}[{i}]")
                 else:
-                    _record_leaf_access(type_defs, t.elem_type, f"{p}[{i}]", acc, out)
+                    _record_leaf_access(type_defs, t.elem_type, f"{p}[{i}]", acc, out, member_access)
         walk_arr(t.dims, prefix)
     elif t.kind == 2:
         for f in t.fields:
-            _record_leaf_access(type_defs, f.type_name, f"{prefix}.{f.name}", acc, out)
+            _record_leaf_access(type_defs, f.type_name, f"{prefix}.{f.name}",
+                                member_access.get((type_name, f.name), acc), out, member_access)
 
 
 _TCODE_TO_XML_TYPECLASS: dict[int, str] = {
@@ -1478,116 +1669,82 @@ def merge_from_xml_tree(
     selected_tags: set[str] | None = None,
     replace_tree: bool = False,
 ) -> int:
-    """将解析自 CODESYS <Symbolconfiguration> XML 的类型树合并入 target_tree。
+    """Merge selected paths at any depth without retargeting old channels.
 
-    - replace_tree=True（无过滤且用于完整 XML 同步）：直接采用 xml_tree 的拓扑与类型定义，
-      前提是原有已导入标签不丢失（防止误删已绑定的 HMI 通道）。
-    - replace_tree=False（增量合并模式）：仅将 selected_tags（或 xml_tree 中尚未存在的标签）
-      对应的 GVL 字段及其依赖的简单/数组/结构体类型安全并入 target_tree，保持既有 GVL 顺序不变。
+    Array dimensions and user types are part of the native type definition.
+    A selection is a subset of leaves, not a request to bind the entire array.
     """
-    existing_tags = {x.plc_tag for x in target_tree.flatten()}
-    xml_flat = xml_tree.flatten()
-    xml_tags = {x.plc_tag for x in xml_flat}
-
+    existing = {x.plc_tag: x for x in target_tree.flatten()}
+    available = {x.plc_tag for x in xml_tree.flatten()}
     if replace_tree:
-        missing_old = existing_tags - xml_tags
-        if missing_old:
-            sample = sorted(missing_old)[:5]
-            raise CodecError(
-                f"replace_tree 拒绝：新 XML 缺少工程中已有的 {len(missing_old)} 条通道（示例: {sample}）"
-            )
         target_tree.root_name = xml_tree.root_name
         target_tree.types = copy.deepcopy(xml_tree.types)
         target_tree.canonicalize_postorder()
-        return len(xml_tags - existing_tags)
+        return len(available - existing.keys())
 
-    wanted = (xml_tags - existing_tags) if selected_tags is None else ((selected_tags & xml_tags) - existing_tags)
+    wanted = available - existing.keys()
+    if selected_tags is not None:
+        wanted &= selected_tags
     if not wanted:
         return 0
 
-    src_map = xml_tree.by_name()
-    dst_map = target_tree.by_name()
+    source, target = xml_tree.by_name(), target_tree.by_name()
+    prefixes = {path[:m.start()] for path in wanted for m in re.finditer(r"[.\[]", path)}
+    prefixes.update(wanted)
+    copies = {}
 
-    def copy_type_recursive(tname: str) -> None:
-        if tname not in src_map:
-            raise CodecError(f"源 XML 缺少类型定义: {tname}")
-        src_t = src_map[tname]
-        if tname in dst_map:
-            dst_t = dst_map[tname]
-            if dst_t.encode() != src_t.encode():
-                raise CodecError(f"增量合并发现同名异构类型冲突: {tname!r}，请改用完整 XML 同步模式")
-            return
-        if src_t.kind == 1:
-            copy_type_recursive(src_t.elem_type)
-        elif src_t.kind == 2:
-            for f in src_t.fields:
-                copy_type_recursive(f.type_name)
-        cloned = copy.deepcopy(src_t)
-        target_tree.types.append(cloned)
-        dst_map[tname] = cloned
+    def copy_type(name):
+        if name in copies:
+            return copies[name]
+        node = copy.deepcopy(source[name])
+        if node.kind == 1:
+            node.elem_type = copy_type(node.elem_type)
+        elif node.kind == 2:
+            for fld in node.fields:
+                fld.type_name = copy_type(fld.type_name)
+        while node.name in target and node.encode() != target[node.name].encode():
+            if node.kind == 0:
+                raise CodecError(f"标量类型定义冲突: {name}")
+            node.name = "_" + node.name
+        if node.name not in target:
+            target_tree.types.append(node)
+            target[node.name] = node
+        copies[name] = node.name
+        return node.name
 
-    # 遍历源 XML 的 Application -> GVL -> field，把包含任意 wanted 叶子的未导入字段安全并入
-    src_root = src_map[xml_tree.root_name]
-    dst_root = dst_map[target_tree.root_name]
-    added_leaf_count = 0
-
-    for app_f in src_root.fields:
-        src_app = src_map[app_f.type_name]
-        dst_app_f = next((f for f in dst_root.fields if f.name == app_f.name), None)
-        if dst_app_f is None:
-            new_app = FreeTagTypeDef(kind=2, tcode=20, name=app_f.type_name, flag_a=0, byte_size=0, rw=2)
-            target_tree.types.append(new_app)
-            dst_map[new_app.name] = new_app
-            dst_root.fields.append(StructFieldDef(name=app_f.name, type_name=new_app.name))
-            dst_app = new_app
-        else:
-            dst_app = dst_map[dst_app_f.type_name]
-
-        for gvl_f in src_app.fields:
-            src_gvl = src_map[gvl_f.type_name]
-            gvl_prefix = f"{app_f.name}.{gvl_f.name}"
-            # 筛出此 GVL 中包含目标 wanted 叶子的顶层成员
-            gvl_selected_fields: list[tuple[StructFieldDef, set[str]]] = []
-            for mem_f in src_gvl.fields:
-                mem_prefix = f"{gvl_prefix}.{mem_f.name}"
-                mem_leaves: set[str] = set()
-                _collect_leaves(src_map, mem_f.type_name, mem_prefix, mem_leaves)
-                hit = mem_leaves & wanted
-                if not hit:
-                    continue
-                if mem_leaves & existing_tags:
-                    raise CodecError(
-                        f"复合字段 {mem_prefix!r} 同时包含已存在与新增成员，不支持部分字段拆分合并；请使用完整 XML 同步"
-                    )
-                if hit != mem_leaves:
-                    raise CodecError(
-                        f"复合字段（数组/结构体）{mem_prefix!r} 必须整组导入（选中 {len(hit)}/{len(mem_leaves)} 个成员）"
-                    )
-                gvl_selected_fields.append((mem_f, hit))
-
-            if not gvl_selected_fields:
+    def merge(src, dst, prefix):
+        old = {f.name: f for f in dst.fields}
+        for field in src.fields:
+            path = f"{prefix}.{field.name}" if prefix else field.name
+            if path not in prefixes:
                 continue
-
-            dst_gvl_f = next((f for f in dst_app.fields if f.name == gvl_f.name), None)
-            if dst_gvl_f is None:
-                new_gvl = FreeTagTypeDef(kind=2, tcode=20, name=gvl_f.type_name, flag_a=0, byte_size=0, rw=2)
-                target_tree.types.append(new_gvl)
-                dst_map[new_gvl.name] = new_gvl
-                dst_app.fields.append(StructFieldDef(name=gvl_f.name, type_name=new_gvl.name))
-                dst_gvl = new_gvl
+            incoming = source[field.type_name]
+            prior = old.get(field.name)
+            if not prior:
+                item = copy.copy(field)
+                item.type_name = copy_type(field.type_name)
+                dst.fields.append(item)
+                continue
+            current = target[prior.type_name]
+            if current.kind == incoming.kind == 2:
+                merge(incoming, current, path)
+            elif current.kind == incoming.kind == 1:
+                # The complete array shape comes from XML. Check below that
+                # no previously bound symbol became invalid or changed type.
+                prior.type_name = copy_type(incoming.name)
             else:
-                dst_gvl = dst_map[dst_gvl_f.type_name]
+                raise CodecError(f"现有路径和新结构冲突: {path}")
+        dst.byte_size = max(src.byte_size, sum(target[f.type_name].byte_size for f in dst.fields))
 
-            for mem_f, hit in gvl_selected_fields:
-                copy_type_recursive(mem_f.type_name)
-                if any(f.name == mem_f.name for f in dst_gvl.fields):
-                    raise CodecError(f"目标 GVL {gvl_f.name!r} 已存在同名字段 {mem_f.name!r}")
-                dst_gvl.fields.append(copy.deepcopy(mem_f))
-                added_leaf_count += len(hit)
-
-    target_tree.recompute_container_sizes()
+    merge(source[xml_tree.root_name], target[target_tree.root_name], "")
     target_tree.canonicalize_postorder()
-    return added_leaf_count
+    # Preserve unreferenced extension definitions from the original driver.
+    emitted = target_tree.by_name()
+    target_tree.types.extend(node for name, node in target.items() if name not in emitted)
+    merged = {t.plc_tag: t for t in target_tree.flatten()}
+    if not wanted.issubset(merged) or any(merged.get(key) != row for key, row in existing.items()):
+        raise CodecError("新增结构字段会改变已有符号类型或数组范围")
+    return len(wanted)
 
 
 def _collect_leaves(
@@ -1635,8 +1792,7 @@ def matches_tag_filters(
     if not (gvls or prefixes or globs or regexes):
         return True
     parts = plc_tag.split(".")
-    gvl = parts[1] if len(parts) >= 2 else ""
-    if gvls and gvl not in gvls:
+    if gvls and not {p.casefold() for p in parts[:-1]}.intersection(g.casefold() for g in gvls):
         return False
     if prefixes and not any(plc_tag.startswith(p) or hmi_name.startswith(p) for p in prefixes):
         return False
@@ -1661,6 +1817,9 @@ def plan_freetag_sync(
     bind_mode: str = "native-import",
     rw_mode: str = "native-rw",
     reuse_existing_obj: bool = False,
+    device_name: str | None = None,
+    full_path=None,
+    hmi_name_overrides=None,
 ) -> dict[str, Any]:
     """离线规划 WndDevice/1 + System/ObjData 原子更新并执行四重字节证明。"""
     gvls = gvls or []
@@ -1669,7 +1828,7 @@ def plan_freetag_sync(
     regexes = regexes or []
 
     # 证明 1: 输入原始字节精确回环
-    wd = WndDeviceArchive.parse(wd_raw)
+    wd = WndDeviceArchive.parse(wd_raw, device_name, full_path)
     if wd.encode() != wd_raw:
         raise CodecError("WndDevice 输入字节回环校验失败")
     od_ver, objs = parse_objdata_blob(od_raw)
@@ -1686,7 +1845,7 @@ def plan_freetag_sync(
     xml_tree, xml_access = parse_symbolconfiguration_xml(Path(xml_path))
     xml_flat = xml_tree.flatten()
     xml_tag_set = {x.plc_tag for x in xml_flat}
-    has_filters = bool(gvls or prefixes or globs or regexes or explicit_tags)
+    has_filters = bool(gvls or prefixes or globs or regexes) or explicit_tags is not None
 
     if xml_mode == "auto":
         effective_xml_mode = "replace-tree" if (not has_filters and existing_tags.issubset(xml_tag_set)) else "incremental"
@@ -1700,7 +1859,7 @@ def plan_freetag_sync(
     if rw_mode not in ("native-rw", "from-xml"):
         raise CodecError(f"不支持的 rw_mode: {rw_mode!r}")
 
-    explicit_set = set(explicit_tags) if explicit_tags else None
+    explicit_set = set(explicit_tags) if explicit_tags is not None else None
     access_overrides: dict[str, int] = {}
     skipped_existing: list[str] = []
     filtered_out_count = 0
@@ -1709,7 +1868,7 @@ def plan_freetag_sync(
     if effective_xml_mode == "incremental":
         selected_set = set()
         for item in xml_flat:
-            hname = default_hmi_name(dev_name, item.plc_tag)
+            hname = (hmi_name_overrides or {}).get(item.plc_tag) or default_hmi_name(dev_name, item.plc_tag)
             if explicit_set is not None and item.plc_tag not in explicit_set:
                 filtered_out_count += 1
                 continue
@@ -1736,7 +1895,9 @@ def plan_freetag_sync(
     )
 
     probe_wd = copy.deepcopy(wd)
-    probe_newly = probe_wd.rebuild_channels_from_tree(access_overrides=access_overrides, bind_mode="native-import")
+    probe_newly = probe_wd.rebuild_channels_from_tree(
+        access_overrides=access_overrides, bind_mode="native-import",
+        hmi_name_overrides=hmi_name_overrides, selected_paths=selected_set)
 
     objs_new = list(objs)
     next_id = (max(o.id for o in objs_new) + 1) if objs_new else 0
@@ -1744,11 +1905,18 @@ def plan_freetag_sync(
     reused_objects: list[dict[str, Any]] = []
     new_obj_ids: dict[str, int] = {}
 
+    status_names = {leaf.status.hmi_name.value.casefold() for leaf in wd.window.leaves}
+    status_ids = {leaf.status.obj_id for leaf in wd.window.leaves if leaf.status.obj_id not in (0, 0xffffffff)}
     for ch in probe_newly:
         hname = ch.hmi_name.value
+        if (not hname.strip() or hname.startswith("$") or hname.casefold() in status_names
+                or any(ord(c) < 32 for c in hname)):
+            raise CodecError("不能将系统变量、通讯状态槽或空名称用于新增通道")
         hkey = hname.casefold()
         if hkey in existing_hmi_by_cf:
             ex_obj = existing_hmi_by_cf[hkey]
+            if ex_obj.id in status_ids or getattr(ex_obj, "is_system", False):
+                raise CodecError("不能复用受保护的通讯状态或系统变量")
             if not reuse_existing_obj:
                 raise CodecError(
                     f"ObjData 已存在同名对象 {ex_obj.name.value!r} (id={ex_obj.id}, kind={ex_obj.kind})；"
@@ -1759,6 +1927,8 @@ def plan_freetag_sync(
             new_obj_ids[hname] = ex_obj.id
             reused_objects.append({"name": ex_obj.name.value, "id": ex_obj.id, "kind": ex_obj.kind})
         else:
+            if next_id >= 0xffffffff:
+                raise CodecError("ObjData 变量编号空间不足")
             rec = make_device_objdata_record(name=hname, kind=ch.obj_kind, obj_id=next_id)
             objs_new.append(rec)
             existing_hmi_by_cf[hkey] = rec
@@ -1769,14 +1939,14 @@ def plan_freetag_sync(
     newly_channels = wd.rebuild_channels_from_tree(
         access_overrides=access_overrides,
         new_obj_ids=new_obj_ids,
-        bind_mode=bind_mode,
+        bind_mode=bind_mode, hmi_name_overrides=hmi_name_overrides, selected_paths=selected_set,
     )
     after_stats = wd.validate(objs_new)
     new_wd_raw = wd.encode()
     new_od_raw = serialize_objdata_blob(od_raw, od_ver, objs_new)
 
     # 证明 2: 修改后字节精确回环 & 尾部 IP/端口字节不变
-    wd_re = WndDeviceArchive.parse(new_wd_raw)
+    wd_re = WndDeviceArchive.parse(new_wd_raw, dev_name, wd.leaf.path)
     if wd_re.encode() != new_wd_raw:
         raise CodecError("WndDevice 输出字节二次回环校验失败")
     if wd_re.parent_tail.encode() != before_tail:
@@ -1791,7 +1961,9 @@ def plan_freetag_sync(
     inv_wd.type_tree = copy.deepcopy(before_snapshot_wd.type_tree)
     inv_wd.channels = copy.deepcopy(before_snapshot_wd.channels)
     inv_od_raw = serialize_objdata_blob(new_od_raw, od_re_ver, od_re_objs[: len(objs)])
-    inverse_exact = (inv_wd.encode() == wd_raw) and (inv_od_raw == od_raw)
+    original_wd = native_zip.pack_like(wd_raw, native_zip.unpack_if_wrapped(inv_wd.encode()))
+    original_od = native_zip.pack_like(od_raw, native_zip.unpack_if_wrapped(inv_od_raw))
+    inverse_exact = original_wd == wd_raw and original_od == od_raw
     if not inverse_exact:
         raise CodecError("逆向还原字节证明失败")
 

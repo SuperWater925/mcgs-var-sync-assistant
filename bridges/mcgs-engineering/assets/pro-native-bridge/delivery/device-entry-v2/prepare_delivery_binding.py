@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 
-from native_delivery_config import TRANSPORT_SHA256, _absolute, _not_reparse, _regular, validate_mapping
+from native_delivery_config import shipped_transport_sha256, _absolute, _not_reparse, _regular, validate_mapping
 
 
 def digest(data):
@@ -51,7 +51,7 @@ def prepare(args):
               "runtime_root": str(_absolute(args.runtime_root)),
               "install_root": str(_absolute(args.install_root)),
               "transport_client_file": str(_absolute(args.transport_client_file)),
-              "transport_client_sha256": TRANSPORT_SHA256}
+              "transport_client_sha256": shipped_transport_sha256()}
     if getattr(args, "editor_executable", None):
         values["editor_executable"] = str(_absolute(args.editor_executable))
     config_bytes = encoded(values)

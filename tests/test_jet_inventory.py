@@ -16,12 +16,15 @@ from engine.adapters.hmi import mcgs_pro_bridge, mcgs_stu_bridge
 from engine.adapters.hmi.jet_inventory import JetInventory, _tables
 from engine.adapters.hmi.mcgs_pro import ProBindingConfig
 from engine.adapters.hmi.mcgs_stu_cleanup import (
-    McgsStuCleanupBridge, TABLES, _Archive, _binding_matches,
+    McgsStuCleanupBridge, _Archive, _binding_matches,
 )
 from engine.adapters.hmi.mcgs_stu_freetag import McgsStuFreeTagBridge
 from engine.adapters.hmi.stu_inventory import snapshot_full
 from engine.core.hmi_reference_scanner import _Index, _bind
 from engine.ir.models import BindingConfig, CanonicalTagIR
+
+
+TABLES = {"System", "WndDevice", "SecurityGroup", "SecurityUser", "Extra", "Stgy"}
 
 
 class JetReadTests(unittest.TestCase):
@@ -53,7 +56,7 @@ class JetReadTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "通讯状态"):
                 _validation_view(source, wrong)
 
-    def test_matching_requires_exact_name_and_kind_even_for_temporary_ids(self):
+    def test_matching_requires_casefolded_name_and_kind_even_for_temporary_ids(self):
         obj = Row(id=8, kind=1, name=Row(value="设备0_通讯状态"))
         ch = Row(hmi_name=Row(value=obj.name.value), obj_kind=1, obj_id=0xffffffff, bound_flag=-1)
         self.assertTrue(_binding_matches(ch, obj, status=True))
@@ -75,11 +78,12 @@ class JetReadTests(unittest.TestCase):
         ch.bound_flag = -1
         obj.name.value = "本地a"
         ch.hmi_name.value = "本地A"
-        self.assertFalse(_binding_matches(ch, obj))
+        self.assertTrue(_binding_matches(ch, obj))
 
     def test_postcommit_verifies_the_status_and_every_pending_binding_again(self):
         archive = _Archive.__new__(_Archive)
         archive.name, archive.other_windows = "设备0", {}
+        archive.window = Row(leaves=[])
         archive.ids = {i: Row(id=i, name=Row(value=name), kind=kind)
                        for i, name, kind in ((8, "设备0_通讯状态", 1), (9, "设备0_PLC_A", 2))}
         archive.names = {obj.name.value.casefold(): obj for obj in archive.ids.values()}
@@ -108,7 +112,9 @@ class JetReadTests(unittest.TestCase):
     def test_catalogue_rejects_missing_linked_or_duplicate_tables(self):
         rows = [dict(Name=name, Type=1, Id=i) for i, name in enumerate(sorted(TABLES), 3)]
         self.assertEqual(set(_tables(Row(records=lambda _: rows))), TABLES)
-        for bad in (rows[:-1], rows + [dict(Name="external", Type=6)],
+        linked = rows + [dict(Name="external", Type=6)]
+        self.assertEqual(set(_tables(Row(records=lambda _: linked))), TABLES)
+        for bad in ([r for r in rows if r["Name"] != "WndDevice"],
                     rows + rows[:1], rows[:-1] + [dict(rows[-1], Id=3)]):
             with self.assertRaises(ValueError):
                 _tables(Row(records=lambda _: bad))

@@ -91,7 +91,7 @@ def _not_open(open_projects):
         for path in open_projects:
             if (isinstance(path, str) and not re.search(r"[\x00-\x1f\x7f\x85\u2028\u2029]", path)
                     and (PureWindowsPath(path).is_absolute() or PurePosixPath(path).is_absolute())
-                    and re.search(r"\.ap\d+(?:_\d+)?$", path, re.I)):
+                    and re.search(r"\.(?:ap|als|ams|zap)\d+(?:_\d+)?$", path, re.I)):
                 paths.setdefault(path.casefold(), path)
     if not paths:
         return _TIA_HINTS["PROJECT_NOT_OPEN"]
@@ -127,6 +127,20 @@ def _message(source, *, diagnostic=False, tia_code=None, open_projects=None):
         text = exception[1] if exception else tail
         diagnostic = True
     line = re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+", " ", text).strip()
+    if "Expected exactly one Pro CDevDll S7Plus device" in line or "Select exactly one matching Pro device" in line:
+        return "无法唯一确定 McgsPro 设备。请重新查找设备，核对设备名和所在窗口，选择要同步的 S7Plus 设备。"
+    if "Uninitialized Pro S7Plus device" in line or "Expected the framed Pro G2" in line:
+        return "该 McgsPro 设备尚无有效的 S7Plus 配置。请先在组态软件中导入博图符号并保存工程。"
+    if any(key in line for key in ("Expected exactly one Pro PLC", "Invalid empty Pro PLC", "Invalid Pro G2 PLC",
+                                   "Pro G2 project list", "Pro G2 target", "Cached tree and Pro CPU",
+                                   "PLC identity changed", "STORE cache identity", "native cache tree PLC")):
+        return "无法核实 McgsPro 设备的唯一 CPU。请核对所选设备、博图 CPU 和已导入的符号缓存是否一致。"
+    if any(key in line for key in ("Ambiguous Pro DB or table", "Missing or changed Pro scalar",
+                                   "Pro G2 replacement", "Channel absent from replacement tree")):
+        return "新符号树中有通道缺失、重名或类型变化。请核对数据块、变量表和数组下标后重新扫描。"
+    if any(key in line for key in ("Pro G2 framing", "Pro G2 private", "Pro G2 selection", "Pro G2 scalar",
+                                   "Pro S7Plus channel binding", "Pro AGLink cache", "Pro G2 AGLINK")):
+        return "McgsPro 的 S7Plus 配置、缓存或通道绑定不一致。请核对设备配置，重新导入符号并保存。"
     # Older ledger messages listed every old channel, including selected
     # retirements. They cannot tell which one is still blocking the new tree.
     if "new_tree_would_orphan_channel" in line:

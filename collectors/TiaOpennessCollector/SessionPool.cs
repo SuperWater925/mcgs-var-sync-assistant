@@ -22,7 +22,7 @@ namespace TiaOpennessCollector
         private readonly Dictionary<(string VersionKey, string Path), T> sessions =
             new Dictionary<(string, string), T>();
 
-        private static string Normalized(string path) => Path.GetFullPath(path).ToLowerInvariant();
+        private static string Normalized(string path) => Isolation.Canonical(path).ToLowerInvariant();
         internal int Count => sessions.Count;
 
         internal static void Release(T session)
@@ -54,7 +54,7 @@ namespace TiaOpennessCollector
                 if (!sessions[key].IsAlive) Remove(key);
             return sessions.Select(entry => new
             {
-                project = projectPath(entry.Value), tia_major_version = TiaRelease.All.Single(r => r.Key == entry.Key.VersionKey).Major,
+                project = projectPath(entry.Value), tia_major_version = TiaRelease.MajorOf(entry.Key.VersionKey),
                 tia_version_key = entry.Key.VersionKey, process_id = entry.Value.ProcessId
             }).ToArray();
         }
@@ -125,7 +125,7 @@ namespace TiaOpennessCollector
             }
         }
 
-        private static bool ConnectionLost(Exception error)
+        internal static bool ConnectionLost(Exception error)
         {
             bool wrappedExport = false;
             for (var cause = error; cause != null; cause = cause.InnerException)

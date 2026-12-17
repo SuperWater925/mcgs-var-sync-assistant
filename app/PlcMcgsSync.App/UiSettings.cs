@@ -20,6 +20,14 @@ internal sealed class UiSettings
 
     public UiSettings() : this(DefaultPath()) { }
 
+    internal static string SettingsPath(StartupOptions options, string? root)
+    {
+        if (options.SettingsFile != null) return options.SettingsFile;
+        if (root != null && File.Exists(Path.Combine(root, "runtime", "python", "python.exe")))
+            return Path.Combine(root, "engine", "state", "ui-settings.json");
+        return DefaultPath();
+    }
+
     internal UiSettings(string path)
     {
         _path = path;

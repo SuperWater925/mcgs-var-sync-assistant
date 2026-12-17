@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import stat
 import threading
+import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
@@ -79,7 +80,8 @@ def serve(data, range_enabled=True):
 
 class BootstrapTests(unittest.TestCase):
     def setUp(self):
-        self.root = WORK / uuid.uuid4().hex
+        work = WORK or Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = work / uuid.uuid4().hex
         self.root.mkdir(parents=True)
         self.cache = self.root / 'cache'
         self.skill = self.root / '.workbuddy/skills/mcgs-engineering'

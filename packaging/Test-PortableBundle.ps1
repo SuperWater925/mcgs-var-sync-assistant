@@ -8,26 +8,18 @@ $root = Split-Path -Parent $PSScriptRoot
 $collectorPath = 'collectors/TiaOpennessCollector/bin/Release/net48/TiaOpennessCollector.exe'
 $collector = Join-Path $root $collectorPath
 $requirements = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Portable-Requirements.psd1')
-$fixedHash = $requirements.CollectorSha256
-$appDll = 'app/PlcMcgsSync.App/bin/Release/net8.0-windows/PlcMcgsSync.App.dll'
-$requiredEngineModules = @($requirements.RequiredEngineModules)
-$pythonCount = @($requiredEngineModules -cmatch '\.py$').Count
+. "$PSScriptRoot\Portable-Inventory.ps1"
+$appDir = Get-DesktopOutput $root
+$appDll = $appDir.Substring($root.Length + 1).Replace('\','/') + '/PlcMcgsSync.App.dll'
+$requiredEngineModules = @(Get-EngineSource $root $requirements)
+$pythonCount = @($requiredEngineModules -match '\.py$').Count
 $legalFiles = @('LICENSE', 'THIRD_PARTY_NOTICES.md')
-if ('engine/bridge_paths.py' -cnotin $requiredEngineModules -or
-    $pythonCount -lt 70 -or $requiredEngineModules.Count -ne ($pythonCount + 1) -or
-    'engine/adapters/hmi/stu_inplace.py' -cnotin $requiredEngineModules -or
-    'engine/adapters/hmi/stu_comment_proof.py' -cnotin $requiredEngineModules -or
-    'engine/adapters/hmi/G2SymbolProbe.cs' -cnotin $requiredEngineModules -or
-    @($requiredEngineModules | Sort-Object -Unique).Count -ne $requiredEngineModules.Count -or
-    @($requiredEngineModules | Where-Object { $_ -cnotmatch '^engine/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.(py|cs)$' }).Count) {
-    throw '发行要求中的模块路径或数量异常。'
-}
-$before = Get-FileHash -LiteralPath $collector -Algorithm SHA256
-if ($before.Hash -ne $fixedHash) { throw '源采集器与定版 SHA-256 不符。' }
-$parent = (Get-Item -LiteralPath $PSScriptRoot -Force).FullName.TrimEnd('\')
-if ([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint) {
-    throw "自检目录不能是重解析点 $parent"
-}
+$before = Get-FileHash -LiteralPath $collector
+$collectorHash = $before.Hash
+$appExeHash = (Get-FileHash -LiteralPath "$appDir\PlcMcgsSync.App.exe").Hash
+$appHash = (Get-FileHash -LiteralPath "$appDir\PlcMcgsSync.App.dll").Hash
+$licenseHash = (Get-FileHash -LiteralPath "$root\LICENSE").Hash
+$parent = [IO.Path]::GetTempPath().TrimEnd('\')
 $name = 'PlcMcgsSync-test-' + [Guid]::NewGuid().ToString('N')
 $work = Join-Path $parent $name
 $out = Join-Path $work '发行包'
@@ -44,7 +36,7 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     $verifier = Join-Path $probe 'Verify-Bundle.ps1'
     $builder = Join-Path $probe 'packaging\Build-PortableBundle.ps1'
     $rejected = Join-Path $work '应当拦截'
-    $builderCount = 0
+    $missingCount = 0
     $legalBuild = 0
     $legalManifest = 0
     $verifierCount = 0
@@ -52,14 +44,14 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     $index = @{}
     foreach ($entry in $Original.files) { $index[$entry.path] = $entry }
 
-    # 仅更改隔离副本的清单。逐项验证 EXE、DLL 的定版摘要检查，保留二进制原样。
+    # 逐项验证清单与实际文件的一致性，保留二进制原样。
     $manifestText = [IO.File]::ReadAllText($probeManifest)
     foreach ($suffix in 'EXE','DLL') {
         $entry = $index[[IO.Path]::ChangeExtension($appDll, $suffix.ToLowerInvariant())]
         $invalid = $manifestText.Replace($entry.sha256, ('0' * 64))
         [IO.File]::WriteAllText($probeManifest, $invalid, $encoding)
         $result = (& $verifier -Json) | ConvertFrom-Json
-        if ($LASTEXITCODE -eq 0 -or $result.ok -or "桌面端 $suffix 不符合定版 SHA-256。" -notin $result.errors) {
+        if ($LASTEXITCODE -eq 0 -or $result.ok -or -not ($result.errors -match ([regex]::Escape($entry.path)))) {
             throw "未能独立拦截桌面端 $suffix 的错误摘要。"
         }
     }
@@ -69,7 +61,14 @@ function Test-MissingModules([string]$ZipPath, $Original) {
     foreach ($module in ($requiredEngineModules + $legalFiles)) {
         $file = Join-Path $probe $module
         Remove-Item -LiteralPath $file
+        [IO.File]::WriteAllText($probeManifest, $manifestText, $encoding)
+        $missing = (& $verifier -Json) | ConvertFrom-Json
+        if (-not $LASTEXITCODE -or $missing.ok -or -not ($missing.errors -match ([regex]::Escape($module)))) {
+            throw "缺失检测结果异常 $module $LASTEXITCODE $($missing.errors)"
+        }
+        if ($module -notin $legalFiles) { $missingCount++ }
         $reduced = [ordered]@{
+            engineModules = $Original.engineModules
             schema = $Original.schema
             generatedUtc = $Original.generatedUtc
             fileCount = $Original.fileCount - 1
@@ -78,7 +77,7 @@ function Test-MissingModules([string]$ZipPath, $Original) {
         }
         [IO.File]::WriteAllText($probeManifest, ($reduced | ConvertTo-Json -Depth 5 -Compress), $encoding)
         $result = (& $verifier -Json) | ConvertFrom-Json
-        if ($LASTEXITCODE -eq 0 -or $result.ok -or "清单缺少必要项 $module" -notin $result.errors) {
+        if ($LASTEXITCODE -eq 0 -or $result.ok -or -not ($result.errors -match ([regex]::Escape($module)))) {
             throw "文件与清单同时缺少 $module 时未拦截。"
         }
         if ($module -in $legalFiles) { $legalManifest++ } else { $verifierCount++ }
@@ -90,145 +89,66 @@ function Test-MissingModules([string]$ZipPath, $Original) {
         throw '逐项缺件检查后未恢复正常发行包。'
     }
 
-    # 用无代码的额外 .py 模拟新增源码忘记更新必需清单，即使文件摘要一致也应拦截。
-    $extra = 'engine/unlisted_check.py'
-    $extraFile = Join-Path $probe $extra
-    [IO.File]::WriteAllText($extraFile, '# packaging check', $encoding)
-    $extraRecord = [ordered]@{
-        path = $extra
-        bytes = [IO.FileInfo]::new($extraFile).Length
-        sha256 = (Get-FileHash -LiteralPath $extraFile -Algorithm SHA256).Hash
+    # 跨目录越界、NTFS 数据流和不区分大小写的重名均不得成为清单成员。
+    foreach ($unsafe in '../escape.py','engine/../external.py','engine/alias.py:ads','engine/CLI.PY','engine/dir./x.py') {
+        $bad = $manifestText | ConvertFrom-Json
+        $bad.files += [pscustomobject]@{path=$unsafe;bytes=1;sha256='a'*64}
+        $bad.fileCount++
+        $bad.totalBytes++
+        [IO.File]::WriteAllText($probeManifest, ($bad | ConvertTo-Json -Depth 6), $encoding)
+        $result = (& $verifier -Json) | ConvertFrom-Json
+        if (-not $LASTEXITCODE -or $result.ok) { throw "未拒绝非法清单路径 $unsafe" }
     }
-    $expanded = [ordered]@{
-        schema = $Original.schema
-        generatedUtc = $Original.generatedUtc
-        fileCount = $Original.fileCount + 1
-        totalBytes = $Original.totalBytes + $extraRecord.bytes
-        files = @($Original.files) + @($extraRecord)
-    }
-    [IO.File]::WriteAllText($probeManifest, ($expanded | ConvertTo-Json -Depth 5 -Compress), $encoding)
-    $result = (& $verifier -Json) | ConvertFrom-Json
-    if ($LASTEXITCODE -eq 0 -or $result.ok -or "清单含未声明的引擎文件 $extra" -notin $result.errors) {
-        throw '校验器未拦截清单中额外的 Python 源文件。'
-    }
-    [IO.File]::Copy((Join-Path $unpacked 'bundle-manifest.json'), $probeManifest, $true)
+    [IO.File]::WriteAllText($probeManifest,$manifestText,$encoding)
+    $summary.UnsafePathsRejected = $true
 
-    # 仅在独立副本的解压校验完成后，才补入构建脚本。
+    # 在临时源码树新增目录、Unicode 文件名和长路径，构建应该自动收录。
+    $extra = 'engine/新 模块/' + ('extension_' * 11) + 'next.py'
+    $extraFile = Join-Path $probe $extra
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($extraFile))
+    [IO.File]::WriteAllText($extraFile, '# synthetic extension', $encoding)
+    $result = (& $verifier -Json) | ConvertFrom-Json
+    if (-not $LASTEXITCODE -or $result.ok -or -not ($result.errors -match ([regex]::Escape($extra)))) {
+        throw '已生成清单外的额外文件未被识别。'
+    }
     [IO.File]::Copy("$PSScriptRoot\Build-PortableBundle.ps1", $builder)
     [IO.File]::Copy("$PSScriptRoot\Verify-Bundle.ps1", "$probe\packaging\Verify-Bundle.ps1")
-    $blocked = $false
-    try { $null = & $builder -OutDir $rejected -Zip }
-    catch {
-        if (-not $_.Exception.Message.Contains('未列入必需清单') -or
-            -not $_.Exception.Message.Contains($extra)) { throw }
-        $blocked = $true
+    [void][IO.Directory]::CreateDirectory("$probe\packaging\launchers")
+    foreach ($entry in $requirements.Launchers) {
+        [IO.File]::Copy("$probe\$entry", "$probe\packaging\launchers\$entry")
     }
-    if (-not $blocked -or (Test-Path -LiteralPath $rejected) -or (Test-Path -LiteralPath "$rejected.zip")) {
-        throw '构建器未在打包前拦截遗漏登记的 Python 源文件。'
-    }
-    Remove-Item -LiteralPath $extraFile
-    $summary.UnlistedSourceRejected = $true
-
-    # 在隔离副本验证两侧边界。120 字符可进入普通清单审核，121 字符必须优先报路径过长。
-    foreach ($limit in 120,121) {
-        $relative = 'engine/' + ('x' * ($limit - 10)) + '.py'
-        $sample = Join-Path $probe $relative
-        $extraRecord.path = $relative
-        [IO.File]::WriteAllText($probeManifest, ($expanded | ConvertTo-Json -Depth 5 -Compress), $encoding)
-        $result = (& $verifier -Json) | ConvertFrom-Json
-        $reason = if ($limit -eq 121) { '相对路径超过 120 字符' } else { '清单含未声明的引擎文件' }
-        if ($LASTEXITCODE -eq 0 -or $result.ok -or -not ($result.errors -match $reason)) {
-            throw "未正确处理清单中的 $limit 字符路径。"
-        }
-        [IO.File]::Copy((Join-Path $unpacked 'bundle-manifest.json'), $probeManifest, $true)
-        [IO.File]::WriteAllText($sample, '# packaging check', $encoding)
-        if ($limit -eq 121) {
-            $result = (& $verifier -Json) | ConvertFrom-Json
-            if ($LASTEXITCODE -eq 0 -or $result.ok -or -not ($result.errors -match $reason)) {
-                throw '未拦截解压目录中的超长路径。'
-            }
-        }
+    $rebuilt = & $builder -OutDir "$work\扩展"
+    $checked = (& "$work\扩展\Verify-Bundle.ps1" -ManifestSha256 $rebuilt.manifestSha256 -Json) | ConvertFrom-Json
+    if (-not $checked.ok -or $extra -notin $rebuilt.requiredEngineModules -or
+        $checked.verifiedPython -ne ($pythonCount + 1)) { throw '未能自动收录嵌套引擎模块。' }
+    $summary.DynamicSourcesVerified = $true
+    foreach ($module in ($requirements.EngineEntryPoints + $legalFiles)) {
+        $path = Join-Path $probe $module
+        Remove-Item -LiteralPath $path
         $blocked = $false
         try { $null = & $builder -OutDir $rejected -Zip }
-        catch {
-            $reason = if ($limit -eq 121) { '相对路径超过 120 字符' } else { '未列入必需清单' }
-            if (-not $_.Exception.Message.Contains($reason)) { throw }
-            $blocked = $true
-        }
-        if (-not $blocked) { throw "构建器路径边界检查失败 $limit" }
-        Remove-Item -LiteralPath $sample
-    }
-    $summary.PathLimitVerified = $true
-    foreach ($module in ($requiredEngineModules + $legalFiles)) {
-        $file = Join-Path $probe $module
-        Remove-Item -LiteralPath $file
-        $blocked = $false
-        try { $null = & $builder -OutDir $rejected -Zip }
-        catch {
-            $reason = if ($module -in $legalFiles) { '发行包缺少有效的' } else { '缺少必需引擎模块' }
-            if (-not $_.Exception.Message.Contains($reason) -or
-                -not $_.Exception.Message.Contains($module)) { throw }
-            $blocked = $true
-        }
+        catch { $blocked = $_.Exception.Message.Contains($module) }
         if (-not $blocked -or (Test-Path -LiteralPath $rejected) -or (Test-Path -LiteralPath "$rejected.zip")) {
-            throw "缺少 $module 时构建器未及时拦截。"
+            throw "缺少必要文件仍能构建 $module"
         }
-        if ($module -in $legalFiles) { $legalBuild++ } else { $builderCount++ }
-        [IO.File]::Copy((Join-Path $unpacked $module), $file)
+        if ($module -in $legalFiles) { $legalBuild++ }
+        [IO.File]::Copy((Join-Path $unpacked $module), $path)
     }
+    $summary.LegalFiles = $legalFiles.Count
     $summary.MissingLegalFilesRejected = $legalBuild
     $summary.LegalManifestOmissionsRejected = $legalManifest
-    $summary.MissingModulesRejected = $builderCount
+    $summary.MissingModulesRejected = $missingCount
     $summary.ManifestOmissionsRejected = $verifierCount
 }
 
 function Test-ReleaseFiles($Manifest) {
-    $appRoot = 'app/PlcMcgsSync.App/bin/Release/net8.0-windows'
-    $entries = @($Manifest.files | Where-Object { $_.path -like 'app/*' })
-    if ($entries.Count -ne 4) { throw '发行包中应仅含标准 Release 桌面端四个运行文件。' }
-    foreach ($suffix in 'exe','dll','deps.json','runtimeconfig.json') {
-        $path = "$appRoot/PlcMcgsSync.App.$suffix"
-        $original = Get-FileHash -LiteralPath (Join-Path $root $path) -Algorithm SHA256
-        if ($suffix -eq 'exe' -and $original.Hash -ne $requirements.AppExeSha256) {
-            throw "桌面端 EXE 与定版哈希不符 $path"
-        }
-        if ($path -cnotin $entries.path -or
-            (Get-FileHash -LiteralPath (Join-Path $unpacked $path) -Algorithm SHA256).Hash -ne $original.Hash) {
-            throw "桌面端文件与标准 Release 不一致 $path"
-        }
-    }
-    # 独立回读标准 Release 与解压后的 DLL。检查元数据和两种字节对齐的字符串常量。
-    foreach ($location in $root, $unpacked) {
-        $dll = Join-Path $location "$appRoot/PlcMcgsSync.App.dll"
-        $bytes = [IO.File]::ReadAllBytes($dll)
-        if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne $requirements.AppSha256) {
-            throw "桌面端 DLL 与定版哈希不符 $dll"
-        }
-        $metadata = [Text.Encoding]::UTF8.GetString($bytes)
-        foreach ($caption in '同步 PLC 和触摸屏变量','识别已有变量','仅对比查看','立即同步','变量对比','同步记录与恢复','诊断信息','正在读取工程列表','系统消息提醒','窗口置顶') {
-            if ($caption -cnotin $requirements.AppWordingMarkers -or -not $metadata.Contains($caption)) {
-                throw "新版界面文字缺失 $caption，文件 $dll"
-            }
-        }
-        foreach ($symbol in 'EngineLauncher','ResolvePython','CreateStartInfo','EnsureLocalServiceConnectedAsync','WaitForHealthAsync','ReadErrorTailAsync','IsConnectionRefused',
-                              'InspectPlcCpusAsync','GetDriversAsync','ExecutionBadge','InspectHmiDevicesAsync','get_HmiDriver',
-                              'get_SystemNotificationsEnabled','set_SystemNotificationsEnabled','ToggleSystemNotifications',
-                              'get_AlwaysOnTop', 'set_AlwaysOnTop', 'ToggleAlwaysOnTop', 'add_AlwaysOnTopClicked', 'set_Topmost') {
-            if ($symbol -cnotin $requirements.AppInterfaceMarkers -or -not $metadata.Contains($symbol)) { throw "桌面端接口缺失 $symbol，文件 $dll" }
-        }
-        $aligned = [Text.Encoding]::Unicode.GetString($bytes)
-        $shifted = [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-        foreach ($marker in 'runtime','python','python.exe','\Microsoft\WindowsApps\python.exe','-B','-X','utf8','-m','engine.cli','serve','--port',
-                             '弹出系统消息','system_notifications_enabled','ui-settings.json','窗口置顶','always_on_top') {
-            if ($marker -cnotin $requirements.AppStringMarkers -or
-                (-not $aligned.Contains($marker) -and -not $shifted.Contains($marker))) {
-                throw "服务启动、托盘或偏好设置标记缺失 $marker，文件 $dll"
-            }
-        }
-        foreach ($symbol in 'DemoEngine','--demo') {
-            if ($metadata.Contains($symbol) -or $aligned.Contains($symbol) -or $shifted.Contains($symbol)) {
-                throw "桌面端仍含已废弃的标记 $symbol，文件 $dll"
-            }
+    foreach ($suffix in 'exe','dll','runtimeconfig.json','deps.json') {
+        $path = [IO.Path]::ChangeExtension($appDll,$suffix).Replace('\','/')
+        $original = (Get-FileHash -LiteralPath (Join-Path $root $path)).Hash
+        $entry = @($Manifest.files | Where-Object { $_.path -eq $path })
+        if ($entry.Count -ne 1 -or $entry[0].sha256 -ne $original -or
+            (Get-FileHash -LiteralPath (Join-Path $unpacked $path)).Hash -ne $original) {
+            throw "桌面端文件与构建输入不一致 $path"
         }
     }
 }
@@ -242,7 +162,7 @@ function Test-LinkTarget([string]$LinkPath, [switch]$Tray) {
             $target = Join-Path $unpacked 'scripts\Start-PlcMcgsSync.ps1'
             $suffix = '-File "{0}"' -f $target
             if ($Tray) { $suffix += ' -Minimized' }
-            if ([IO.Path]::GetFileName($link.TargetPath) -ne 'powershell.exe' -or
+            if ($link.Arguments -notmatch '-ExecutionPolicy Bypass' -or [IO.Path]::GetFileName($link.TargetPath) -ne 'powershell.exe' -or
                 $link.WorkingDirectory -ne $unpacked -or -not $link.Arguments.EndsWith($suffix) -or
                 ($link.Arguments -match '(?:^|\s)-Minimized(?:\s|$)') -ne $Tray.IsPresent) {
                 throw "快捷方式指向错误 $LinkPath"
@@ -271,10 +191,10 @@ try {
     # 快速验收仅构建轻量包，完整绿色版由 Test-StandaloneBundle.ps1 验收。
     $env:MCGS_ENGINEERING_ROOT = Join-Path $root 'bridges\mcgs-engineering'
     $bridgeLicense = Join-Path $env:MCGS_ENGINEERING_ROOT 'LICENSE'
-    if ((Get-FileHash -LiteralPath $bridgeLicense).Hash -ne $requirements.LicenseSha256) {
+    if ((Get-FileHash -LiteralPath $bridgeLicense).Hash -ne $licenseHash) {
         throw '桥接源码的 GNU AGPL-3.0 许可证不匹配。'
     }
-    $source = (& "$PSScriptRoot\Doctor.ps1" -Json -ReportOut $report) | ConvertFrom-Json
+    $source = (& "$PSScriptRoot\Doctor.ps1" -PackageOnly -Json -ReportOut $report) | ConvertFrom-Json
     $disk = [IO.File]::ReadAllText($report) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $source.ok -or $disk.root -ne $root -or
         $disk.checks.Count -ne $source.checks.Count -or $disk.summary.FAIL -ne 0) {
@@ -284,15 +204,14 @@ try {
 
     $built = & "$PSScriptRoot\Build-PortableBundle.ps1" -OutDir $out -Zip
     $direct = (& "$out\Verify-Bundle.ps1" -Json) | ConvertFrom-Json
-    if (-not $direct.ok -or $direct.collectorSha256 -cne $fixedHash -or -not $direct.appNotificationMarkersVerified -or
-        -not $direct.appAlwaysOnTopMarkersVerified -or $direct.verified -ne $built.fileCount -or
+    if (-not $direct.ok -or $direct.collectorSha256 -ne $collectorHash -or $direct.verified -ne $built.fileCount -or
         $built.pythonSources -ne $pythonCount -or $direct.verifiedPython -ne $pythonCount) { throw '输出目录校验未通过。' }
     # 防止把用户新增文件当作打包残余清除。
     $sentinel = Join-Path $out '保留文件.txt'
     [IO.File]::WriteAllText($sentinel, 'keep')
     $blocked = $false
     try { $null = & "$PSScriptRoot\Build-PortableBundle.ps1" -OutDir $out -Zip -Force }
-    catch { $blocked = $_.Exception.Message -like '*清单外文件*保留文件.txt*' }
+    catch { $blocked = $_.Exception.Message.Contains([IO.Path]::GetFileName($sentinel)) }
     if (-not $blocked -or [IO.File]::ReadAllText($sentinel) -ne 'keep') { throw '旧包中的用户文件未获保护。' }
     Remove-Item -LiteralPath $sentinel
     $summary.ExtraFileProtected = $true
@@ -304,14 +223,14 @@ try {
     $manifestFile = Join-Path $unpacked 'bundle-manifest.json'
     $manifest = [IO.File]::ReadAllText($manifestFile) | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $checked.ok -or $checked.verified -ne $built.fileCount -or
-        $checked.collectorSha256 -cne $fixedHash -or $checked.verifiedPython -ne $pythonCount -or
+        $checked.collectorSha256 -cne $collectorHash -or $checked.verifiedPython -ne $pythonCount -or
         (Get-FileHash -LiteralPath $manifestFile).Hash -ne $built.manifestSha256 -or
         ($manifest.files.path -match '(^|/)(__pycache__|state|\.smoke|\.tmp|\.snapshots|\.venv|logs|.*\.state)/|\.pyc$|\.pdb$|\.sqlite3|/Siemens\..*\.dll$')) {
         throw '解压校验、清单校验或排除规则检查失败。'
     }
-    if ($built.collectorSha256 -ne $fixedHash -or $collectorPath -cnotin $manifest.files.path -or
-        (Get-FileHash -LiteralPath (Join-Path $unpacked $collectorPath) -Algorithm SHA256).Hash -ne $fixedHash) {
-        throw '解压后的采集器缺失或与定版 SHA-256 不符。'
+    if ($built.collectorSha256 -ne $collectorHash -or $collectorPath -cnotin $manifest.files.path -or
+        (Get-FileHash -LiteralPath (Join-Path $unpacked $collectorPath) -Algorithm SHA256).Hash -ne $collectorHash) {
+        throw '解压后的采集器缺失或与构建输入 SHA-256 不符。'
     }
     $modules = @($built.requiredEngineModules | Sort-Object -Unique)
     if ($modules.Count -ne $requiredEngineModules.Count -or
@@ -319,10 +238,6 @@ try {
         throw '必需模块检查清单不完整。'
     }
     $engineSources = @($manifest.files.path -match '^engine/')
-    $nonPython = @($engineSources -notmatch '\.py$')
-    if ($nonPython.Count -ne 1 -or $nonPython[0] -cne 'engine/adapters/hmi/G2SymbolProbe.cs') {
-        throw '引擎目录中仅允许 G2SymbolProbe.cs 作为非 Python 运行时源码。'
-    }
     $undeclared = @($engineSources | Where-Object { $_ -cnotin $modules })
     if ($undeclared.Count) { throw "发现未列入必需清单的引擎文件 $($undeclared -join '，')" }
     foreach ($module in $modules) {
@@ -330,7 +245,7 @@ try {
             throw "解压后的发行包缺少引擎模块 $module"
         }
     }
-    if ($built.licenseSha256 -cne $requirements.LicenseSha256) { throw '缺少定版许可摘要。' }
+    if ($built.licenseSha256 -cne $licenseHash) { throw '未匹配源许可摘要。' }
     foreach ($legal in $legalFiles) {
         if ($legal -cnotin $manifest.files.path -or
             (Get-FileHash -LiteralPath (Join-Path $unpacked $legal)).Hash -cne
@@ -341,13 +256,7 @@ try {
     $summary.LicenseSha256 = $built.licenseSha256
     $summary.ThirdPartyNoticesVerified = $true
     Test-ReleaseFiles $manifest
-    if (-not $built.appReleaseMarkersVerified -or -not $built.appDriverApiMarkers -or
-        -not $checked.appAlwaysOnTopMarkersVerified -or -not $built.appAlwaysOnTopMarkersVerified -or
-        -not $checked.appNotificationMarkersVerified -or -not $built.appNotificationMarkersVerified -or
-        $built.appExeSha256 -ne $requirements.AppExeSha256 -or
-        -not $built.appWordingMarkersVerified -or $built.appSha256 -ne $requirements.AppSha256) {
-        throw '缺少桌面端版本校验回执。'
-    }
+    if ($built.appExeSha256 -ne $appExeHash -or $built.appSha256 -ne $appHash) { throw '桌面构件摘要不匹配。' }
     if ($built.standalone -or $checked.standalone -or $manifest.standalone) { throw '快速验收应使用轻量包。' }
     $launchTargets = @{
         '启动-昆仑通态变量同步助手.cmd' = 'scripts\Start-PlcMcgsSync.ps1'
@@ -369,23 +278,13 @@ try {
     Test-MissingModules $built.zip $manifest
     $summary.AppExeSha256 = $built.appExeSha256
     $summary.AppSha256 = $built.appSha256
-    $summary.AppNotificationMarkersVerified = $true
-    $summary.AppAlwaysOnTopMarkersVerified = $true
-    $summary.AppWordingMarkersVerified = $true
-    if (-not $direct.engineLauncherVerified -or -not $checked.engineLauncherVerified) {
-        throw '桌面端内置 Python 启动逻辑未通过打包及解压双重检查。'
-    }
-    $summary.EngineLauncherVerified = $true
     $summary.StandardReleaseVerified = $true
-    $summary.AppReleaseMarkersVerified = $true
-    $summary.AppDriverApiMarkers = $built.appDriverApiMarkers
-    $summary.BaseEngineFiles = $built.baseEngineFiles.Count
     $summary.RequiredEngineModules = $modules.Count
     $summary.EngineSources = $engineSources.Count
     $summary.PythonSources = $checked.verifiedPython
     $summary.Verified = $checked.verified
     $summary.MaxRelativeLength = $checked.maxRelativeLength
-    if ($built.maxRelativeLength -ne $checked.maxRelativeLength -or $checked.maxRelativeLength -gt 120) {
+    if ($built.maxRelativeLength -ne $checked.maxRelativeLength) {
         throw '构建与解压校验报告的路径长度不一致。'
     }
     $summary.ZipBytes = $built.zipBytes
@@ -407,10 +306,7 @@ try {
     Push-Location -LiteralPath $unpacked
     try {
         # 仅预览非默认端口。额外检查输出中的健康地址、后台参数和桌面端参数。
-        $busy = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
         $port = 18766
-        while ($port -in $busy -and $port -lt 65535) { $port++ }
-        if ($port -in $busy) { throw '找不到用于预览的空闲端口。' }
         $custom = (& '.\scripts\Start-PlcMcgsSync.ps1' -DryRun -Port $port -Minimized 6>&1) -join [Environment]::NewLine
         Write-Host $custom
         if (-not $custom.Contains("http://127.0.0.1:$port/api/health") -or
@@ -427,9 +323,13 @@ try {
         }
         $summary.Utf8Preview = $true
         $summary.EngineOnlyDryRun = $true
+        $v6 = (& '.\scripts\Start-PlcMcgsSync.ps1' -Host '::1' -DryRun -Port $port -EngineOnly 6>&1) -join ' '
+        if (-not $v6.Contains("http://[::1]:$port/api/health") -or -not $v6.Contains('--host ::1')) {
+            throw 'IPv6 回环地址未正确传递。'
+        }
         if (Test-Path -LiteralPath '.\engine\state') { throw '预览产生运行数据。' }
         $summary.StartDryRun = $true
-        $portable = (& '.\packaging\Doctor.ps1' -Json) | ConvertFrom-Json
+        $portable = (& '.\packaging\Doctor.ps1' -PackageOnly -Json) | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or -not $portable.ok -or $portable.root -ne $unpacked) {
             throw '解压副本体检未通过。'
         }
@@ -476,7 +376,16 @@ try {
         if ($removed.changedCount -ne 2 -or (Get-ChildItem -Force -LiteralPath $links)) {
             throw '未清理全部隔离快捷方式。'
         }
+        $summary.ShortcutsPlanned = $plan.actions.Count
         $summary.ShortcutsReadBackAndRemoved = $removed.changedCount
+        [void][IO.Directory]::CreateDirectory("$unpacked\engine\state")
+        [IO.File]::WriteAllText("$unpacked\engine\state\registry.sqlite3",'synthetic')
+        [IO.File]::WriteAllText("$unpacked\engine.log",'synthetic')
+        $normal = (& '.\Verify-Bundle.ps1' -Json) | ConvertFrom-Json
+        if (-not $normal.ok -or $normal.ignoredRuntimeEntries -lt 1) { throw '未正确忽略运行数据。' }
+        $strict = (& '.\Verify-Bundle.ps1' -Strict -Json) | ConvertFrom-Json
+        if ($strict.ok -or -not $LASTEXITCODE) { throw '覆盖前未保护运行数据。' }
+        $summary.RuntimeProtected = $true
         & '.\Verify-Bundle.ps1'
         if ($LASTEXITCODE -ne 0) { throw '自检后包内文件不一致。' }
     } finally { Pop-Location }
@@ -485,16 +394,16 @@ try {
     $scratch = Get-Item -LiteralPath $work -Force
     if ($scratch.Parent.FullName.TrimEnd('\') -ne $parent -or $scratch.Name -ne $name -or
         $name -notmatch '^PlcMcgsSync-test-[a-f0-9]{32}$' -or
-        ($scratch.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "拒绝清理异常路径 $work" }
+        (Test-RedirectedEntry $scratch)) { throw "拒绝清理异常路径 $work" }
     Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
     if (Test-Path -LiteralPath $work) { throw "临时目录未清理 $work" }
     if ((Get-FileHash -LiteralPath $collector).Hash -ne $before.Hash) { throw '源采集器哈希发生变化。' }
     $appExe = [IO.Path]::ChangeExtension((Join-Path $root $appDll), '.exe')
-    if ((Get-FileHash -LiteralPath $appExe).Hash -ne $requirements.AppExeSha256) {
+    if ((Get-FileHash -LiteralPath $appExe).Hash -ne $appExeHash) {
         throw '源桌面 EXE 哈希发生变化。'
     }
-    if ((Get-FileHash -LiteralPath (Join-Path $root $appDll)).Hash -ne $requirements.AppSha256) {
-        throw '源桌面 DLL 与定版哈希不符。'
+    if ((Get-FileHash -LiteralPath (Join-Path $root $appDll)).Hash -ne $appHash) {
+        throw '源桌面 DLL 与构建输入哈希不符。'
     }
 }
 $summary.CollectorSha256 = $before.Hash

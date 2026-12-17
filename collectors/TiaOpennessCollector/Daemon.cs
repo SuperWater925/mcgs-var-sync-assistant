@@ -101,34 +101,26 @@ namespace TiaOpennessCollector
             throw Invalid("Expected a JSON object.");
         }
 
-        private static void CheckFields(Dictionary<string, object> fields, params string[] allowed)
-        {
-            foreach (var key in fields.Keys)
-                if (key != "id" && key != "command" && !allowed.Contains(key))
-                    throw Invalid("Unexpected field: " + key);
-        }
-
+        // Allow additional metadata from newer clients. Recognized fields
+        // still have strict types, and duplicate JSON keys remain invalid.
         private static string Text(Dictionary<string, object> fields, string name)
         {
             if (!fields.TryGetValue(name, out var value) || value == null) return null;
             return value as string ?? throw Invalid("Expected a string for " + name + ".");
         }
 
-        private static Options ParseOptions(string command, Dictionary<string, object> fields)
+        internal static Options ParseOptions(string command, Dictionary<string, object> fields)
         {
             var args = new List<string> { command };
-            if (command == "export")
-                CheckFields(fields, "project", "out_dir", "cpu", "cache_index", "force_full", "allow_headless_open");
-            else CheckFields(fields, "project", "allow_headless_open");
-            foreach (var name in new[] { "project", "out_dir", "cpu", "cache_index" })
+            foreach (var name in command == "export" ? new[] { "project", "out_dir", "cpu", "cache_index" } : new[] { "project" })
             {
                 string value = Text(fields, name);
                 if (string.IsNullOrWhiteSpace(value)) continue;
-                args.Add("--" + name.Replace('_', '-'));
-                args.Add(value);
+                args.Add("--" + name.Replace('_', '-') + "=" + value);
             }
-            foreach (var name in new[] { "force_full", "allow_headless_open" })
+            foreach (var name in new[] { "force_full", "allow_headless_open", "allow_unsaved" })
             {
+                if (command != "export" && name == "force_full") continue;
                 if (!fields.TryGetValue(name, out var value)) continue;
                 if (!(value is bool flag)) throw Invalid("Expected a boolean for " + name + ".");
                 if (flag) args.Add("--" + name.Replace('_', '-'));
@@ -162,21 +154,17 @@ namespace TiaOpennessCollector
                 switch (command)
                 {
                     case "ping":
-                        CheckFields(fields);
                         return Json.Codec.Serialize(new { id, ok = true, schema = Json.Schema, command, pid,
                             attached_sessions = pool.AttachedSessions(s => s.ProjectPath) });
                     case "list-sessions":
-                        CheckFields(fields);
                         return WithFields(Program.ListSessions(installed, pool), new { id });
                     case "inspect":
                     case "export":
                         return Capture(id, command, fields);
                     case "disconnect":
-                        CheckFields(fields, "project");
                         int disconnected = pool.Disconnect(Text(fields, "project"));
                         return Json.Codec.Serialize(new { id, ok = true, command, disconnected });
                     case "shutdown":
-                        CheckFields(fields);
                         pool.Disconnect();
                         shutdown = true;
                         return Json.Codec.Serialize(new { id, ok = true, command });

@@ -61,7 +61,7 @@ raise SystemExit(17)
         self.assertEqual(result.stdout.strip(), "True", result.stderr)
 
     def test_shape_and_ambiguity_same_as_worker_without_process_or_shared_modules(self):
-        paths = ["PLC.Blocks.line.A", "G2_PLC_1.Tags.表.X", '首机.Blocks.目录."line.工".轴[1][2].X',
+        paths = ["PLC.Blocks.line.A", "控制站-1.Tags.表.X", '首机.Blocks.目录."line.工".轴[1][2].X',
                  "PLC.Blocks.line.Removed", "通讯状态"]
         expected = dict(zip(paths, ["line.A", "X", "line.工.轴[1,2].X"]))
         data = _manifest()
@@ -84,6 +84,38 @@ raise SystemExit(17)
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for component in ("S7Plus.ui", "AGLink40.dll", "dependency.dll"):
+            (self.work / component).write_bytes(component.encode())
+
+    def test_multi_cpu_roundtrip_selects_one_branch_without_losing_siblings(self):
+        code = """
+import sys
+from pathlib import Path
+sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]) / 'bridges/mcgs-engineering/scripts/native')]
+import mcs_device_s7plus as s7
+from mcs_device_freetag import TlvContainer, TlvEntry
+from engine.adapters.hmi import s7_cache as sc
+def branch(name, members=()):
+    return s7.SymbolType(2, 20, name, "", 0, 0, members=members)
+members = (s7.TypeMember("控制器-A", "CPU-A", "", 0), s7.TypeMember("Cell2", "CPU-乙", "", 0))
+source = s7.SymbolTree(s7.ROOT_NAME, (branch(s7.ROOT_NAME, members), branch("CPU-A"), branch("CPU-乙")))
+payload = TlvContainer(40000, 0, [TlvEntry(88, b"future"), TlvEntry(3, source.encode())]).encode()
+for cpu in ("cpu-乙", "Station 2/CPU-乙", "cell2"):
+    tree = sc._decode_tree(s7, payload, cpu)
+    assert tree.encode() == source.encode()
+    assert s7.select_root(tree, cpu).type_name == "CPU-乙"
+for cpu in ("CPU-X", None):
+    try:
+        sc._decode_tree(s7, payload, cpu)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ambiguous or missing target accepted")
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code,
+                                 str(Path(__file__).resolve().parents[1])], cwd=self.work, capture_output=True,
+                                timeout=60, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_legacy_cpython_keeps_worker_fallback(self):
         cache = self.work / "cache" / "symbols.aglink"
@@ -139,7 +171,6 @@ class ProbeTests(unittest.TestCase):
             cache.write_bytes(sc._AGLINK + b"tampered")
             return ""
 
-        with patch.object(sc, "_G2", {probe.name: stu._sha(probe)}), patch.object(
-                sc, "_probe", return_value=(probe, stu._sha(probe))), patch.object(sc, "_process", tamper):
+        with patch.object(sc, "_probe", return_value=(probe, stu._sha(probe))), patch.object(sc, "_process", tamper):
             with self.assertRaisesRegex(ValueError, "解析期间 AGLink"):
                 sc._tree_payload(cache, stu._sha(cache), self.work, self.work / "tree", None)

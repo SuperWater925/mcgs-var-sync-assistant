@@ -1207,9 +1207,9 @@
     },
     {
       "source": "assets/pro-native-bridge/delivery/source/sources/NativeEngineeringBatch.cs",
-      "source_sha256": "855b56de7ab1d464a108d1a0b3bc27f9d6dec55e37be96629b974e892bc2a7c9",
-      "start": 19843,
-      "end": 19851,
+      "source_sha256": "f100b77ae9c89b1b829d8d4d971999d5556e6e272e6d38e05ba8445c3f85109d",
+      "start": 19895,
+      "end": 19903,
       "original_literal": "0xFBB578",
       "module": "editor",
       "address_kind": "PE_RVA_literal",
@@ -1222,7 +1222,7 @@
         {
           "line": 132,
           "call": "engine.Address",
-          "offset": 19828
+          "offset": 19880
         }
       ],
       "value_type": "int"

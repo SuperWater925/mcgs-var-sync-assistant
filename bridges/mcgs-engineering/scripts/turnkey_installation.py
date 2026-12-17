@@ -256,6 +256,19 @@ def discover_installations(explicit_paths=(), registry_rows=None, associations=N
         image = _editor_from_command(link.get('command'))
         if image:
             add(image, family_name(link['family']), 'file_association')
+    # Only real discovery reads PATH/environment hints. Test callers can
+    # supply snapshots and remain independent of the host machine.
+    if registry_rows is None and associations is None:
+        for family, filename in EDITOR_NAMES.items():
+            found = shutil.which(filename)
+            if found:
+                add(found, family, 'path')
+            override = os.environ.get('MCGS_' + family.upper() + '_DRIVERS')
+            if override:
+                for folder in Path(override).resolve().parents:
+                    if (folder / filename).is_file():
+                        add(folder / filename, family, 'driver_root')
+                        break
     for selected in explicit_paths:
         family = family_name(selected['family'])
         add(selected['editor_executable'], family, 'explicit_path', root=selected.get('install_root'))
@@ -274,9 +287,7 @@ def evaluate_installation(installation, product):
         raise ValueError('Installed and bundled product families differ')
     bundled = str(product.get('version') or product.get('file_version') or '')
     local = installation.get('file_version') if installation else None
-    if not bundled:
-        raise ValueError('Bundle product must declare its full installed editor version')
-    state = 'not_installed' if installation is None else 'unknown' if not local else 'same' if local == bundled else 'different'
+    state = 'not_installed' if installation is None else 'unknown' if not local or not bundled else 'same' if local == bundled else 'different'
     return {'family': family, 'installed_version': local, 'bundle_version': bundled, 'comparison': state,
             'comparison_source': 'editor_full_file_version', 'registry_display_version_used_as_gate': False,
             'file_hash_difference_triggers_reinstall': False, 'default_choice': 'current',
@@ -437,7 +448,7 @@ def backup_plan(plan_file, *, process_rows=None):
             keep = []
             for name in dirs:
                 path = Path(current)/name
-                if path.is_symlink() or path.resolve() != path.absolute():
+                if (not path.resolve().is_relative_to(source) or path.resolve() in (Path(current).resolve(), *Path(current).resolve().parents)):
                     skipped.append({'path':path.relative_to(source).as_posix(), 'reason':'external_link_not_followed'})
                 else:
                     keep.append(name)
@@ -445,7 +456,7 @@ def backup_plan(plan_file, *, process_rows=None):
             for name in names:
                 path = Path(current)/name
                 relative = path.relative_to(source)
-                if path.is_symlink() or not path.resolve().is_relative_to(source):
+                if not path.resolve().is_relative_to(source):
                     skipped.append({'path':relative.as_posix(), 'reason':'external_link_not_followed'})
                     continue
                 destination = data_root/relative
@@ -689,7 +700,7 @@ def verify_installation(plan_file, *, registry_rows=None, associations=None, ver
         return {'ok':False,'phase':'verification_pending','reason':'Editor is not at the original path',
                 'expected_editor':str(image),'reinstall_retried':False}
     info=(version_reader or executable_version)(image)
-    if info.get('file_version')!=plan['expected_installed_version']:
+    if plan.get('expected_installed_version') and info.get('file_version')!=plan['expected_installed_version']:
         return {'ok':False,'phase':'verification_failed','reason':'Actual installed editor version differs',
                 'actual_version':info.get('file_version'),'expected_version':plan['expected_installed_version'],
                 'install_root':str(root),'reinstall_retried':False}
@@ -699,7 +710,7 @@ def verify_installation(plan_file, *, registry_rows=None, associations=None, ver
     if len(matches)!=1:
         raise ValueError('Post-install discovery is ambiguous')
     return {'ok':True,'phase':'installed_at_original_root_verified','installation':matches[0],
-            'original_root_preserved':True,'actual_version':info['file_version'],
+            'original_root_preserved':True,'actual_version':info.get('file_version'),
             'user_data_restoration_pending':plan['choice']=='reinstall','native_business_ready':False,
             'next_step':'Merge user data without vendor binary overwrite, then initialize the selected offline/online mode.'}
 
@@ -719,7 +730,8 @@ def restore_user_data(plan_file):
         folder=source/prefix
         if not folder.is_dir():continue
         for path in folder.rglob('*'):
-            if not path.is_file() or path.is_symlink():continue
+            if not path.is_file():continue
+            if not path.resolve().is_relative_to(source):raise ValueError('Restore source escapes backup root')
             relative=path.relative_to(source);destination=(target/relative).resolve()
             if not destination.is_relative_to(target):raise ValueError('Restore target escapes original root')
             if path.suffix.casefold() in {'.dll','.exe','.ocx','.sys','.drv'}:continue

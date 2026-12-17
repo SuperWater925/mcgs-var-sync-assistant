@@ -17,20 +17,40 @@ internal sealed class ReviewRow : INotifyPropertyChanged
     public static string ReferenceWarning(int count) => $"{Usage(count)}，{ForceNotice}";
     internal static string DefaultRenameMode(DiffItem diff) => diff.AliasLocked ? Keep : Cascade;
 
-    // Never infer a device from the variable name, row number or a path prefix.
-    // Re-evaluate from the original evidence if the binding changes or becomes unknown.
-    internal static SyncPlan ForDevice(SyncPlan plan, string? device)
+    // Legacy references identify the device leaf below a localized window and optional parents.
+    internal static SyncPlan ForDevice(SyncPlan plan, string? device, string[]? fullPath = null)
     {
-        string? own = string.IsNullOrWhiteSpace(device) ? null : "MCGS.设备窗口." + device;
+        static string? DevicePath(string location)
+        {
+            if (location.StartsWith("MCGS.", StringComparison.OrdinalIgnoreCase)) location = location[5..];
+            int separator = location.IndexOf('.');
+            if (separator <= 0) return null;
+            var window = location[..separator].Replace(" ", "").Replace("_", "").ToLowerInvariant();
+            return window is "设备窗口" or "設備窗口" or "devicewindow" or "devices" or "device"
+                ? location[(separator + 1)..] : null;
+        }
+        var target = fullPath is { Length: > 0 } ? string.Join(".", fullPath) : null;
+        if (target == null && !string.IsNullOrWhiteSpace(device))
+        {
+            // A legacy leaf name can identify a nested child only when no other
+            // parent in the plan has a child with that same name.
+            var suffix = "." + device;
+            var candidates = plan.Items.SelectMany(row => row.RawHmiReferences ?? row.HmiReferences ?? [])
+                .Select(DevicePath).Where(path => path != null && (path.Equals(device, StringComparison.OrdinalIgnoreCase) ||
+                    path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+            if (candidates.Length == 1) target = candidates[0];
+        }
+        bool Own(string path) => target != null && target.Equals(DevicePath(path), StringComparison.OrdinalIgnoreCase);
         DiffItem[]? changed = null;
         for (int index = 0; index < plan.Items.Length; ++index)
         {
             var source = plan.Items[index];
             var raw = source.RawHmiReferences ?? source.HmiReferences;
             if (raw == null) continue;
-            bool found = own != null && raw.Contains(own, StringComparer.Ordinal);
+            bool found = raw.Any(Own);
             if (!found && source.RawHmiReferences == null) continue;
-            var business = found ? raw.Where(path => path != own).ToArray() : raw;
+            var business = found ? raw.Where(path => !Own(path)).ToArray() : raw;
             if (found && source.RawHmiReferences != null && source.HmiReferences != null &&
                 source.HmiReferences.SequenceEqual(business, StringComparer.Ordinal)) continue;
             changed ??= (DiffItem[])plan.Items.Clone();
@@ -50,7 +70,6 @@ internal sealed class ReviewRow : INotifyPropertyChanged
         if (item.RawHmiReferences is { } original)
             OwnDevicePath = original.Except(item.HmiReferences ?? [], StringComparer.Ordinal).FirstOrDefault();
         _renameMode = DefaultRenameMode(item);
-        // Classify the original engine wording first. Presentation must never affect a safety check.
         var reason = Display.ReviewReason(item.Reason);
         _nameIssue = NamingIssue(item, reason);
         var blocked = NamingConflict ? _nameIssue : FixedBlockReason(item, reason);
@@ -84,43 +103,15 @@ internal sealed class ReviewRow : INotifyPropertyChanged
     {
         if (diff.CleanupMode == "name_conflict")
             return string.IsNullOrWhiteSpace(reason) ? "触摸屏变量名冲突，请核对名称后重新对比。" : reason;
-        if (diff.Action != "ADD") return "";
-        // Older engines report naming errors in prose. A byte count or device prefix
-        // alone says nothing about whether the native variable name is valid.
-        var unresolved = reason.Replace("命名冲突已按规则解决", "").Replace("未发现重名", "")
-            .Replace("无重名", "").Replace("不存在同名", "").Replace("未超长", "")
-            .Replace("未超过", "").Replace("不超过", "").Replace("没有超过", "");
-        if (unresolved.Contains("重名") || unresolved.Contains("同名冲突") || unresolved.Contains("已有同名") ||
-            unresolved.Contains("存在同名") || unresolved.Contains("变量名重复") || unresolved.Contains("名称重复") ||
-            unresolved.Contains("命名冲突") || unresolved.Contains("名称冲突") || unresolved.Contains("变量名冲突") ||
-            unresolved.Contains("超长") || unresolved.Contains("名称过长") || unresolved.Contains("变量名过长") ||
-            unresolved.Contains("名称超过") || unresolved.Contains("变量名超过") ||
-            unresolved.Contains("名称长度超过") || unresolved.Contains("变量名长度超过") ||
-            (unresolved.Contains("超过") && (unresolved.Contains("字节") || unresolved.Contains("长度上限"))))
-            return reason;
-
-        string name = diff.HmiVarName ?? "";
-        if (diff.AliasLocked || name.Length < 11 || name[^11] != '_' || !name[^10..].All(Uri.IsHexDigit))
-            return "";
-        string plc = Display.PlcName(diff.SymbolicPath ?? "");
-        return plc != name[^10..] && !plc.EndsWith(name[^11..], StringComparison.Ordinal)
-            ? "变量名末尾多出 10 个字符，与 PLC 名称不一致。请核对原名后重新对比。" : "";
+        return "";
     }
 
-    private static bool ProtectedName(string? value)
-    {
-        var name = value?.Trim();
-        if (string.IsNullOrEmpty(name)) return false;
-        return name.Equals("InputSTime", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("InputETime", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("InputUser1", StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("InputUser2", StringComparison.OrdinalIgnoreCase) ||
-            name.EndsWith("通讯状态", StringComparison.Ordinal) || name.EndsWith("通信状态", StringComparison.Ordinal);
-    }
+    private static bool ProtectedName(string? value) => value?.TrimStart().StartsWith('$') == true;
 
     private static string FixedBlockReason(DiffItem diff, string reason)
     {
-        if (diff.IsSystem || ProtectedName(diff.HmiVarName) ||
+        if (diff.IsSystem || diff.ChIndex == -2 ||
+            (diff.StatusVariableId is { } status && status == diff.HmiVarId) || ProtectedName(diff.HmiVarName) ||
             (Display.IsCleanup(diff.Action) && string.IsNullOrWhiteSpace(diff.HmiVarName) && ProtectedName(diff.SymbolicPath)))
             return "系统变量和设备通讯状态受保护，不能修改。";
         if (diff.HasConflict || diff.Action == "CONFLICT_HMI_DRIFT")
@@ -128,15 +119,13 @@ internal sealed class ReviewRow : INotifyPropertyChanged
         if (diff.Action is not ("ADD" or "UPDATE_METADATA" or "UPDATE_ACCESS" or "RENAME_CANDIDATE" or
             "DELETE" or "VISIBILITY_REVOKED" or Display.OrphanAction or "UPDATE_TYPE"))
             return "暂不支持同步这类变更。";
-        if (reason.Contains("未知驱动") ||
-            ((reason.Contains("通道") || reason.Contains("驱动") || reason.Contains("设备")) &&
-             (reason.Contains("不可编辑") || reason.Contains("受保护") || reason.Contains("禁止编辑"))))
-            return "设备通道无法修改，已拦截这个变量的同步。" + reason;
+        if (diff.Blocked && !diff.BlockedByReferences)
+            return string.IsNullOrWhiteSpace(reason) ? "服务报告此项无法写入，请核对变更详情。" : reason;
         return "";
     }
     public string[] ReferenceLines => (item.RawHmiReferences ?? item.HmiReferences)?
         .Select((reference, index) => $"{index + 1}.  {Display.ReferenceLocation(reference)}" +
-            (OwnDeviceBinding && reference == OwnDevicePath ? "（本设备连接）" : "")).ToArray() ?? [];
+            (OwnDeviceBinding && !(item.HmiReferences ?? []).Contains(reference) ? "（本设备连接）" : "")).ToArray() ?? [];
     public bool Available { get; }
     public bool Safe { get; }
     public bool ReviewAdd => item.Action == "ADD" && !Safe;
@@ -314,6 +303,7 @@ internal sealed class ReviewRow : INotifyPropertyChanged
             if (!before.TryGetValue(id, out var original) || !current.TryGetValue(id, out var item) ||
                 item.Action != original.Action || item.HmiVarName != original.HmiVarName ||
                 item.HmiVarId != original.HmiVarId || item.SymbolicPath != original.SymbolicPath ||
+                (!string.IsNullOrEmpty(original.NativeChannelPath) && item.NativeChannelPath != original.NativeChannelPath) ||
                 item.OldSymbolicPath != original.OldSymbolicPath || item.CanonicalKey != original.CanonicalKey)
                 throw new InvalidOperationException("已选变量发生变化，请从同步记录打开最新结果。");
             var row = new ReviewRow(item, true, latest.Policy == "option_b",

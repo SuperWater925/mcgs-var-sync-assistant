@@ -152,7 +152,8 @@ class ReconcilerTests(unittest.TestCase):
                                                "设备_通讯状态", "设备_通信状态", "NoScan", "Used"))]
         refs = {v.var_name.casefold(): _report(v) for v in variables[:-2]}
         refs["used"] = _report(variables[-1], external_references=["配方"])
-        self.assertEqual(reconcile([], [], variables, refs).items, [])
+        items = reconcile([], [], variables, refs).items
+        self.assertEqual({i.variable.var_name for i in items}, {"!Clock", "@Status", "设备_通讯状态", "设备_通信状态"})
 
     def test_ambiguous_rename_never_becomes_two_automatic_adds(self):
         ch, var = _bound(_plc("Pump0", comment="泵"), 10)
@@ -210,7 +211,7 @@ class CleanupCase(unittest.TestCase):
         self.bridge = McgsStuCleanupBridge(work_root=self.work)
         self.project = self.work / "working.MCS"
         self.sidecar = Path(str(self.project) + ".bak")
-        self.binding = BindingConfig(hmi_project_path=str(self.project), hmi_mode="offline_mcs")
+        self.binding = BindingConfig(hmi_device="设备0", hmi_project_path=str(self.project), hmi_mode="offline_mcs")
 
     def backup(self):
         return create_backup(self.project, self.work / "backups")
@@ -617,7 +618,7 @@ class CascadeTests(CleanupCase):
 
     def test_status_and_control_characters_are_rejected_before_native_request(self):
         original, name = self.var, self.new
-        for variable, alias in [(replace(original, var_name="设备0_通讯状态"), name),
+        for variable, alias in [(replace(original, var_name="$状态"), name),
                                 (original, name + "\n标签")]:
             self.var, self.new = variable, alias
             with self.assertRaisesRegex(ValueError, "新变量名无效"):

@@ -183,10 +183,8 @@ class ProArchiveTests(unittest.TestCase):
         self.assertEqual(decode(raw).leaves(), [])
         with self.assertRaises(ValueError):
             plan(raw)
-        with self.assertRaises(ValueError):
-            codec.checked_archive(raw)  # Unspecified family still means Stu.
-        with self.assertRaises(ValueError):
-            decode(words(4) + raw[4:])
+        self.assertEqual(codec.checked_archive(raw).encode(), raw)
+        self.assertEqual(decode(words(4) + raw[4:]).version, 4)
 
     def test_prebound_channel_and_index_are_byte_exact(self):
         row = channel(TEXT, "旧文本", 41, 3)
@@ -267,7 +265,9 @@ class ProArchiveTests(unittest.TestCase):
 
     def test_private_envelope_guards(self):
         data = payload()
-        for offset in (0, 4, 8, 12, 16, 20, 24, 28, 32, len(data) - 4):
+        flags = data[:24] + words(3) + data[28:]
+        self.assertEqual(decode(wnd(private=flags)).require_selection_source().encode(), flags)
+        for offset in (0, 4, 8, 12, 16, 20, 28, 32, len(data) - 4):
             damaged = bytearray(data)
             damaged[offset] ^= 1
             with self.subTest(offset=offset), self.assertRaises(ValueError):
@@ -366,9 +366,10 @@ class ProObjDataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(od=database(record("末号", UNBOUND - 1)))
 
-    def test_reject_unsupported_version_on_append(self):
-        with self.assertRaises(ValueError):
-            plan(od=database(version=14.0))
+    def test_future_version_append_and_inverse(self):
+        result = plan(od=database(version=14.0))
+        self.assertEqual(result["new_od_raw"][:4], pack("<f", 14.0))
+        self.assertTrue(result["proofs"]["inverse_exact"])
 
 
 class ProSyncTests(unittest.TestCase):
@@ -506,13 +507,13 @@ class ProSyncTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "manifest_access_denied"):
                 plan(manifest=data, explicit_tags=[path])
 
-    def test_native_write_only_is_excluded(self):
+    def test_native_write_only_is_preserved(self):
         source = selection()
         native = replace(source, channels=tuple(replace(r, access=1) if r.path == TEXT else r
                                                 for r in source.channels))
-        self.assertEqual(plan(native=native)["excluded_by_reason"]["native_write_only"], 1)
-        with self.assertRaisesRegex(ValueError, "native_write_only"):
-            plan(native=native, explicit_tags=[TEXT])
+        result = plan(native=native, explicit_tags=[TEXT])
+        self.assertEqual(result["added_channel_count"], 1)
+        self.assertEqual(result["allocated_objects"][0]["planned_access"], 1)
 
     def test_existing_denied_or_type_changed_path_blocks_refresh(self):
         wd = wnd(channels=(channel(HIDDEN, "旧变量", 1),), private=payload((2,)))
@@ -549,7 +550,8 @@ class ProSyncTests(unittest.TestCase):
             plan(wd, od, explicit_tags=[INPUT])
 
     def test_exact_selector_and_placeholder_handling(self):
-        for requests in ([], [PLACEHOLDER], [TEMPLATE], [INPUT, INPUT], [INPUT, "PLC.Tags.不存在"]):
+        self.assertEqual(plan(explicit_tags=[])["added_channel_count"], 0)
+        for requests in ([PLACEHOLDER], [TEMPLATE], [INPUT, INPUT], [INPUT, "PLC.Tags.不存在"]):
             with self.subTest(requests=requests), self.assertRaises(ValueError):
                 plan(explicit_tags=requests)
         result = plan(include_udts=True, explicit_tags=[TEMPLATE])

@@ -16,6 +16,8 @@ from engine.core.reconciler import HmiVariableRecord
 from engine.core.rollback import create_backup
 from engine.ir.models import BindingConfig, CanonicalTagIR, DiffAction, DiffItem, HmiChannelSnapshot
 from tests.test_stu_equivalence import _image
+from engine.core.hmi_reference_scanner import _Jet
+from engine.adapters.hmi.jet_inventory import _tables
 
 
 class LifecycleTests(TestCase):
@@ -30,7 +32,7 @@ class LifecycleTests(TestCase):
         self.pid, self.created = 218, 130000000000042000
         self.connection.write_text(json.dumps(dict(family="stu", status="connected",
             target=dict(pid=self.pid, creation_filetime=self.created, editor=str(self.root / "McgsSetStu.exe")))))
-        self.binding = BindingConfig(hmi_project_path=str(self.project), hmi_mode="online_stu",
+        self.binding = BindingConfig(hmi_device="设备0", hmi_project_path=str(self.project), hmi_mode="online_stu",
                                      hmi_options={"connection": str(self.connection)})
         self.events = []
         self.open = True
@@ -101,7 +103,7 @@ class LifecycleTests(TestCase):
             device_channels=["Other.Path"] if self.problem == "foreign" else list(v.bound_channels),
             external_references=["WndPage"] if self.problem == "static_consumer" else [])
             for v in variables if v.var_name in reference_names}
-        receipt = dict(project_sha256=sha, source_sha256=sha, table_count=12,
+        receipt = dict(project_sha256=sha, source_sha256=sha, table_count=len(_tables(_Jet(_image()))),
                        device_name=binding.hmi_device, device_row="1", simulated=False,
                        variable_count=len(variables), channel_count=len(channels), roundtrip_equal=True,
                        driver="siemens-s7plus" if binding.plc_platform == "tia_portal" else "inovance-freetag")
@@ -362,7 +364,7 @@ class LifecycleTests(TestCase):
 
     def test_manual_cannot_override_system_device_name_or_identity_guards(self):
         self.row["manual_item_ids"] = frozenset([self.edit.item_id])
-        for name in ("InputSTime", "InputETime", "InputUser1", "InputUser2", "设备0_通讯状态"):
+        for name in ("$InputSTime", "$InputETime", "$状态"):
             self.before = self.entry(name, 2)
             self.items = [replace(self.edit, hmi_var_name=name, old_tag=replace(
                 self.old, hmi_var_name=name, hmi_channel_path="DB." + name))]
@@ -634,7 +636,7 @@ class LifecycleTests(TestCase):
         manifest = Path(backup["manifest_path"])
         original = manifest.read_bytes()
         receipt = run(dry_run=False, backup=backup).receipt
-        self.assertEqual(receipt["closed_tables_checked"], 12)
+        self.assertEqual(receipt["closed_tables_checked"], len(_tables(_Jet(_image()))))
         self.assertTrue(receipt["closed_logically_equivalent"])
         self.assertNotEqual(receipt["closed_sha256"], self.original)
         self.assertTrue(json.loads(log.read_bytes())["write_attempted"])
@@ -659,14 +661,14 @@ class LifecycleTests(TestCase):
         self.assertTrue(self.open)
 
     def test_real_table_change_is_rejected_with_single_recovery_open(self):
-        run, backup, log = self._physical_close(changed="WndUser")
-        with self.assertRaisesRegex(RuntimeError, "原 Stu 会话重开.*WndUser"):
+        run, backup, log = self._physical_close(changed="WndDevice")
+        with self.assertRaisesRegex(RuntimeError, "原 Stu 会话重开.*WndDevice"):
             run(dry_run=False, backup=backup)
         evidence = json.loads(log.read_bytes())
         self.assertFalse(evidence["write_attempted"])
         self.assertTrue(evidence["recovery_reopened"])
         self.assertEqual(self.events.count(StuBridge.OPEN), 1)
-        self.assertEqual(self.project.read_bytes(), _image(compact=True, changed="WndUser"))
+        self.assertEqual(self.project.read_bytes(), _image(compact=True, changed="WndDevice"))
         self.assertFalse({"publish", "compile", "project-save"} & set(self.events))
         with self.assertRaisesRegex(ValueError, "禁止重放"):
             run(dry_run=False, backup=backup)
@@ -701,7 +703,7 @@ class LifecycleTests(TestCase):
             return result
         self.transport.side_effect = repack
         self.assertEqual(session.open(_sha(self.project)), _sha(self.project))
-        self.assertEqual(session.open_proof["reopened_tables_checked"], 12)
+        self.assertEqual(session.open_proof["reopened_tables_checked"], len(_tables(_Jet(_image()))))
         with self.assertRaisesRegex(ValueError, "禁止重放"):
             session.open(_sha(self.project))
 
@@ -717,7 +719,7 @@ class LifecycleTests(TestCase):
             return result
         self.transport.side_effect = repack
         restored = lifecycle.rollback_open(self.binding, backup)
-        self.assertEqual(restored["rollback_verification"]["closed_tables_checked"], 12)
+        self.assertEqual(restored["rollback_verification"]["closed_tables_checked"], len(_tables(_Jet(_image()))))
         self.assertEqual(_sha(self.project), self.original)
         self.assertNotIn("project-save", self.events)
 

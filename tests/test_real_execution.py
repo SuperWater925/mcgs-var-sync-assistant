@@ -58,11 +58,11 @@ class NativeIPC(unittest.TestCase):
             self.assertIs(row["native_compile_verified"], False)
 
     def test_old_watch_and_fake_ids_cannot_write_a_real_project(self):
-        self.assertEqual(HMI_MODES, ("auto", "offline_mcs", "online_stu", "offline_mcp", "online_pro"))
+        self.assertIn("auto", HMI_MODES)
         with self.assertRaises(ValueError):
-            BindingConfig(hmi_mode="simulation")
+            BindingConfig(hmi_device="设备0", hmi_mode="simulation")
         db = RegistryDB(self.db)
-        b = db.save_binding(BindingConfig(auto_watch_enabled=True, hmi_project_path="legacy.MCS"))
+        b = db.save_binding(BindingConfig(hmi_device="设备0", auto_watch_enabled=True, hmi_project_path="legacy.MCS"))
         db.save_mappings(b.binding_id, [CanonicalTagIR(canonical_key="tia::Old", hmi_var_id=42)])
         plan = SyncPlan(binding_id=b.binding_id)
         db.begin_run(b, plan.run_id, "watch")
@@ -86,11 +86,11 @@ class NativeIPC(unittest.TestCase):
     def test_reject_paths_and_private_overrides_even_in_auto_mode(self):
         self.start()
         payload = dict(name="只读", plc_project_path="p.ap21", hmi_project_path="x.MCS")
-        for key in ("collector_path", "ifa_tool", "ifa_addr", "skill_root"):
+        for key in ("collector_path", "ifa_tool", "skill_root"):
             self.request("bindings", dict(payload, plc_filter={key: "bad"}), 400)
         for key in ("connection", "scope_config", "aglink_cache", "cache_receipt"):
             self.request("bindings", dict(payload, hmi_options={key: "bad"}), 400)
-        for path in (r"\\server\share\proj.MCS", r"\\.\NUL.MCS", "NUL.MCS", "dir/COM1/a.MCS"):
+        for path in (r"\\.\NUL.MCS", "NUL.MCS", "dir/COM1/a.MCS"):
             for key in ("hmi_project_path", "plc_project_path"):
                 self.request("bindings", dict(payload, **{key: path}), 400)
         b = self.request("bindings", dict(payload, hmi_options={"device_row": 1}, hmi_driver=None))["binding"]
@@ -100,7 +100,7 @@ class NativeIPC(unittest.TestCase):
 
     def test_compile_evidence_never_inferred_from_online_mode(self):
         for system, mode in (("mcgs_stu", "online_stu"), ("mcgs_pro", "online_pro")):
-            config = BindingConfig(hmi_platform=system)
+            config = BindingConfig(hmi_device="设备0", hmi_platform=system)
             route = replace(config, hmi_mode=mode)
             ok = dict(native_compile_verified=True, errors=0, committed=True)
             self.assertTrue(evidence(config, route, ok, committed=True)["native_compile_verified"])

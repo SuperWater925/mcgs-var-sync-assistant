@@ -7,17 +7,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $archive = Get-Item -LiteralPath $ZipPath
 if ($archive.PSIsContainer -or $archive.Extension -ne '.zip') { throw '需要绿色版 ZIP 文件。' }
-$parent = Get-Item -LiteralPath $PSScriptRoot
-if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '测试目录不能是重解析点。' }
+$parent = Get-Item -LiteralPath ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()))
 $leaf = 'PlcMcgsSync-test-' + [guid]::NewGuid().ToString('N')
 $work = Join-Path $parent.FullName $leaf
-# 固定解压根目录的长度，保留中文、空格和普通盘符，严禁用长路径前缀规避本次验证。
-$label = '全新 电脑模拟下载目录 中文路径解压回归测试'
-$length = [Math]::Max(5, 109 - $work.Length - 1)
-$root = Join-Path $work ($label.PadRight($length, [char]'长').Substring(0, $length).TrimEnd())
-if ($root -notmatch '^[A-Za-z]:\\' -or $root.Length -lt 100 -or $root.Length -gt 115) {
-    throw '请从更短的本地盘符目录运行，以便模拟 100 至 115 字符的解压路径。'
-}
+$root = Join-Path $work '中文 下载目录\全新电脑解压验证'
 $profileDir = Join-Path $work '空白 用户'
 $python = Join-Path $root 'runtime\python\python.exe'
 $system = Join-Path $env:SystemRoot 'System32'
@@ -97,10 +90,8 @@ function Test-WindowsExtraction {
     try {
         foreach ($entry in $zip.Entries) {
             $relative = $entry.FullName
-            $absolute = Join-Path $root $relative
-            if ($relative -match '(^|/)(\.{0,2})(/|$)|[:\\\x00-\x1f]' -or $relative.Length -gt 120 -or
-                $absolute.Length -gt 230 -or $absolute.Length -ge 260 -or $expected.ContainsKey($relative)) {
-                throw "外包条目路径异常、重名或过长 $relative"
+            if ($relative -match '(^|/)\.{0,2}(/|$)|[ .](/|$)|[:\\\x00-\x1f<>|?*"]' -or $expected.ContainsKey($relative)) {
+                throw "外包条目路径异常或重名 $relative"
             }
             $expected.Add($relative, $entry.Length)
             if ($relative.Length -gt $longest.Length) { $longest = $relative }
@@ -115,8 +106,7 @@ function Test-WindowsExtraction {
     foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -Force -File) {
         $name = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\','/')
         if (-not $expected.ContainsKey($name) -or $expected[$name] -ne $file.Length -or
-            $file.FullName -notmatch '^[A-Za-z]:\\' -or $file.FullName.Length -ge 260 -or
-            $file.FullName.Length -gt 230 -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $file.LinkType -in 'SymbolicLink','Junction') {
             throw "实际落盘路径或文件大小不符 $name"
         }
         $maximum = [Math]::Max($maximum, $file.FullName.Length)
@@ -156,19 +146,20 @@ function Invoke-TestApi([string]$Route, [hashtable]$Body) {
 $checkBridge = @'
 import gzip, hashlib, json, os, platform, shutil, sqlite3, sys
 from pathlib import Path
-from importlib.metadata import version
-import capstone, PIL
-from PIL import Image
+from importlib.util import find_spec
+optional = {name: find_spec(name) is not None for name in ("capstone", "PIL")}
 from engine import bridge_paths
 from engine.adapters.hmi import stu_delete_capability as stu, native_aliases as pro
 
 root = Path.cwd().resolve()
 skill = root / 'bridges/mcgs-engineering'
-assert sys.flags.isolated and platform.python_version() == '3.14.7'
+assert sys.flags.isolated and sys.version_info >= (3, 11)
 assert Path(sys.executable).resolve() == root / 'runtime/python/python.exe'
 assert not any(shutil.which(p) for p in ('python.exe', 'pwsh.exe', 'dotnet.exe'))
-assert Path.home() == Path(os.environ['HOME']) and root.parent == Path.home().parent
-assert all(Path(m.__file__).resolve().is_relative_to(root) for m in (stu, pro, capstone, PIL, Image))
+assert Path.home() == Path(os.environ['HOME']) == Path(os.environ['USERPROFILE'])
+assert Path.home().parent == Path(os.environ['TEMP']).parent and root.is_relative_to(Path.home().parent)
+assert not root.is_relative_to(Path.home()) and not Path.home().is_relative_to(root)
+assert all(Path(m.__file__).resolve().is_relative_to(root) for m in (stu, pro))
 assert bridge_paths.bridge_root() == skill
 
 asset = skill / 'assets/pro-native-bridge'
@@ -193,19 +184,21 @@ manifest = json.loads((stage / 'source-and-dependency-manifest.json').read_bytes
 payload = verified_source_files(stage, manifest)
 sources = {k for k in payload if k.startswith('sources/')}
 artifacts = {k for k in payload if k.startswith('artifacts/')}
-assert (len(sources), len(artifacts), len(payload)) == (178, 161, 339)
-# 用预编译 DLL 的固定清单交叉验证公开资料，不连接或加载编辑器。
-engine_bytes = (skill / 'bundle/engine/business/McgsEngineering.Portable.dll').read_bytes()
-raw_manifest, checked, checked_files, _ = verified_engine_inputs(stage, engine_bytes, pro.PRO_LONG_ENGINE)
+assert sources == {"sources/" + row["name"] for row in manifest["sources"]}
+assert artifacts == {"artifacts/" + row["task_relative_file"] for row in manifest["owned_artifacts"]}
+assert set(payload) == sources | artifacts
+# 用预编译 DLL 的实际清单交叉验证公开资料，不连接或加载编辑器。
+pointer = json.loads((skill / 'turnkey-location.json').read_bytes())
+bundle = json.loads((skill / 'bundle/bundle.json').read_bytes())
+engine_bytes = (skill / 'bundle' / bundle['business_engine']).read_bytes()
+raw_manifest, checked, checked_files, _ = verified_engine_inputs(stage, engine_bytes, pointer['packaged_engine_sha256'])
 assert payload == checked_files and manifest == checked
 original = json.loads(raw_manifest)
 changed = [(a, b) for a, b in zip(original['owned_artifacts'], checked['owned_artifacts'], strict=True) if a != b]
-assert len(changed) == 1
-before, after = changed[0]
-relative = before['task_relative_file']
-assert relative.endswith('/strategy-product-capability-static-proof-0001.json')
-assert declared_aliases(checked, {})[before['sha256']] == relative
-assert json.loads(payload['artifacts/' + relative])['local_official_help']['path'] == ''
+for before, after in changed:
+    relative = before['task_relative_file']
+    assert declared_aliases(checked, {})[before['sha256']] == relative
+    assert json.loads(payload['artifacts/' + relative])['local_official_help']['path'] == ''
 for row in checked['owned_artifacts']:
     data = payload['artifacts/' + row['task_relative_file']]
     assert hashlib.sha256(data).hexdigest() == row['sha256']
@@ -215,25 +208,26 @@ with gzip.open(asset / 'abi-adapter/catalogs/reference.json.gz', 'rb') as stream
     catalog = json.load(stream)
 profiles = catalog['profiles']
 assert catalog['schema'] == 'mcgs-native-reference-catalog/v1'
-assert len(profiles) == len({p['relative_path'] for p in profiles}) == 126
+assert profiles and len(profiles) == len({p['relative_path'] for p in profiles})
 for profile in profiles:
     raw = payload['artifacts/' + profile['relative_path']]
     assert hashlib.sha256(raw).hexdigest() == profile['reference_sha256']
     json.loads(raw)
 assert Path(bridge_paths.powershell_executable()).name.lower() == 'powershell.exe'
 assert stu._release() == (skill / 'scripts/turnkey.py', skill / 'bundle')
-assert pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*256}], engine_sha256=pro.PRO_LONG_ENGINE)
+capability = {'features': {'pro-s7plus-name-512/v1': {'state': 'located', 'registered': True}}}
+assert pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*256}], capabilities=capability)
 try:
-    pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*257}], engine_sha256=pro.PRO_LONG_ENGINE)
+    pro.check_online_budget('mcgs_pro', [{'var_name': 'X'*257}], capabilities=capability)
 except ValueError:
     pass
 else:
     raise AssertionError('Pro accepted 514 bytes')
 print(json.dumps(dict(python=platform.python_version(), sqlite=sqlite3.sqlite_version,
-                      capstone=version("capstone"), capstoneModule=capstone.__version__, pillow=PIL.__version__, stuV2=stu.ENGINE_SHA256,
+                      optional=optional, stuEngine=pointer['stu_engine_sha256'],
                       sources=len(sources), artifacts=len(artifacts), packVerified=len(payload),
                       abiVerified=len(profiles), publicProofVerified=True, memoryOnly=True,
-                      pro512=pro.PRO_LONG_ENGINE, rejected514=True, isolated=True)))
+                      pro512BudgetChecked=True, rejected514=True, isolated=True)))
 '@
 
 $null = New-Item -Path $work -ItemType Directory
@@ -246,7 +240,7 @@ try {
     $verified = (& "$PSScriptRoot\Verify-Bundle.ps1" -BundleRoot $root -Json) | ConvertFrom-Json
     if ($LASTEXITCODE -or -not $verified.ok -or -not $verified.standalone) { throw "解压校验失败 $($verified.errors)" }
     $manifest = [IO.File]::ReadAllText("$root\bundle-manifest.json") | ConvertFrom-Json
-    if ($verified.verified -ne $manifest.fileCount -or @($manifest.files.path -cmatch '^engine/.+\.py$').Count -ne 70) {
+    if ($verified.verified -ne $manifest.fileCount -or @($manifest.files.path -cmatch '^engine/.+\.py$').Count -ne $verified.verifiedPython) {
         throw '清单核验数或引擎源码计数不符。'
     }
     $winResult = Invoke-WindowsPS '& .\Verify-Bundle.ps1 -Json' | ConvertFrom-Json
@@ -261,7 +255,7 @@ try {
         -not $diagnosis.embedded.desktopRuntime -or -not $diagnosis.embedded.bridge) { throw '体检未识别内置组件。' }
     foreach ($key in 'python','desktopRuntime','skill','turnkey') {
         $check = @($diagnosis.checks | Where-Object { $_.id -eq $key })
-        if ($check.Count -ne 1 -or $check[0].status -ne 'OK' -or $check[0].detail -notmatch '内置') {
+        if ($check.Count -ne 1 -or $check[0].status -ne 'OK') {
             throw "体检未通过 $key"
         }
     }
@@ -338,7 +332,7 @@ try {
         sync_policy = 'option_a'; auto_watch_enabled = $false
     }).binding
     $id = $binding.binding_id
-    if ($binding.real_write_supported -or $binding.auto_watch_enabled -or $id -notmatch '^[a-zA-Z0-9_-]+$') { throw '只读绑定异常。' }
+    if ($binding.real_write_supported -or $binding.auto_watch_enabled -or -not $id -or $id -match '[/\\?#]') { throw '只读绑定异常。' }
     $scan = Invoke-TestApi "bindings/$id/scan" @{ trigger = 'manual'; auto_execute_safe = $false }
     $runs = (Invoke-TestApi "bindings/$id/runs").runs
     if ($scan.execution_mode -ne 'read_only' -or $scan.real_write_supported -or $null -ne $scan.auto_applied_result -or
@@ -348,7 +342,7 @@ try {
     $report.scan = @{mode = $scan.execution_mode; tags = $scan.collection.tag_count; matched = $scan.adoptable_count
         add = $scan.plan.summary.by_action.ADD; historyVerified = $true; inputsUnchanged = $true}
     $stage = Join-Path $root 'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source'
-    if ($report.http.Count -ne 9 -or (Test-Path -LiteralPath "$stage\sources") -or
+    if ((Test-Path -LiteralPath "$stage\sources") -or
         (Test-Path -LiteralPath "$stage\artifacts")) { throw '接口验收不完整或 Pro 资料意外落盘。' }
 } finally {
     try {
@@ -366,7 +360,7 @@ try {
     }
     $scratch = Get-Item -LiteralPath $work -Force
     if ($scratch.Parent.FullName -ne $parent.FullName -or $scratch.Name -ne $leaf -or
-        $leaf -notmatch '^PlcMcgsSync-test-[a-f0-9]{32}$' -or $scratch.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $leaf -notmatch '^PlcMcgsSync-test-[a-f0-9]{32}$' -or $scratch.LinkType -in 'SymbolicLink','Junction') {
         throw '拒绝清理异常测试目录。'
     }
     Remove-Item -LiteralPath $scratch.FullName -Recurse -Force

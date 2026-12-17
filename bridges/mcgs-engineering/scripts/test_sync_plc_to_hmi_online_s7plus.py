@@ -48,6 +48,7 @@ class FakeStu:
         self.target_changes = {}
         self.applied_changes = {}
         self.compile_changes = {}
+        self.before_compile_changes = {}
         self.save_changes = {}
         self.f4_direction_changes = {}
         self.post_save_channels = None
@@ -76,7 +77,7 @@ class FakeStu:
                 rows = self.post_save_channels
             target = dict(name=DEVICE, is_tag_device=True, channels=rows, channel_count=len(rows),
                           bound_channel_count=sum(bool(row["var_name"]) for row in rows),
-                          ui_path="C:/Vendor/" + ("inovance.ui" if self.wrong_driver else online.S7PLUS_UI))
+                          ui_path="C:/Vendor/" + ("inovance.ui" if self.wrong_driver else "Siemens_S7Plus.Tag.9.ui"))
             target.update(self.target_changes)
             sibling = dict(name=DEVICE if self.ambiguous_device else "设备1", is_tag_device=True,
                            channels=[] if self.sibling_changed and self.save_seen else self.sibling_channels)
@@ -125,6 +126,8 @@ class FakeStu:
             self.apply_seen = True
             return {"ok": True}
         if op == "compile":
+            if not self.apply_seen:
+                return {"ok": True, "native_compile_verified": True, "errors": 0, "diagnostics": []} | self.before_compile_changes
             for row in self.after:
                 if row["tag_name"] in self.f4_direction_changes:
                     row["rw_dir"] = self.f4_direction_changes[row["tag_name"]]
@@ -157,6 +160,21 @@ class RecoveryStu(FakeStu):
 
 
 class S7PlusOnlineTests(unittest.TestCase):
+    def test_sparse_vectors_status_and_selective_direction_readback(self):
+        tag = "Cell.Tags.T.Flow"
+        status = dict(channel(0, "", ""), ch_index=-2)
+        row = channel(8, tag, "Flow")
+        before = {"channels": [status, row]}
+        after = {"channels": [status, dict(row, rw_dir=0)]}
+        plan = {tag: dict(plan_row(tag, "Flow", existing=True, create=False), rw_dir=0)}
+        check = online.s7plus_channel_readback
+        self.assertTrue(check(before, after, plan, [], [])["readback_ok"])
+        self.assertFalse(check(before, after, {}, [], [])["readback_ok"])
+        after["channels"][0] = dict(status, var_name="Unexpected")
+        self.assertFalse(check(before, after, plan, [], [])["readback_ok"])
+        with self.assertRaises(RuntimeError):
+            online.s7plus_channels({"channels": [status, dict(row, vector_index=0)]})
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -185,12 +203,9 @@ class S7PlusOnlineTests(unittest.TestCase):
         return [op for op, _, _ in self.bridge.calls]
 
     def configure_g2_direction(self):
-        driver = self.root / online.S7PLUS_UI
+        driver = self.root / "Siemens_S7Plus.Tag.9.ui"
         driver.write_bytes(b"exact witnessed driver fixture")
-        driver_hash = patch.object(online, "G2_DIRECTION_DRIVER_SHA256", online.sha256_file(driver))
-        driver_hash.start()
-        self.addCleanup(driver_hash.stop)
-        self.bridge.catalog_changes["editor_image_sha256"] = online.G2_DIRECTION_EDITOR_SHA256
+        self.bridge.catalog_changes["editor_image_sha256"] = "ab" * 32
         self.bridge.target_changes.update(ui_path=str(driver), ui_module_loaded=True)
         self.bridge.plan_changes["driver_location"] = {"image_path": str(driver), "loaded_bytes_verified": True}
         for row in self.bridge.rows + self.bridge.after:
@@ -200,7 +215,7 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.configure_g2_direction()
         status, report = self.invoke("--import-all")
         self.assertEqual(status, 0, report)
-        self.assertEqual(report["stages"]["direction_policy"]["expected_cold_open_rw_dir"], 2)
+        self.assertEqual(report["stages"]["direction_policy"]["driver_path"], self.bridge.target_changes["ui_path"])
         self.assertTrue(report["stages"]["before_save_readback_verify"]["readback_ok"])
         self.assertTrue(report["stages"]["readback_verify"]["readback_ok"])
 
@@ -213,9 +228,10 @@ class S7PlusOnlineTests(unittest.TestCase):
         tags.write_text(json.dumps([{"tag": NEW, "var_name": "炉准备", "rw_dir": 0}]), encoding="utf-8")
         status, report = self.invoke("--tags-file", str(tags))
         self.assertEqual(status, 1, report)
-        self.assertIn("restores rw_dir=2", report["errors"][0])
-        self.assertNotIn(online.DEVICE_S7PLUS_PLAN_COMMAND, self.operations)
+        self.assertIn("changed the requested read/write direction", report["errors"][0])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
 
+        self.bridge.calls.clear()
         status, report = self.invoke("--tags-file", str(tags), "--s7plus-direction-policy", "native")
         self.assertEqual(status, 0, report)
         self.assertEqual(report["stages"]["direction_policy"]["selectors_using_native_direction"], 1)
@@ -235,8 +251,8 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.bridge.rows[0]["rw_dir"] = 0
         status, report = self.invoke("--import-all")
         self.assertEqual(status, 1, report)
-        self.assertIn("native rw_dir=2", report["errors"][0])
-        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+        self.assertFalse(report["stages"]["before_save_readback_verify"]["readback_ok"])
+        self.assertNotIn("project-save", self.operations)
 
     def test_evidence_for_g2_direction_does_not_extend_to_another_build(self):
         self.configure_g2_direction()
@@ -253,15 +269,15 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.assertEqual(status, 0, report)
         self.assertEqual(self.operations, [
             "capabilities", "device-catalog", "data-catalog", online.DEVICE_S7PLUS_PLAN_COMMAND,
-            online.DEVICE_S7PLUS_IMPORT_COMMAND, "compile", "device-catalog", "project-save", "device-catalog",
+            "compile", online.DEVICE_S7PLUS_IMPORT_COMMAND, "compile", "device-catalog", "project-save", "device-catalog",
             "data-catalog", "data-catalog", "data-catalog",
         ])
-        wire_plan, wire_apply = self.bridge.calls[3][1], self.bridge.calls[4][1]
+        wire_plan, wire_apply = self.bridge.calls[3][1], self.bridge.calls[5][1]
         self.assertEqual(set(wire_apply) - set(wire_plan), {"batch_size", "save", "cache_out"})
         self.assertIs(wire_apply["save"], False)
         self.assertEqual(wire_apply["batch_size"], 3500)
-        self.assertEqual(self.bridge.calls[6][1], {"include_channels": True})
-        self.assertEqual(self.bridge.calls[7][1], {"save_device": True, "save_data": True})
+        self.assertEqual(self.bridge.calls[7][1], {"include_channels": True})
+        self.assertEqual(self.bridge.calls[8][1], {"save_device": True, "save_data": True})
         self.assertTrue(report["stages"]["before_save_readback_verify"]["readback_ok"])
         self.assertTrue(all(attestation for _, _, attestation in self.bridge.calls))
         self.assertEqual(cache_out.read_bytes(), SOURCE_BYTES)
@@ -306,14 +322,15 @@ class S7PlusOnlineTests(unittest.TestCase):
         status, report = self.invoke("--import-all")
         self.assertEqual(status, 1, report)
         self.assertEqual(self.operations.count(online.DEVICE_S7PLUS_IMPORT_COMMAND), 1)
-        self.assertNotIn("compile", self.operations)
+        self.assertEqual(self.operations.count("compile"), 1)
+        self.assertNotIn("compile", self.operations[self.operations.index(online.DEVICE_S7PLUS_IMPORT_COMMAND):])
         self.assertNotIn("project-save", self.operations)
         self.assertEqual(report["stages"]["05_device_s7plus_import"]["failure"]["transport_state"]["request_id"], "original")
 
     def test_invalid_source_selection_supported_limits_or_bypasses_fail_before_bridge(self):
-        for flags in ((), ("--import-all", "--batch-size", "4501"),
+        for flags in ((), ("--import-all", "--batch-size", "2147483648"),
                       ("--import-all", "--tia-project"), ("--import-all", "--path-prefix", "PLC."),
-                      ("--import-all", "--no-compile"), ("--import-all", "--no-save")):
+                      ("--import-all", "--batch-size", "0")):
             with self.subTest(flags=flags):
                 status, report = self.invoke(*flags)
                 self.assertEqual(status, 1, report)
@@ -387,7 +404,7 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.assertEqual(recover["verified_placeholder_channels"], 1)
         self.assertFalse(recover["automatic_replay"])
         self.assertTrue(recover["data_module_dirty_before"])
-        self.assertEqual(recover["failed_request_id"], "a-5")
+        self.assertEqual(recover["failed_request_id"], "a-6")
         self.assertEqual(self.operations.count(online.DEVICE_S7PLUS_IMPORT_COMMAND), 1)
         native_plan_and_apply = [options for op, options, _ in self.bridge.calls if op in online.S7PLUS_OPS]
         self.assertTrue(all(options["skip_existing_channels"] is False for options in native_plan_and_apply))
@@ -481,7 +498,7 @@ class S7PlusOnlineTests(unittest.TestCase):
         ap = self.fixture_ap("ap")
         status, report = self.invoke("--import-all", source=("--tia-project", str(ap)))
         self.assertEqual(status, 0, report)
-        plan, apply = self.bridge.calls[3][1], self.bridge.calls[4][1]
+        plan, apply = self.bridge.calls[3][1], self.bridge.calls[5][1]
         self.assertEqual(plan["project_file"], str(ap))
         self.assertEqual(plan["cache_out"], apply["cache_file"])
         self.assertNotIn("project_file", apply)
@@ -508,13 +525,13 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.assertTrue(report["stages"]["04_device_s7plus_plan"]["ap21_alias_staged"])
         self.assertTrue(report["stages"]["05_device_s7plus_import"]["ap21_alias_staged"])
         self.assertEqual(report["stages"]["05_device_s7plus_import"]["source_cache_sha256"], CACHE_SHA)
-        self.assertEqual(self.bridge.calls[3][1]["cache_out"], self.bridge.calls[4][1]["cache_file"])
+        self.assertEqual(self.bridge.calls[3][1]["cache_out"], self.bridge.calls[5][1]["cache_file"])
 
     def test_ap21_alias_requires_exact_project_root_and_positive_parser_count(self):
         ap = self.fixture_ap("ap", "21")
         for changes in (
             {"live_project_key": "wrong"},
-            {"root_aliases": {"G2_PLC_1": "PLC", "Other": "PLC2"}},
+            {"root_aliases": {"G2_PLC_1": "Different", "Other": "PLC2"}},
             {"root_aliases": {"Wrong": "PLC"}},
             {"native_parser_records": 0},
         ):
@@ -540,7 +557,7 @@ class S7PlusOnlineTests(unittest.TestCase):
             self.bridge.after[index + 1]["rw_dir"] = direction
         status, report = self.invoke("--tags-file", str(tags))
         self.assertEqual(status, 0, report)
-        self.assertEqual([row["rw_dir"] for row in self.bridge.calls[4][1]["tags"]], [0, 2])
+        self.assertEqual([row["rw_dir"] for row in self.bridge.calls[5][1]["tags"]], [0, 2])
 
     def test_latest_snapshot_discovery_reads_markers_and_skips_tampered_copy(self):
         sources = [self.fixture_ap(name, "21") for name in ("older", "newer", "tampered")]
@@ -561,15 +578,111 @@ class S7PlusOnlineTests(unittest.TestCase):
         self.assertEqual(status, 0, report)
         self.assertEqual(report["stages"]["source"]["path"], str(sources[1]))
 
+    def test_unsaved_memory_import_honors_skipped_operations(self):
+        self.bridge.catalog_changes["device_doc_dirty"] = 1
+        code, report = self.invoke("--import-all", "--allow-dirty", "--no-save", "--no-compile")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["status"], "imported_unsaved")
+        self.assertFalse(report["saved"])
+        self.assertFalse(report["native_compile_verified"])
+        self.assertTrue(report["stages"]["readback_verify"]["readback_ok"])
+        self.assertNotIn("compile", self.operations)
+        self.assertNotIn("project-save", self.operations)
+
+    def test_compile_compares_error_identity_and_count(self):
+        failure = {"object": "Old page", "message": "old"}
+        for message, status in (("old", 0), ("new", 1)):
+            with self.subTest(message=message):
+                self.bridge = FakeStu()
+                common = dict(errors=1, native_compile_executed=True, native_compile_verified=False)
+                self.bridge.before_compile_changes = dict(common, diagnostics=[failure])
+                self.bridge.compile_changes = dict(common, diagnostics=[dict(failure, message=message),
+                                                                          {"severity": "警告", "message": "提示"}])
+                code, report = self.invoke("--import-all")
+                self.assertEqual(code, status, report)
+                self.assertEqual(self.operations.count("compile"), 2)
+                if not status:
+                    self.assertEqual(report["stages"]["compile_delta"]["new_errors"], 0)
+                    self.assertFalse(report["native_compile_verified"])
+                    self.assertIn("project-save", self.operations)
+                else:
+                    self.assertIn("F4", report["errors"][0])
+                    self.assertNotIn("project-save", self.operations)
+
+    def test_full_path_disambiguates_native_leaf_and_preserves_sibling(self):
+        def row(bus):
+            return dict(name="-Unit", full_path=[bus, "-Unit"], ui_path="Family_S7+.V2.ui",
+                        is_tag_device=True, channels=[], channel_count=0)
+        a, b = row("A"), row("B")
+        catalog = dict(devices=[a, b], total_device_count=2, device_count=2)
+        self.assertEqual(online.s7plus_device_catalog(catalog, "b/-unit"), (b, [a]))
+        with self.assertRaises(RuntimeError):
+            online.s7plus_device_catalog(catalog, "-Unit")
+
+    def test_multi_root_project_alias_can_have_multiple_selected_cpus(self):
+        source = self.fixture_ap("new", "24")
+        aliases = {"CPU-02": "Cell", "站-3": "Cell.2"}
+        self.bridge.plan_changes = {"tia_project_alias_used": True, "root_aliases": aliases,
+                                    "live_project_key": None, "selected_project_keys": list(aliases)}
+        for row, alias in zip(self.bridge.rows, aliases.values(), strict=True):
+            row["tag"] = row["tag"].replace("PLC.", alias + ".", 1)
+        code, report = self.invoke("--dry-run", "--import-all", source=("--tia-project", str(source)))
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["ap21_alias_staged"])
+
+    def test_future_version_multi_root_cpu_alias_and_staged_cache(self):
+        source = self.fixture_ap("new", "23_2")
+        aliases = {"Plant-02": "Cell", "站-3": "Cell.2"}
+        self.bridge.plan_changes = {"tia_project_alias_used": True,
+                                    "root_aliases": aliases, "live_project_key": "站-3"}
+        for row in self.bridge.rows:
+            row["tag"] = row["tag"].replace("PLC.", "Cell.2.", 1)
+        code, report = self.invoke("--dry-run", "--import-all", "--tia-plc", "站-3",
+                                   source=("--tia-project", str(source)))
+        self.assertEqual(code, 0, report)
+        plans = [opts for op, opts, _ in self.bridge.calls if op == online.DEVICE_S7PLUS_PLAN_COMMAND]
+        self.assertEqual(len(plans), 2)
+        self.assertEqual([r["tag"] for r in plans[-1]["tags"]], [r["tag"] for r in self.bridge.rows])
+        self.assertTrue(report["ap21_alias_staged"])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+
+    def test_standard_metadata_selection_uses_actual_group_alias_and_indices(self):
+        manifest = self.root / "plc_tags_manifest.json"
+        symbol = "Cell.二.blocks.Folder.Tank.Level[-1]"
+        manifest.write_text(json.dumps({
+            "schema": "mcgs-plc-tags/v1", "plc": {"name": "cell-2"}, "generated": True,
+            "tags": [{"container_kind": "array_db", "symbol_parts": ["Tank", "Level", [-1]],
+                      "plc_tag": "Tank.Level[-1]", "hmi_name": "温度", "mcgs_kind": 2}],
+        }), encoding="utf-8")
+        self.bridge.rows = [plan_row(symbol, "温度", kind=2)]
+        self.bridge.plan_changes = {"root_aliases": {"Cell-2": "Cell.二"}, "live_project_key": "Cell-2"}
+        code, report = self.invoke("--dry-run", "--tags-manifest", str(manifest))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.bridge.calls[-1][1]["tags"], [{"tag": symbol, "var_name": "温度", "rw_dir": 1}])
+        self.bridge.rows.append(plan_row(symbol.replace("Folder", "Alt"), "候选", kind=2))
+        code, report = self.invoke("--tags-manifest", str(manifest))
+        self.assertEqual(code, 1, report)
+        self.assertIn("ambiguous", report["errors"][0])
+        self.assertNotIn(online.DEVICE_S7PLUS_IMPORT_COMMAND, self.operations)
+
+    def test_empty_selection_has_no_native_side_effects(self):
+        manifest = self.root / "empty.json"
+        manifest.write_text('{"tags":[],"metadata":{}}', encoding="utf-8")
+        code, report = self.invoke("--tags-manifest", str(manifest))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["status"], "no_changes")
+        self.assertFalse(report["write_attempted"])
+        self.assertFalse(self.operations)
+
     def test_default_driver_preserves_existing_freetag_order_and_wire_save(self):
         xml = self.root / "tags.xml"
         xml.write_text("<existing/>", encoding="utf-8")
-        status, report = self.invoke(source=("--xml", str(xml)), legacy=True)
+        status, report = self.invoke(source=("--xml", str(xml), "--device", DEVICE), legacy=True)
         self.assertEqual(status, 0, report)
-        self.assertEqual(self.operations[:5],
-                         ["capabilities", "device-catalog", "device-freetag-import", "compile", "project-save"])
-        self.assertIs(self.bridge.calls[2][1]["save"], True)
-        self.assertIs(self.bridge.calls[2][1]["skip_existing_channels"], False)
+        self.assertEqual(self.operations[:6],
+                         ["capabilities", "device-catalog", "compile", "device-freetag-import", "compile", "project-save"])
+        self.assertIs(self.bridge.calls[3][1]["save"], True)
+        self.assertIs(self.bridge.calls[3][1]["skip_existing_channels"], False)
         self.assertTrue(all(not attestation for _, _, attestation in self.bridge.calls))
 
 

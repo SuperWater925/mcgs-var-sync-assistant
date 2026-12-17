@@ -26,7 +26,7 @@ class DeleteCapabilityTests(TestCase):
         self.project.write_bytes(b"project")
         self.connection = self.root / "original.json"
         self.work = self.root / "connections"
-        self.binding = BindingConfig(hmi_project_path=str(self.project), hmi_mode="online_stu",
+        self.binding = BindingConfig(hmi_device="设备0", hmi_project_path=str(self.project), hmi_mode="online_stu",
                                      hmi_options={"connection": str(self.connection)})
         self.enterContext(patch.object(auto_route, "_stu_processes", return_value={214: 172300000}))
         self.prepare = self.enterContext(patch.object(caps, "_prepare", return_value=self.doc()))
@@ -39,7 +39,7 @@ class DeleteCapabilityTests(TestCase):
             self.assertEqual(operation, "capabilities")
             doc = json.loads(Path(bridge.connection).read_bytes())
             active = doc["active_engine"]
-            updated = active["sha256"] == caps.ENGINE_SHA256
+            updated = active["sha256"] not in ("1"*64, "d"*64)
             self.ops.append(updated)
             features = {op: {"state": "located"} for op in caps._OPS} if updated else {}
             result = dict(op=operation, ok=True, read_only=True, engine_family="McgsStu",
@@ -47,6 +47,9 @@ class DeleteCapabilityTests(TestCase):
                           actual_project=bridge.project, process_id=214, thread_id=11, creation_filetime=172300000,
                           engineering_delivery_scope_sha256=doc["scope_sha256"], engine_sha256=active["sha256"],
                           bridge_bootstrap_scope_sha256="b"*64, features=features, native_write=list(features))
+            if not updated:
+                result["features"]["unrelated"] = {"state": "located"}
+                result["native_write"].append("unrelated")
             if self.failure == "feature":
                 result["features"]["data-delete-batch"]["state"] = "unavailable"
             elif self.failure == "not registered":
@@ -109,7 +112,7 @@ class DeleteCapabilityTests(TestCase):
 
     def test_v1_must_upgrade_and_v2_capabilities_must_be_reread(self):
         doc = self.doc(old=True)
-        doc["active_engine"]["sha256"] = caps._V1_SHA256
+        doc["active_engine"]["sha256"] = ("1" * 64)
         self.connection.write_text(json.dumps(doc), encoding="utf-8")
         old = _Bridge.from_binding(self.binding, work_dir=self.root)
         old.pin(sha256(b"project").hexdigest())
@@ -125,7 +128,7 @@ class DeleteCapabilityTests(TestCase):
         self.work.mkdir()
         intermediate = caps._path(self.work, original._connection_sha.hex())
         doc = self.doc()
-        doc["active_engine"]["sha256"] = caps._V1_SHA256
+        doc["active_engine"]["sha256"] = ("1" * 64)
         intermediate.write_bytes(json.dumps(doc).encode())
         self.assertEqual(caps.switched_connection(self.connection, self.work), intermediate)
         fresh = caps.ensure_delete_capability(original, self.work)
@@ -167,6 +170,15 @@ class DeleteCapabilityTests(TestCase):
         caps.reconcile_pin(handle.binding, row, self.work)
         self.assertEqual(row["context"]["source_pin"]["connection"], digest)
 
+    def test_different_engine_digest_can_negotiate_identical_capability(self):
+        doc = self.doc()
+        doc["active_engine"]["sha256"] = "7" * 64
+        self.connection.write_text(json.dumps(doc), encoding="utf-8")
+        bridge = _Bridge.from_binding(self.binding, work_dir=self.root)
+        bridge.pin(sha256(b"project").hexdigest())
+        self.assertTrue(caps.is_verified_v2(caps.ensure_delete_capability(bridge, self.work)))
+        self.prepare.assert_not_called()
+
     def test_capabilities_fail_closed(self):
         for problem in ("write", "feature", "wrong path", "scope", "not registered", "unexpected action", "changed"):
             self.failure = problem
@@ -192,78 +204,55 @@ class DeleteCapabilityTests(TestCase):
         self.prepare.assert_called_once()
 
     def test_v1_receipt_cannot_satisfy_a_v2_handoff(self):
-        self.prepare.return_value["active_engine"]["sha256"] = caps._V1_SHA256
+        self.prepare.return_value["active_engine"]["sha256"] = ("1" * 64)
         with self.assertRaisesRegex(RuntimeError, "禁止重放"):
             caps.ensure_delete_capability(self.pin(True), self.work)
         self.assertFalse(caps._CAPS)
-        self.assertEqual(self.ops, [False])
+        self.assertEqual(self.ops, [False, False])  # Both the previous and replacement session were queried.
         self.prepare.assert_called_once()
 
 
 class InstalledContract(TestCase):
-    def test_dual_pointer_source_and_dll_must_all_match(self):
+    def test_selected_pointer_source_and_dll_must_match_without_peer_installations(self):
         home = Path(self.enterContext(TemporaryDirectory())).resolve()
-        codex = home / ".codex/skills/mcgs-engineering"
-        gemini = home / ".gemini/config/skills/mcgs-engineering"
-        bundle = home / caps._RELEASE
+        selected, other, bundle = home / "选择目录", home / "other", home / "next"
         folder = bundle / "engine/business/stu"
-        for path in (codex / "scripts", gemini, folder):
+        for path in (selected / "scripts", other, folder):
             path.mkdir(parents=True)
-        script = codex / "scripts/turnkey.py"
+        script = selected / "scripts/turnkey.py"
         script.write_bytes(b"# fixture only")
-        blob = b"fixture DLL"
         dll = folder / "McgsStuBusinessEngine.dll"
-        dll.write_bytes(blob)
-        inputs = [("test.cs", "b" * 64)]
+        dll.write_bytes(b"fixture DLL")
+        engine_sha = sha256(dll.read_bytes()).hexdigest()
+        source = selected / "test.cs"
+        source.write_bytes(b"// example")
+        inputs = [("test.cs", sha256(source.read_bytes()).hexdigest())]
         source_sha = sha256(json.dumps(inputs, separators=(",", ":")).encode()).hexdigest()
-        self.enterContext(patch.object(Path, "home", return_value=home))
-        self.enterContext(patch.object(caps, "_skill_root", return_value=codex))
-        self.enterContext(patch.object(caps, "ENGINE_SHA256", sha256(blob).hexdigest()))
-        self.enterContext(patch.object(caps, "_SOURCE", source_sha))
-        metadata = dict(schema=1, release=caps._RELEASE, bundle_root=str(bundle),
-                        stu_engine_sha256=caps.ENGINE_SHA256, stu_engine_source_sha256=source_sha)
-        (bundle / "bundle.json").write_bytes(json.dumps({"release":caps._RELEASE}).encode())
+        self.enterContext(patch.object(caps, "_skill_root", return_value=selected))
+        metadata = dict(schema=1, release="next", bundle_root=str(bundle),
+                        stu_engine_sha256=engine_sha, stu_engine_source_sha256=source_sha)
+        (bundle / "bundle.json").write_bytes(json.dumps({"release": "next"}).encode())
         manifest = folder / "stu-engine-manifest.json"
-        manifest.write_bytes(json.dumps(dict(family="stu", file=dll.name, sha256=caps.ENGINE_SHA256,
+        manifest.write_bytes(json.dumps(dict(family="stu", file=dll.name, sha256=engine_sha,
             sources=[dict(file=f, sha256=h) for f,h in inputs])).encode())
-        (codex / "turnkey-location.json").write_bytes(json.dumps(metadata).encode())
-        peer = gemini / "turnkey-location.json"
-        with self.assertRaisesRegex(ValueError, "删除包"):
-            caps._release()
-        peer.write_bytes(json.dumps(dict(metadata, stu_engine_sha256=caps._V1_SHA256)).encode())
-        with self.assertRaisesRegex(ValueError, "删除包"):
-            caps._release()
-        peer.write_bytes(json.dumps(metadata).encode())
+        pointer = selected / "turnkey-location.json"
+        pointer.write_bytes(json.dumps(metadata).encode())
         self.assertEqual(caps._release(), (script, bundle))
-        # A standalone checkout still needs the full set of verified digests.
-        standalone = home / "checkout"
-        (standalone / "scripts").mkdir(parents=True)
-        local_script = standalone / "scripts/turnkey.py"
-        local_script.write_bytes(script.read_bytes())
-        (standalone / "turnkey-location.json").write_bytes(peer.read_bytes())
-        with patch.object(caps, "_skill_root", return_value=standalone):
-            peer.write_bytes(json.dumps(dict(metadata, stu_engine_sha256=caps._V1_SHA256)).encode())
-            with self.assertRaisesRegex(ValueError, "删除包"):
-                caps._release()
-            peer.write_bytes(json.dumps(metadata).encode())
-            with patch.object(Path, "home", return_value=home / "empty"):
-                self.assertEqual(caps._release(), (local_script, bundle))
-                dll.write_bytes(b"modified")
+        (other / "turnkey-location.json").write_bytes(b"unrelated")
+        self.assertEqual(caps._release(), (script, bundle))
+        for part in (dll, source, manifest, pointer):
+            data = part.read_bytes()
+            with self.subTest(part=part.name):
+                part.write_bytes(b"corrupt")
                 with self.assertRaisesRegex(ValueError, "删除包"):
                     caps._release()
-                dll.write_bytes(blob)
-        dll.write_bytes(b"modified")
-        with self.assertRaisesRegex(ValueError, "删除包"):
-            caps._release()
-        dll.write_bytes(blob)
-        manifest.write_bytes(manifest.read_bytes().replace(b"test.cs", b"changed.cs"))
-        with self.assertRaisesRegex(ValueError, "删除包"):
-            caps._release()
+                part.write_bytes(data)
+                self.assertEqual(caps._release(), (script, bundle))
 
     def test_reject_wrong_stu_pointer(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         (root / "turnkey-location.json").write_text(json.dumps(
-            dict(bundle_root=str(root), stu_engine_sha256="c"*64, stu_engine_source_sha256=caps._SOURCE)))
+            dict(bundle_root=str(root), stu_engine_sha256="c"*64, stu_engine_source_sha256="b" * 64)))
         with patch.object(caps, "_skill_root", return_value=root), patch.object(Path, "home", return_value=root):
             with self.assertRaisesRegex(ValueError, "删除包"):
                 caps._release()

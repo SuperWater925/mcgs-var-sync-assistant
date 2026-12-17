@@ -12,80 +12,75 @@ from .watcher import ProjectWatcher
 
 
 _EXTENSIONS = {".fasln", ".inoapp"}
-_MAX_ENTRIES = 4096
-_MAX_DEVICES = 128
-_MAX_TARGETS = 512
+_EXPORTS = {".json", ".xml"}
 
 
 def _ordered(paths: Iterable[str | Path]) -> tuple[Path, ...]:
     unique = set()
     for value in paths:
         path = Path(value)
-        if path.suffix.casefold() not in _EXTENSIONS:
+        if path.suffix.casefold() not in _EXTENSIONS | _EXPORTS:
             raise ValueError(f"Unsupported iFA watch target: {path}")
         unique.add(path)
-        if len(unique) > _MAX_TARGETS:
-            raise OSError("Too many iFA files to monitor; specify explicit targets")
     return tuple(sorted(unique, key=lambda path: (str(path).casefold(), str(path))))
 
 
-def _discover(project: Path) -> tuple[Path, ...]:
-    """Inspect only the solution root, PLC/ and its immediate device directories."""
-    suffix = project.suffix.casefold()
-    root = project.parent if suffix in _EXTENSIONS else project
-    paths = {project} if suffix in _EXTENSIONS else set()
-    remaining = _MAX_ENTRIES
+def discover_ifa_files(directory: Path, *, max_entries=None, recursive=True):
+    """Scan a selected project tree once, following internal links without loops.
 
-    def entries(directory: Path):
-        nonlocal remaining
+    The root itself may be a share, a junction or a cloud directory. Never
+    follow a path out of that root on the strength of a discovered entry.
+    """
+    limit = int(max_entries if max_entries is not None else
+                os.environ.get("MCGS_IFA_SCAN_ENTRIES", 250_000))
+    if limit <= 0:
+        raise ValueError("汇川目录扫描条目上限必须为正整数")
+    root = directory.resolve()
+    visited = set()
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
         try:
-            listing = os.scandir(directory)
+            listing = os.scandir(current)
         except (FileNotFoundError, NotADirectoryError):
-            return
+            continue
         with listing:
             for entry in listing:
-                remaining -= 1
-                if remaining < 0:
-                    raise OSError("iFA discovery limit exceeded; specify explicit targets")
-                if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                limit -= 1
+                if limit < 0:
+                    raise OSError("汇川目录过大，请指定子目录或调高 MCGS_IFA_SCAN_ENTRIES")
+                try:
+                    is_dir = recursive and entry.is_dir()
+                    if not is_dir and Path(entry.name).suffix.casefold() not in _EXTENSIONS:
+                        continue
+                    if not is_dir and not entry.is_file():
+                        continue
+                    path = Path(entry.path).resolve(strict=True)
+                except (FileNotFoundError, NotADirectoryError, RuntimeError):
                     continue
-                yield entry
+                if not path.is_relative_to(root):
+                    continue
+                if is_dir:
+                    pending.append(path)
+                elif path.suffix.casefold() in _EXTENSIONS:
+                    yield path
 
-    def files(directory: Path, extensions: set[str]) -> None:
-        for entry in entries(directory):
-            if Path(entry.name).suffix.casefold() in extensions and entry.is_file(follow_symlinks=False):
-                paths.add(Path(entry.path))
 
-    if suffix == ".inoapp":
-        # A rebuild changes the hash embedded in the file name. Stay within
-        # the supplied device's directory, even for multi-device solutions.
-        if root.parent.name.casefold() == "plc":
-            files(root, {".inoapp"})
-            files(root.parent.parent, {".fasln"})
-        elif root.name.casefold() == "plc":
-            files(root, {".inoapp"})
-            files(root.parent, {".fasln"})
-        else:
-            files(root, _EXTENSIONS)
+def _discover(project: Path, max_entries=None) -> tuple[Path, ...]:
+    suffix = project.suffix.casefold()
+    if suffix in _EXPORTS and not project.is_dir():
+        return (project,)
+    if suffix in _EXTENSIONS and not project.is_dir():
+        paths = {project}
+        for path in discover_ifa_files(project.parent, max_entries=max_entries,
+                                       recursive=suffix == ".fasln"):
+            if path.suffix.casefold() == ".inoapp":
+                paths.add(path)
         return _ordered(paths)
-
-    devices = []
-    for entry in entries(root):
-        name = entry.name.casefold()
-        if name == "plc" and entry.is_dir(follow_symlinks=False):
-            for child in entries(Path(entry.path)):
-                if child.is_dir(follow_symlinks=False):
-                    devices.append(Path(child.path))
-                    if len(devices) > _MAX_DEVICES:
-                        raise OSError("Too many iFA devices; specify explicit targets")
-                elif child.name.casefold().endswith(".inoapp") and child.is_file(follow_symlinks=False):
-                    paths.add(Path(child.path))
-        elif (name.endswith(".inoapp") or (suffix != ".fasln" and name.endswith(".fasln"))):
-            if entry.is_file(follow_symlinks=False):
-                paths.add(Path(entry.path))
-    for device in devices:
-        files(device, {".inoapp"})
-    return _ordered(paths)
+    return _ordered(discover_ifa_files(project, max_entries=max_entries))
 
 
 class IfaProjectWatcher(ProjectWatcher):
@@ -110,6 +105,7 @@ class IfaProjectWatcher(ProjectWatcher):
         probe_interval: float = 2.0,
         discovery_interval: float = 5.0,
         targets: Iterable[str | Path] | None = None,
+        max_entries: int | None = None,
     ):
         super().__init__(project_path, callback, debounce_seconds=debounce_seconds,
                          poll_interval=poll_interval, on_error=on_error)
@@ -118,8 +114,13 @@ class IfaProjectWatcher(ProjectWatcher):
                 raise ValueError("iFA intervals must be finite and nonnegative")
         if openapi_probe is not None and not callable(openapi_probe):
             raise TypeError("openapi_probe must be callable")
+        # A live-only binding has no disk source. Path("") would watch the
+        # entire working directory, including unrelated projects.
+        if not project_path and targets is None:
+            targets = ()
         self.project = Path(project_path)
-        self.targets = _discover(self.project) if targets is None else _ordered(targets)
+        self.max_entries = max_entries
+        self.targets = _discover(self.project, max_entries) if targets is None else _ordered(targets)
         self.discovery_interval = discovery_interval
         self._next_discovery = monotonic() + discovery_interval if targets is None else math.inf
         self.openapi_probe = openapi_probe
@@ -148,7 +149,7 @@ class IfaProjectWatcher(ProjectWatcher):
         now = monotonic()
         if now >= self._next_discovery:
             self._next_discovery = now + self.discovery_interval
-            self.targets = _discover(self.project)
+            self.targets = _discover(self.project, self.max_entries)
         disk = super()._sample()
         if self.openapi_probe is not None and now >= self._next_probe:
             self._next_probe = now + self.probe_interval

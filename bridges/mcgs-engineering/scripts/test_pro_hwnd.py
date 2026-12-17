@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
@@ -114,6 +115,7 @@ class FakeWindows:
 
 class HwndTests(unittest.TestCase):
     def setUp(self):
+        self.work = WORK or Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.api = FakeWindows()
         self.project = r'D:\Example\Fixture.mcp'
         self.actual_project = self.project
@@ -302,7 +304,7 @@ class HwndTests(unittest.TestCase):
         self.assertTrue(any(call[1] == native.WM_MDIGETACTIVE for call in self.api.calls[command_index + 1:mouse_index]))
 
     def test_run_cli_binds_connection_before_submitting_project_identity(self):
-        base = WORK / uuid.uuid4().hex
+        base = self.work / uuid.uuid4().hex
         plan, receipt = base.with_suffix('.plan.json'), base.with_suffix('.receipt.json')
         plan.write_text(json.dumps({'schema': native.SCHEMA, 'expected_project': self.project,
                                     'steps': [{'op': 'menu_command', 'path': ['Edit', 'Copy']}]}),
@@ -338,7 +340,7 @@ class HwndTests(unittest.TestCase):
                                               'expected_project': self.project}, 3.0))
 
     def test_existing_receipt_returns_result_without_replaying(self):
-        path = WORK / (uuid.uuid4().hex + '.json')
+        path = self.work / (uuid.uuid4().hex + '.json')
         plan = {'schema': native.SCHEMA, 'expected_project': self.project, 'steps': [{'op': 'menu_command', 'path': ['Edit', 'Copy']}]}
         pro_hwnd.run_plan(self.backend, plan, path)
         before = list(self.api.calls)

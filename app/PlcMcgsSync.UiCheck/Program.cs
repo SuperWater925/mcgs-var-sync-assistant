@@ -43,10 +43,11 @@ internal static class Program
         int frozen = (int?)grid.Attribute("FrozenColumnCount") ?? 0;
         bool grouped = grid.Descendants().Any(x => x.Name.LocalName is "DataGrid.GroupStyle" or "GroupStyle");
         Require(frozen == 0 || !grouped, $"{name} 禁止在分组表格上冻结列");
-        // Leave 112 DIPs for the window frame, margins and both possible vertical scroll bars.
         double minimum = Columns(grid).Sum(column => (double?)column.Attribute("MinWidth")
             ?? (double?)column.Attribute("Width") ?? throw new InvalidOperationException("缺少列宽约束"));
-        Require(minimum <= 960 - 112, $"{name} 列宽之和 {minimum} 超过最小窗口可用宽度");
+        Require(minimum > 0 && Columns(grid).Where(c => c.Name.LocalName == "DataGridTemplateColumn"
+                && c.Attribute("Header") != null).All(c => !string.IsNullOrEmpty((string?)c.Attribute("SortMemberPath"))),
+            $"{name} 列须有可用宽度和排序字段");
         Console.WriteLine($"PASS  {name}  |  {Columns(grid).Length} columns  |  {minimum} DIP minimum");
     }
 
@@ -57,10 +58,11 @@ internal static class Program
         Require(((int?)grid.Attribute("FrozenColumnCount") ?? 0) == 0 &&
             (string?)grid.Attribute("EnableColumnVirtualization") == "False" &&
             (string?)grid.Attribute("CanUserReorderColumns") == "False" &&
-            (string?)grid.Attribute("CanUserResizeColumns") == "False" &&
+            (string?)grid.Attribute("CanUserResizeColumns") == "True" &&
+            (string?)grid.Attribute("CanUserSortColumns") == "True" &&
             (string?)grid.Attribute("HeadersVisibility") == "Column" &&
-            (string?)grid.Attribute("ScrollViewer.HorizontalScrollBarVisibility") == "Disabled",
-            "固定审核列顺序并始终呈现选择列");
+            (string?)grid.Attribute("ScrollViewer.HorizontalScrollBarVisibility") == "Auto",
+            "支持调整列宽、排序及横向滚动");
         var columns = Columns(grid);
         Require(columns.Length == 6 && (double?)columns[0].Attribute("Width") == 52 &&
             (double?)columns[1].Attribute("Width") == 116 && columns.Skip(1).Select(x => (string?)x.Attribute("Header"))
@@ -117,6 +119,9 @@ internal static class Program
         }
         Require(main.Descendants().Where(x => x.Name.LocalName == "TabItem").Select(x => (string?)x.Attribute("Header"))
             .SequenceEqual(["同步工程", "变量对比", "同步记录与恢复"]), "主窗口导航");
+        CheckButton(main, "ImportNames", "导入名称表", "ImportNamesClicked");
+        CheckButton(main, "ExportNames", "导出名称表", "ExportNamesClicked");
+        Require(Named(main, "ForceRestore").Name.LocalName == "CheckBox", "允许用户明确选择强制恢复");
         CheckButton(main, "Add", "＋ 添加工程", "EditProject");
         CheckButton(main, "Edit", "修改设置", "EditProject");
         CheckButton(main, "Reconnect", "重新连接", "StartOrReconnect");
@@ -235,9 +240,10 @@ internal static class Program
         string operations = Source("MainWindow.Operations.cs");
         Require(Regex.IsMatch(operations, @"\bnew\s+BindingWindow\s*\([^;]*\)\s*\{[^{}]*\bOwner\s*=\s*this\b"),
             "工程设置窗口应指定主窗口为所属窗口");
-        Require(Regex.Matches(operations, @"\b_prompts\.Confirm\s*\(\s*this\s*,").Count == 2 &&
+        Require(Regex.Matches(operations, @"\b_prompts\.Confirm\s*\(\s*this\s*,").Count ==
+            Regex.Matches(operations, @"\b_prompts\.Confirm\s*\(").Count &&
             Regex.IsMatch(Source("DesktopPrompts.cs"), @"\bMessageBox\.Show\s*\(\s*owner\s*,"),
-            "移除和恢复的确认框应使用主窗口作为所属窗口");
+            "移除、名称表导入和恢复的确认框应使用主窗口作为所属窗口");
         foreach (var (file, count, owner) in new[] { ("BindingWindow.xaml.cs", 2, "this"),
                      ("DiffPanel.xaml.cs", 1, @"Window\.GetWindow\s*\(\s*this\s*\)") })
         {
@@ -284,11 +290,11 @@ internal static class Program
                 string call = token.Groups["call"].Value;
                 Require(file == "MainWindow.Operations.cs", $"{file} · {method} 不应调用 {call}");
                 if (call == "Confirm") confirmations.Add(method);
-                else Require(call == "ShowDialog" && method == "EditProject", $"{method} 不应调用 {call}");
+                else Require(call == "ShowDialog" && method is "EditProject" or "ImportNamesClicked" or "ExportNamesClicked", $"{method} 不应调用 {call}");
             }
         }
-        Require(confirmations.Order(StringComparer.Ordinal).SequenceEqual(["RemoveProject", "Rollback"]),
-            "仅移除绑定和回滚保留二次确认");
+        Require(confirmations.Order(StringComparer.Ordinal).SequenceEqual(["ImportNamesClicked", "RemoveProject", "Rollback"]),
+            "移除、导入名称和恢复前确认");
     }
 
     public static int Main(string[] args)
@@ -298,6 +304,15 @@ internal static class Program
         var editor = Markup("BindingWindow");
         var panel = Markup("DiffPanel");
         CheckWording(main, editor, panel);
+        CheckButton(editor, "IfaToolButton", "选择工具", "BrowseIfaTool");
+        Require(Named(editor, "HmiDevice").Name.LocalName == "TextBox" &&
+            (bool?)Named(editor, "HmiDevice").Attribute("IsReadOnly") != true, "可手动填写设备名称");
+        Require((bool?)Named(editor, "Vendor").Attribute("IsEditable") == true &&
+            Named(Markup("App"), "PART_EditableTextBox").Name.LocalName == "TextBox" &&
+            Named(editor, "IfaTool").Name.LocalName == "TextBox", "厂商自由输入和 iFA 工具路径");
+        Require(new[] { "VerticalScrollBarVisibility", "HorizontalScrollBarVisibility" }.All(property =>
+            (string?)Named(main, "WindowViewport").Attribute(property) == "Auto"), "小窗口双向滚动");
+        Require(!Source("MainWindow.xaml.cs").Contains("Workspace.IsEnabled"), "等待服务时仍可查看对比与历史");
         CheckLocalService();
         CheckButton(main, "ReviewNotice", "查看待处理项", "OpenPending");
         CheckSystemNotifications(main);

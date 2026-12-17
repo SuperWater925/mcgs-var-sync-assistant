@@ -87,7 +87,7 @@ class SavedPayload(unittest.TestCase):
         project, connection, cache = root / "测试.MCS", root / "local.json", root / "test.aglink"
         connection.write_bytes(b"{}")
         cache.write_bytes(b"offline")
-        active = BindingConfig(hmi_mode="online_stu", hmi_project_path=str(project), plc_cpu="G2_PLC_1",
+        active = BindingConfig(hmi_device="设备0", hmi_mode="online_stu", hmi_project_path=str(project), plc_cpu="G2_PLC_1",
             hmi_options={"connection":str(connection), "aglink_cache":str(cache)})
         for case, message in (("ready", ""), ("session", "连接"), ("record", "变量已改变"),
                               ("missing", "无法确认"), ("partial", "分页"), ("changed", "工程"),
@@ -159,7 +159,7 @@ class SavedPayload(unittest.TestCase):
         connection.write_bytes(b"{}")
         cache.write_bytes(b"detached")
         sha = real._sha(project)
-        active = BindingConfig(binding_id=plan.binding_id, name="回放测试", hmi_mode="online_stu",
+        active = BindingConfig(hmi_device="设备0", binding_id=plan.binding_id, name="回放测试", hmi_mode="online_stu",
             hmi_project_path=str(project), plc_project_path=str(root / "unused.ap21"), plc_cpu="G2_PLC_1",
             hmi_options={"connection":str(connection), "aglink_cache":str(cache)})
         config = replace(active, hmi_mode="auto")

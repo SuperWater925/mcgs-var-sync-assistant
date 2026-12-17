@@ -48,7 +48,18 @@ def under_reference_path(linker, roots):
     return False
 
 
-def _targets(variables, channels, device, inventory, channel_indices):
+def device_edge(source, device):
+    """Match complete linker segments, allowing localized prefixes and nested parents."""
+    if not _label(source) or not _label(device):
+        return False
+    path = source.casefold().split(".")
+    target = device.casefold().replace("/", ".").split(".")
+    return (len(path) > len(target) and path[-len(target):] == target and all(path)
+            and not any(s in {"用户窗口", "画面", "运行策略", "策略", "userwindow", "screen", "strategy"}
+                        for s in path[:-len(target)]))
+
+
+def _targets(variables, channels, device, inventory, channel_indices, *, retained=(), vectors=None):
     _require(_label(device) and variables, "缺少 Stu 设备或待删除变量")
     names, kinds, by_id = set(), {}, {}
     for entry in variables:
@@ -67,8 +78,7 @@ def _targets(variables, channels, device, inventory, channel_indices):
     paths, folded, positions = {}, set(), {}
     for row in channels:
         path, name, ident, kind, direction = row
-        _require(_label(path) and not path.endswith(("通讯状态", "通信状态"))
-                 and path.casefold() not in folded, "受保护或重复的设备通道禁止删除")
+        _require(_label(path) and path.casefold() not in folded, "受保护或重复的设备通道禁止删除")
         _require(_index(ident) and by_id.get(ident) == name and _scalar(kind)
                  and kinds.setdefault(ident, kind) == kind and type(direction) is int and direction in (0, 1, 2),
                  "待删除通道与实时库变量绑定不符")
@@ -80,20 +90,24 @@ def _targets(variables, channels, device, inventory, channel_indices):
     if inventory is not None:
         for pos, row in enumerate(inventory[0]):
             path, name, ident, *_ = row
+            if ident in retained and path not in paths:
+                continue
             if ident in by_id or name.casefold() in names:
                 _require(path not in positions and paths.get(path) == row, "待删除通道清单与设备前像不符")
-                positions[path] = pos
+                positions[path] = pos if vectors is None else vectors.get(path)
+                _require(_index(positions[path]), "待操作通道缺少真实向量位置")
         _require(positions.keys() == paths.keys(), "待删除通道与设备前像不符")
+        deleting = {name.casefold() for ident, name in by_id.items() if ident not in retained}
         for peer, _, rows in inventory[2]:
             for row in rows or ():
-                _require((row.get("var_name") or "").casefold() not in names,
+                _require((row.get("var_name") or "").casefold() not in deleting,
                          f"变量仍被其他设备 {peer} 的通道绑定，禁止在线删除")
     return by_id, kinds, paths, positions
 
 
-def validate_targets(variables, channels, device, *, inventory=None, channel_indices=None):
+def validate_targets(variables, channels, device, *, inventory=None, channel_indices=None, retained=()):
     """Reject stale, protected and incomplete targets before sending any mutation."""
-    _targets(variables, channels, device, inventory, channel_indices)
+    _targets(variables, channels, device, inventory, channel_indices, retained=retained)
 
 
 _TRUE = ("ok", "write_attempted", "native_action_executed", "survivor_ids_verified",
@@ -102,9 +116,9 @@ _FALSE = ("read_only", "automatic_retry", "native_result_may_be_partial", "saved
           "project_closed", "project_reopened")
 
 
-def validate_delete(receipt, variables, channels, device, *, inventory=None, channel_indices=None):
+def validate_delete(receipt, variables, channels, device, *, inventory=None, channel_indices=None, vectors=None):
     """Require the precise preselected removals; order does not matter to the native driver."""
-    by_id, kinds, paths, positions = _targets(variables, channels, device, inventory, channel_indices)
+    by_id, kinds, paths, positions = _targets(variables, channels, device, inventory, channel_indices, vectors=vectors)
     r = receipt
     _require(isinstance(r, dict) and r.get("op") == "data-delete-batch"
              and r.get("status") == "deleted_unsaved" and r.get("operation_phase") == "complete"
@@ -123,12 +137,12 @@ def validate_delete(receipt, variables, channels, device, *, inventory=None, cha
     # the confirmed bindings are compatible with force_referenced=False.
     incoming = r.get("registered_incoming_edges")
     _require(isinstance(incoming, list), "Stu 在线删除未返回原生引用清单，禁止重放")
-    bound = {"mcgs.数据对象." + c[1].casefold() for c in channels}
+    bound = {c[1].casefold() for c in channels}
     for edge in incoming:
-        _require(isinstance(edge, dict) and _label(edge.get("source"))
-                 and edge["source"].casefold().startswith("mcgs.设备窗口.")
-                 and edge["source"].casefold().endswith("." + device.casefold())
-                 and under_reference_path(edge.get("target"), bound),
+        target = edge.get("target") if isinstance(edge, dict) else None
+        _require(_label(target) and device_edge(edge.get("source"), device)
+                 and any(under_reference_path(suffix, bound) for suffix in
+                         (target, target.partition(".")[2], target.split(".", 2)[-1])),
                  "Stu 在线删除回执发现未授权的引用来源，禁止重放")
     before, view, after = (r.get(k) for k in
                            ("data_vector_count_before", "data_view_vector_count_before", "total_data_count_after"))

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from engine.adapters.hmi import mcgs_pro_bridge as pro
@@ -63,7 +64,7 @@ class OfflineMcpAcceptance(unittest.TestCase):
         project = work / "source_zero_ch.MCP"
         sidecar = project.with_name(project.name + ".bak")
         shutil.copyfile(project, sidecar)
-        binding = ProBindingConfig(hmi_project_path=str(project), hmi_mode="offline_mcp",
+        binding = ProBindingConfig(hmi_device="设备0", hmi_project_path=str(project), hmi_mode="offline_mcp",
                                    plc_project_path=_json(_MANIFEST)["project"]["path"], plc_cpu="G2_PLC_1",
                                    s7plus_direction_policy="tia",
                                    hmi_options=dict(tia_tags_manifest=str(_MANIFEST), cache_receipt=str(_CACHE_RECEIPT)))
@@ -148,7 +149,8 @@ class ProCase(unittest.TestCase):
         self.target = self.work / "copy.MCP"
         self.target.write_bytes(b"isolated MCP preimage")
         self.sha = pro._sha(self.target)
-        self.binding = ProBindingConfig(hmi_project_path=str(self.target), plc_cpu="G2_PLC_1")
+        self.binding = ProBindingConfig(hmi_device="设备0", hmi_project_path=str(self.target), plc_cpu="G2_PLC_1",
+                                        hmi_options={"root_aliases": {"G2_PLC_1": "PLC"}})
         self.adapter = McgsProAdapter(self.work)
         self.tag = CanonicalTagIR(canonical_key="tia::Q13_7", symbolic_path="Q13_7", mcgs_kind=1,
                                   container_kind="plc_tag_table", container_name="默认变量表",
@@ -185,7 +187,7 @@ class ProAdapterTests(ProCase):
 
     def test_modes_are_explicit_and_roundtrip(self):
         self.assertEqual(ProBindingConfig.from_json(self.offline.to_json()), self.offline)
-        for invalid in [dict(hmi_platform="mcgs_stu"), dict(hmi_mode="offline_mcs"), dict(hmi_mode="online_stu"),
+        for invalid in [dict(hmi_platform="mcgs_stu"),
                         dict(hmi_mode="online_pro", plc_platform="inovance"), dict(sync_policy="invalid"),
                         dict(hmi_options=[])]:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -307,7 +309,7 @@ class ProAdapterTests(ProCase):
         channel = dict(symbolic_path="Q13_7", hmi_channel_path=self.native,
                        hmi_var_name=self.alias, hmi_var_id=29, mcgs_kind=1, references=None)
         backup = self.backup()
-        for broken in [dict(proofs={}), dict(non_target_changed_bytes=1), dict(changes=[]), dict(table_count=11),
+        for broken in [dict(proofs={}), dict(non_target_changed_bytes=1), dict(changes=[]), dict(table_count=1),
                        dict(independent_readback=False), dict(project_family="Stu"), dict(allocations=[]),
                        dict(supported_archives_roundtrip=False), dict(source_sha256="other")]:
             receipt = dict(info, **broken)
@@ -318,6 +320,42 @@ class ProAdapterTests(ProCase):
                     self.adapter.execute(self.offline, [self.item], dry_run=False, backup=backup, **self.args)
                 finally:
                     publication.assert_not_called()
+
+    def test_shared_alias_matches_distinct_symbols_without_guessing_path(self):
+        items, channels, allocations = [], [], []
+        for symbol in ("Flow", "Speed"):
+            key, path = "tia::" + symbol, "Cell.Tags.Table." + symbol
+            tag = replace(self.tag, canonical_key=key, symbolic_path=symbol)
+            items.append(replace(self.item, new_tag=tag, canonical_key=key, symbolic_path=symbol,
+                                 alias_locked=True, native_channel_path="", hmi_var_name="Shared"))
+            channels.append(HmiChannelSnapshot(canonical_key=key, hmi_channel_path=path, hmi_var_name="Shared",
+                                               hmi_var_id=2, mcgs_kind=1, comment="keep"))
+            allocations.append(dict(path=path, symbol=symbol, hmi_name="Shared", kind=1, objdata_id=2,
+                                    preserved_comment="keep"))
+        allocations.reverse()
+        self.assertEqual(pro._upserts(items, [], allocations, True), [])
+        result = pro._upserts(items, channels, allocations, False)
+        self.assertEqual([r.hmi_channel_path for r in result], [ch.hmi_channel_path for ch in channels])
+        self.assertEqual([r.comment for r in result], ["keep", "keep"])
+        with self.assertRaises(ValueError):
+            pro._upserts(items, [], [allocations[0], dict(allocations[1], symbol="Speed")], True)
+
+    def test_only_the_selected_plc_gets_canonical_symbols(self):
+        paths = ["Cell.Tags.T.Speed", "Cell.2.Tags.T.Speed"]
+        rows = [dict(hmi_channel_path=path, symbolic_path=path, hmi_var_name="Shared",
+                     hmi_var_id=2, mcgs_kind=1) for path in paths]
+        bridge = SimpleNamespace(cpu="Line/CPU-02", root_aliases={"CPU-02": "Cell.2", "CPU-03": "Cell"},
+                                 _empty_root_aliases=None, catalog=lambda: (rows, {}, dict.fromkeys(paths)))
+        with patch.object(pro, "_worker_map", return_value={paths[1]: "Speed"}) as mapping:
+            result, _, _ = pro._catalog(bridge, {"tags": []})
+        self.assertEqual(mapping.call_args.args[0], [paths[1]])
+        self.assertEqual([r.symbolic_path for r in result], [paths[0], "Speed"])
+
+    def test_device_match_by_path_and_versioned_ui(self):
+        target = {"path": ["Bus", "-Cell"], "uid": "S7Plus.V2.ui"}
+        self.assertTrue(pro._target_ok(target, ""))
+        self.assertTrue(pro._target_ok(target, "bus/-cell"))
+        self.assertFalse(pro._target_ok(target, "other/-cell"))
 
     def test_id_and_binding_readback_gate(self):
         ch = HmiChannelSnapshot(canonical_key="tia::Q13_7", hmi_channel_path=self.native, hmi_var_name=self.alias,
@@ -341,7 +379,7 @@ class ProOnlineTests(ProCase):
         self.pin = pro._sha(self.scope)
         self.identity = dict(path=["设备0"], uid=str(self.work / "Siemens_S7plus_1200_1500_Tag.ui"))
         self.online = replace(self.binding, hmi_mode="online_pro",
-                              hmi_options=dict(scope_config=str(self.scope), scope_sha256=self.pin,
+                              hmi_options=dict(root_aliases={"G2_PLC_1": "PLC"}, scope_config=str(self.scope), scope_sha256=self.pin,
                                                aglink_cache=str(self.cache), evidence_dir=str(self.work),
                                                device_identity=self.identity))
         self.editor = dict(process_id=123, creation_filetime=456, native_thread_id=78,
@@ -370,7 +408,7 @@ class ProOnlineTests(ProCase):
                 channels[self.native] = dict(var_name=self.alias, var_id=29, var_type=1, vector_index=0,
                                              ch_index=0, scalar_index=10494, data_type=1, rw_dir=2)
                 variables[self.alias.casefold()] = dict(name=self.alias, native_id=29, native_type=1)
-            return dict(result, channels=channels, variables=variables, cpu="G2_PLC_1")
+            return dict(result, channels=channels, variables=variables, cpu="G2_PLC_1", root_alias=self.native.partition(".")[0])
         self.assertEqual(command, pro.ProBridge.SYNC)
         self.assertEqual(tags, [dict(tag=self.native, var_name=self.alias)])
         plan = dict(cache_sha256=pro._sha(self.cache), changed=True, selected_count=1,
@@ -461,7 +499,7 @@ for argv in json.load(sys.stdin):
     def test_mismatched_scope_project_editor_and_device(self):
         for change in (dict(scope_sha256="a" * 64), dict(prepare_empty_g2=True),
                        dict(prepare_empty_g2=str(self.work / "another.MCP")), dict(resume_report="bad"),
-                       dict(batch_size=True), dict(activate_candidate=True), dict(batch_size=4501)):
+                       dict(batch_size=True), dict(activate_candidate=True), dict(batch_size=1 << 31)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 pro.ProBridge(replace(self.online, hmi_options={**self.online.hmi_options, **change}))
         for change in (dict(scope_sha256="b" * 64), dict(project="another.MCP"),
@@ -592,7 +630,7 @@ for argv in json.load(sys.stdin):
         folder = 'G2_PLC_1.Tags."G2_PLC_1.产线".默认变量表.Q13_7'
         self.native = 'PLC.Tags."G2_PLC_1.产线".默认变量表.Q13_7'
         self.alias = native_name("mcgs_pro", "siemens_s7plus", self.online.hmi_device, self.native)
-        self.item, = build_plan([], [replace(self.tag, hmi_channel_path=folder)], [], binding=self.online).items
+        self.item, = build_plan([], [replace(self.tag, hmi_channel_path=self.native)], [], binding=self.online).items
         self.assertEqual((self.item.native_channel_path, self.item.hmi_var_name), (self.native, self.alias))
 
         def runner(command, **kwargs):
@@ -617,7 +655,7 @@ for argv in json.load(sys.stdin):
         self.native = "PLC.Tags.产线第01组.默认变量表.Q13_7"
         self.alias = native_name("mcgs_pro", "siemens_s7plus", self.online.hmi_device, self.native)
         self.assertEqual(len(self.alias.encode("utf-16-le")), 62)
-        item, = build_plan([], [replace(self.tag, hmi_channel_path=folder)], [], binding=self.online).items
+        item, = build_plan([], [replace(self.tag, hmi_channel_path=self.native)], [], binding=self.online).items
         self.assertEqual((item.native_channel_path, item.hmi_var_name), (self.native, self.alias))
 
         def runner(command, **kwargs):
@@ -632,21 +670,15 @@ for argv in json.load(sys.stdin):
         self.assertEqual(self.calls, [(pro.ProBridge.CATALOG, True), (pro.ProBridge.SYNC, True)])
         self.assertEqual(pro._sha(self.target), self.sha)
 
-    def test_unverified_pro_over_62_bytes_refuses_preview_and_commit_without_fallback(self):
-        path = "G2_PLC_1.Tags.产线第001组.默认变量表.Q13_7"
-        item, = build_plan([], [replace(self.tag, hmi_channel_path=path)], [], binding=self.online).items
-        self.assertEqual(item.hmi_var_name, "设备0_PLC_Tags_产线第001组_默认变量表_Q13_7")
-        self.assertEqual(len(item.hmi_var_name.encode("utf-16-le")), 64)
-        self.assertEqual(item.execution_tier, "auto_apply")
-        with patch.dict(os.environ, {"MCGS_ENGINEERING_ROOT": str(self.work)}), \
-                patch.object(pro, "_execute_offline") as offline, patch.object(pro, "_manifest") as manifest:
-            for dry_run in (True, False):
-                with self.subTest(dry_run=dry_run), self.assertRaisesRegex(ValueError, "62 字节.*offline_mcp"):
-                    pro.execute_online(self.online, [item], runner=self.run_mock, dry_run=dry_run,
-                                       backup=None if dry_run else self.backup(), **self.args)
+    def test_pro_long_names_negotiate_capabilities_before_import(self):
+        item = self.long_item(64)
+        with patch.object(pro, "_manifest", return_value=self.manifest), patch.object(pro, "_execute_offline") as offline:
+            for dry in (True, False):
+                with self.assertRaisesRegex(ValueError, "62 字节.*offline_mcp"):
+                    pro.execute_online(self.online, [item], runner=self.run_mock, dry_run=dry,
+                                       backup=None if dry else self.backup(), **self.args)
             offline.assert_not_called()
-            manifest.assert_not_called()
-        self.assertFalse(self.calls)
+        self.assertEqual(self.calls, [(pro.ProBridge.CATALOG, True)] * 2)
         self.assertFalse(self.saved)
         self.assertEqual(pro._sha(self.target), self.sha)
 
@@ -656,13 +688,14 @@ for argv in json.load(sys.stdin):
         self.alias = native_name("mcgs_pro", "siemens_s7plus", self.online.hmi_device, self.native)
         self.assertEqual(len(self.alias.encode("utf-16-le")), size)
         path = self.native.replace("PLC.", "G2_PLC_1.", 1)
-        item, = build_plan([], [replace(self.tag, hmi_channel_path=path)], [], binding=self.online).items
+        item, = build_plan([], [replace(self.tag, hmi_channel_path=self.native)], [], binding=self.online).items
         self.assertEqual((item.native_channel_path, item.hmi_var_name), (self.native, self.alias))
         return item
 
     def long_runner(self, command, **kwargs):
         report = self.run_mock(command, **kwargs)
         if command == pro.ProBridge.CATALOG:
+            report["stages"] = {"capabilities": {"features": ["pro-s7plus-name-512/v1"]}}
             report["available_paths"] = [self.native.replace("PLC.", "G2_PLC_1.", 1)]
         return report
 
@@ -672,13 +705,13 @@ for argv in json.load(sys.stdin):
         # the real Python codecs. No installed DLL or pointer is needed.
         self.enterContext(patch("engine.adapters.hmi.mcgs_stu_bridge._skill_root",
                                 return_value=Path(pointer["bundle_root"]).parent))
-        self.enterContext(patch.object(pro, "PRO_LONG_ENGINE", pointer["packaged_engine_sha256"]))
+        self.engine_digest = pointer["packaged_engine_sha256"]
         return Path(pointer["bundle_root"]) / "engine/business/McgsEngineering.Portable.dll"
 
     @requires_codecs
     def test_long_pro_preview_commit_and_readback_never_shorten_name(self):
         self.stage_long_bridge()
-        self.editor["engine_sha256"] = pro.PRO_LONG_ENGINE
+        self.editor["engine_sha256"] = self.engine_digest
         with patch.object(pro, "_manifest", return_value=self.manifest):
             for size in (64, 136, 270, 512):
                 with self.subTest(size=size):
@@ -701,7 +734,7 @@ for argv in json.load(sys.stdin):
         with patch.object(pro, "_manifest", return_value=self.manifest):
             for dry in (True, False):
                 with self.assertRaisesRegex(ValueError, "旧版 Pro.*62 字节.*offline_mcp"):
-                    pro.execute_online(self.online, [item], runner=self.long_runner, dry_run=dry,
+                    pro.execute_online(self.online, [item], runner=self.run_mock, dry_run=dry,
                                        backup=None if dry else self.backup(), **self.args)
         self.assertEqual(self.calls, [(pro.ProBridge.CATALOG, True)] * 2)
         self.assertFalse(self.saved)
@@ -709,7 +742,6 @@ for argv in json.load(sys.stdin):
         self.assertEqual(pro._sha(self.target), self.sha)
 
     def test_pro_514_bytes_refused_before_any_catalog(self):
-        self.editor["engine_sha256"] = pro.PRO_LONG_ENGINE
         item = self.long_item(514)
         with self.assertRaisesRegex(ValueError, "512.*offline_mcp"):
             pro.execute_online(self.online, [item], runner=self.long_runner, **self.args)
@@ -717,11 +749,11 @@ for argv in json.load(sys.stdin):
 
     def test_verified_scope_connection_and_active_engine_must_all_match(self):
         dll = self.stage_long_bridge()
-        self.editor["engine_sha256"] = pro.PRO_LONG_ENGINE
+        self.editor["engine_sha256"] = self.engine_digest
         self.long_item(64)
         self.scope.write_text(json.dumps(dict(runtime_root=str(self.work))), encoding="utf-8")
         self.pin = pro._sha(self.scope)
-        active = dict(assembly=str(dll), sha256=pro.PRO_LONG_ENGINE, engine_scope_sha256=self.pin,
+        active = dict(assembly=str(dll), sha256=self.engine_digest, engine_scope_sha256=self.pin,
                       bootstrap_scope_sha256=self.editor["bridge_bootstrap_scope_sha256"])
         runtime = self.work / "active-engine.json"
         connection = self.work / "connection.json"
@@ -752,7 +784,7 @@ for argv in json.load(sys.stdin):
     @unittest.skipUnless(_HAS_CLI, "需要桥接命令行解析源码")
     def test_cli_connection_pin_is_consumed_by_installed_pro_scope_parser(self):
         self.stage_long_bridge()
-        self.editor["engine_sha256"] = pro.PRO_LONG_ENGINE
+        self.editor["engine_sha256"] = self.engine_digest
         self.long_item(512)
         bridge = pro.ProBridge(self.online, runner=self.long_runner)
         bridge.catalog()

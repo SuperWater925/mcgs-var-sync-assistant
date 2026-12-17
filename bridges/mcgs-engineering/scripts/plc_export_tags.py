@@ -8,15 +8,15 @@
   自定义结构体（DUT）、数组（含常量表达式边界展开）、枚举/别名、以及功能块实例，
   生成：
     1. 昆仑通态 Inovance_EVOs_Ethernet_FreeTag 驱动原生可识别的标准 <Symbolconfiguration> XML
-       （默认：generated_plc.PLC_1.Application.xml）
+       （默认：generated_plc.<设备名>.<应用名>.xml）
     2. 标准化平铺标签清单 JSON（默认：plc_tags_manifest.json）
 
 支持三种只读数据源（严禁调用任何 save/close/import/delete/kill/compile 写操作）：
-  1. 实时 iFA OpenApi 模式（默认）：--addr http://localhost:9000
-     直接读取运行中 iFA 内存里的最新工程（未编译/未保存改动也能读到），并可自动只读关联
+  1. 实时 iFA OpenApi 模式：--addr http://localhost:9000
+     直接读取运行中 iFA 内存里的最新工程（未编译/未保存改动也能读到），并可通过 --inoapp 只读关联
      本地已编译 .inoapp 解析系统库功能块（如 SysHC_ModbusRtuSlaveDiagnose）与精确偏移。
   2. 离线 .inoapp 模式（无需打开 iFA）：--inoapp <xxx.inoapp> 或 --project <工程目录/.fasln>
-     纯 Python 直接反序列化 iFA 编译产物 .inoapp，100% 还原全部符号、库功能块与编译器偏移。
+     纯 Python 直接解析 .inoapp 编译产物，未识别的类型在导出警告中列出。
   3. 离线 PLCopenXML 模式（无需打开 iFA）：--plcopen <xxx.xml> [--inoapp <xxx.inoapp>]
 """
 
@@ -24,11 +24,11 @@ from __future__ import annotations
 
 import argparse
 import ast
-import glob
 import gzip
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -36,12 +36,19 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from xml.sax.saxutils import escape
+from urllib.parse import urlsplit
+from xml.sax.saxutils import escape as _xml_escape
+
+
+def escape(value: str) -> str:
+    return _xml_escape(str(value), {'"': "&quot;"})
+
+
 
 # 默认 iFA OpenApi gRPC 客户端路径（仅调用只读命令：devices / summary / GetPlcNodeItemsToXml）
 DEFAULT_IFA_TOOL = os.environ.get("MCGS_IFA_TOOL", "")
 DEFAULT_ADDR = "http://localhost:9000"
-DEFAULT_DEVICE_PREFIX = "设备0"
+DEFAULT_DEVICE_PREFIX = ""
 PLCOPEN_NS = "http://www.plcopen.org/xml/tc6_0201"
 
 # ---------------------------------------------------------------------------
@@ -51,6 +58,8 @@ PLCOPEN_NS = "http://www.plcopen.org/xml/tc6_0201"
 SIMPLE_TYPE_SPECS: Dict[str, Tuple[str, str, int, int, int]] = {
     "BOOL": ("BOOL", "Bool", 1, 1, 1),
     "BIT": ("BIT", "Bit", 1, 1, 1),
+    "CHAR": ("CHAR", "Char", 1, 1, 2),
+    "WCHAR": ("WCHAR", "WChar", 2, 2, 2),
     "BYTE": ("BYTE", "Byte", 1, 1, 2),
     "SINT": ("SINT", "SInt", 1, 1, 2),
     "USINT": ("USINT", "USInt", 1, 1, 2),
@@ -214,8 +223,8 @@ class ContainerDef:
 
 @dataclass
 class SymbolModel:
-    project_name: str = "plc"
-    device_name: str = "PLC_1"
+    project_name: str = ""
+    device_name: str = ""
     app_name: str = "Application"
     code_id: str = "00000000-0000-0000-0000-000000000000"
     data_id: str = "00000000-0000-0000-0000-000000000000"
@@ -226,6 +235,8 @@ class SymbolModel:
     user_types: Dict[str, UserDefType] = field(default_factory=dict)  # lower_name -> UserDefType
     warnings: List[str] = field(default_factory=list)
     source: str = ""
+    live_endpoint: str = ""
+    live_device_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -459,10 +470,37 @@ class InoAppReader:
         return root
 
 
-def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project_name: str = "plc") -> SymbolModel:
+def _metadata(attributes, *keys):
+    fields = {str(key).casefold().replace("_", ""): value for key, value in attributes.items()}
+    for key in keys:
+        value = fields.get(key.casefold())
+        if isinstance(value, dict):
+            value = value.get("Name") or value.get("name")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _access(value):
+    token = re.sub(r"[\s_/-]", "", str(value).casefold())
+    return {
+        "0": "readonly", "ro": "readonly", "r": "readonly", "read": "readonly",
+        "1": "writeonly", "wo": "writeonly", "w": "writeonly", "write": "writeonly",
+        "2": "readwrite", "3": "readwrite", "rw": "readwrite", "full": "readwrite",
+        "fullaccess": "readwrite",
+    }.get(token, token)
+
+
+def load_model_from_inoapp(inoapp_path: str, device_name: str = "", project_name: str = "",
+                           app_name: str = "") -> SymbolModel:
     """从 .inoapp 编译产物直接构建完整 SymbolModel（含库功能块、常量展开与精确偏移）。"""
     with gzip.open(inoapp_path, "rb") as f:
-        raw = f.read()
+        limit = int(os.environ.get("MCGS_IFA_MAX_BYTES", 512 * 1024 * 1024))
+        if limit <= 0:
+            raise ValueError("MCGS_IFA_MAX_BYTES 必须为正整数")
+        raw = f.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(".inoapp 解压数据过大，请调高 MCGS_IFA_MAX_BYTES")
     root = InoAppReader(raw).parse()
 
     all_sigs: List[Dict[str, Any]] = [
@@ -539,7 +577,7 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project
             if "Constant" in flag and isinstance(expr, dict):
                 pending_consts.append((scid, sname, v.get("Id", -1), v.get("Name", ""), expr))
 
-    for _ in range(5):
+    while True:
         changed = False
         for scid, sname, vid, vname, expr in pending_consts:
             if (scid, vid) in const_by_id:
@@ -556,10 +594,15 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project
         if not changed:
             break
 
+    stem = Path(inoapp_path).stem if isinstance(inoapp_path, (str, os.PathLike)) else ""
+    build = re.fullmatch(r"([^.]+)\.(.+)\.[0-9a-f]{8}\.[0-9a-f]{8}", stem, re.I)
     model = SymbolModel(
-        project_name=project_name,
-        device_name=device_name,
-        app_name="Application",
+        project_name=project_name or _metadata(root, "ProjectName", "SolutionName", "Project")
+                     or (build[1] if build else stem),
+        device_name=device_name or _metadata(root, "DeviceName", "PLCName", "Device")
+                    or (build[2] if build else stem),
+        app_name=app_name or _metadata(root, "ApplicationName", "AppName", "Application", "Name")
+                 or (build[2] if build else SymbolModel.app_name),
         code_id=str(root.get("GuidCodeId") or "00000000-0000-0000-0000-000000000000"),
         data_id=str(root.get("GuidDataId") or "00000000-0000-0000-0000-000000000000"),
         identity=str(root.get("ApplicationGuid") or "00000000-0000-0000-0000-000000000000"),
@@ -572,6 +615,11 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project
         g = t.get("_guid", "").lower()
         if g in INOAPP_PRIM_GUIDS:
             return ("simple", INOAPP_PRIM_GUIDS[g], None)
+        # New compiler types may expose their IEC name before their GUID is
+        # known. Use the declared type, never infer a type from its byte size.
+        simple = _metadata(t, "IecName", "TypeName", "Name").upper()
+        if simple in SIMPLE_TYPE_SPECS and g not in (GUID_ARRAY, GUID_USERDEF):
+            return ("simple", SIMPLE_TYPE_SPECS[simple][0], None)
         if g == GUID_STRING:
             sz_expr = t.get("SizeExpression")
             length = eval_ast(sz_expr) if isinstance(sz_expr, dict) else None
@@ -607,9 +655,16 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project
                 ensure_userdef_from_sig(sig, orig_name)
                 return ("userdef", orig_name.lower(), orig_name)
             td_name = (t.get("TypeDef") or {}).get("Name")
-            if td_name:
+            if td_name and td_name.lower() in model.user_types:
                 return ("userdef", td_name.lower(), td_name)
         return None
+
+    def variable_type(v):
+        try:
+            return resolve_inoapp_type(v.get("Type"))
+        except (KeyError, TypeError, ValueError, ArithmeticError, RecursionError) as exc:
+            model.warnings.append(f"{v.get('Name')}: {exc}")
+            return None
 
     def ensure_userdef_from_sig(sig: Dict[str, Any], orig_name: str) -> None:
         key = orig_name.lower()
@@ -633,8 +688,8 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project
             attrs = v.get("Attributes")
             if not isinstance(attrs, dict) or "NetAccess" not in attrs:
                 continue
-            acc = str(attrs["NetAccess"]).strip().lower()
-            tref = resolve_inoapp_type(v.get("Type"))
+            acc = _access(attrs["NetAccess"])
+            tref = variable_type(v)
             if tref is None:
                 model.warnings.append(f".inoapp 跳过无法解析类型的成员: {orig_name}.{v.get('Name')}")
                 continue
@@ -658,8 +713,8 @@ def load_model_from_inoapp(inoapp_path: str, device_name: str = "PLC_1", project
             attrs = v.get("Attributes")
             if not isinstance(attrs, dict) or "NetAccess" not in attrs:
                 continue
-            acc = str(attrs["NetAccess"]).strip().lower()
-            tref = resolve_inoapp_type(v.get("Type"))
+            acc = _access(attrs["NetAccess"])
+            tref = variable_type(v)
             if tref is None:
                 model.warnings.append(f".inoapp 跳过无法解析类型的变量: {cname}.{v.get('Name')}")
                 continue
@@ -687,8 +742,8 @@ def _q(tag: str) -> str:
 
 def _get_plcopen_symbol_attr(var_el: ET.Element) -> Optional[str]:
     for attr in var_el.findall(f".//{_q('attribute')}"):
-        if attr.attrib.get("name", "").lower() == "symbol":
-            val = attr.attrib.get("value", "").strip().lower()
+        if attr.attrib.get("name", "").lower() in ("symbol", "netaccess"):
+            val = _access(attr.attrib.get("value", "") or attr.text or "")
             if val in ("readwrite", "readonly", "writeonly", "public"):
                 return val
     return None
@@ -704,13 +759,50 @@ def _get_plcopen_simple_init(var_el: ET.Element) -> Optional[str]:
 def load_model_from_plcopen_xml(
     xml_text: str,
     *,
-    device_name: str = "PLC_1",
-    project_name: str = "plc",
+    device_name: str = "",
+    project_name: str = "",
+    app_name: str = "",
     inoapp_model: Optional[SymbolModel] = None,
     source_label: str = "plcopen",
 ) -> SymbolModel:
     """解析标准 PLCopenXML (tc6_0201) 构建 SymbolModel，支持多段 GVL、常量表达式数组、结构体/枚举/别名/联合体。"""
     root = ET.fromstring(xml_text.lstrip("\ufeff"))
+    if root.tag.rsplit("}", 1)[-1].casefold() != "project":
+        raise ValueError("需要 PLCopen XML 工程")
+    # TC6 revisions and namespace-free exports describe the same elements.
+    for node in root.iter():
+        node.tag = _q(node.tag.rsplit("}", 1)[-1])
+    header = root.find(_q("contentHeader"))
+    metadata = dict(root.attrib)
+    if header is not None:
+        metadata.update(header.attrib)
+    for info in root.iter(_q("ProjectInfo")):
+        metadata.update(info.attrib)
+    for node in root.iter():
+        kind = node.tag.rsplit("}", 1)[-1].casefold()
+        if kind in ("application", "device", "configuration"):
+            value = _metadata(node.attrib, "Name")
+            if value:
+                metadata.setdefault("ApplicationName" if kind == "application" else "DeviceName", value)
+        elif kind in ("property", "attribute"):
+            key = _metadata(node.attrib, "name").casefold()
+            if key in ("applicationname", "appname", "projectname", "devicename"):
+                metadata.setdefault(key, _metadata(node.attrib, "value") or node.text)
+    project_name = (project_name or _metadata(metadata, "ProjectName", "SolutionName", "Name")
+                    or (inoapp_model.project_name if inoapp_model else ""))
+    app_name = (app_name or _metadata(metadata, "ApplicationName", "AppName", "Application")
+                or (inoapp_model.app_name if inoapp_model else "") or SymbolModel.app_name)
+    device_name = (device_name or _metadata(metadata, "DeviceName", "PlcName", "Device")
+                   or (inoapp_model.device_name if inoapp_model else "") or project_name or app_name)
+    # Iterate each global declaration once, including resource-scoped GVLs.
+    global_groups = []
+    def globals_under(parent):
+        for child in parent:
+            if child.tag == _q("globalVars") and child.get("name"):
+                global_groups.append(child)
+            elif child.tag != _q("variable"):
+                globals_under(child)
+    globals_under(root)
 
     # 1. 收集所有全局常量与枚举值（用于展开数组边界表达式）
     constants: Dict[str, int] = {}
@@ -767,7 +859,7 @@ def load_model_from_plcopen_xml(
 
     # 1c. 收集全部 GVL 常量（含多段嵌套 <globalVars constant="true">）
     pending_const_exprs: List[Tuple[str, str, str]] = []
-    for gv in root.findall(f"./{_q('addData')}/{_q('data')}/{_q('globalVars')}"):
+    for gv in global_groups:
         gname = gv.attrib.get("name", "")
         # 收集直接和嵌套的 globalVars 块
         blocks = [gv] + gv.findall(f".//{_q('globalVars')}")
@@ -785,7 +877,7 @@ def load_model_from_plcopen_xml(
                         seen_vars.add(vname)
 
     # 多轮求值常量（支持常量间相互引用）
-    for _ in range(5):
+    while True:
         changed = False
         for gname, vname, expr_s in pending_const_exprs:
             qkey = f"{gname}.{vname}" if gname else vname
@@ -804,7 +896,7 @@ def load_model_from_plcopen_xml(
     model = SymbolModel(
         project_name=project_name,
         device_name=device_name,
-        app_name="Application",
+        app_name=app_name,
         code_id=inoapp_model.code_id if inoapp_model else "00000000-0000-0000-0000-000000000000",
         data_id=inoapp_model.data_id if inoapp_model else "00000000-0000-0000-0000-000000000000",
         identity=inoapp_model.identity if inoapp_model else "00000000-0000-0000-0000-000000000000",
@@ -819,19 +911,19 @@ def load_model_from_plcopen_xml(
                 inoapp_var_offsets[(c.name.lower(), v.name.lower())] = v.offset
 
     def resolve_type_elem(type_child: ET.Element, depth: int = 0) -> Optional[TypeRef]:
-        if depth > 20:
+        if depth > int(os.environ.get("MCGS_IFA_MAX_DEPTH", 128)):
             return None
         tag = type_child.tag.replace(f"{{{PLCOPEN_NS}}}", "")
         utag = tag.upper()
         if utag in SIMPLE_TYPE_SPECS:
             return ("simple", SIMPLE_TYPE_SPECS[utag][0], None)
-        if tag == "string":
+        if utag == "STRING":
             ln = type_child.attrib.get("length")
             return ("string", "STRING", int(ln) if ln else None)
-        if tag == "wstring":
+        if utag == "WSTRING":
             ln = type_child.attrib.get("length")
             return ("string", "WSTRING", int(ln) if ln else None)
-        if tag == "subrangeSigned" or tag == "subrangeUnsigned":
+        if tag in ("enum", "subrange", "subrangeSigned", "subrangeUnsigned"):
             bt = type_child.find(_q("baseType"))
             if bt is not None and len(list(bt)) > 0:
                 return resolve_type_elem(list(bt)[0], depth + 1)
@@ -847,6 +939,8 @@ def load_model_from_plcopen_xml(
                 return None
             base_ref = resolve_type_elem(list(bt)[0], depth + 1)
             if base_ref is None:
+                return None
+            if not dims or any(lo > hi for lo, hi in dims):
                 return None
             return ("array", tuple(dims), base_ref)
         if tag == "derived":
@@ -913,6 +1007,13 @@ def load_model_from_plcopen_xml(
             size=spec["size"],
         )
 
+    def declared_type(element):
+        try:
+            return resolve_type_elem(element)
+        except (KeyError, TypeError, ValueError, ArithmeticError, SyntaxError, RecursionError) as exc:
+            model.warnings.append(f"类型或数组边界未解析: {exc}")
+            return None
+
     def ensure_userdef_from_plcopen(dkey: str) -> None:
         if dkey in model.user_types:
             return
@@ -930,7 +1031,7 @@ def load_model_from_plcopen_xml(
             t_el = v.find(_q("type"))
             if t_el is None or len(list(t_el)) == 0:
                 continue
-            tref = resolve_type_elem(list(t_el)[0])
+            tref = declared_type(t_el[0])
             if tref is None:
                 model.warnings.append(f"跳过结构体不可解析成员: {orig_name}.{v.attrib['name']}")
                 continue
@@ -956,8 +1057,9 @@ def load_model_from_plcopen_xml(
                 t_el = v.find(_q("type"))
                 if t_el is None or len(list(t_el)) == 0:
                     continue
-                tref = resolve_type_elem(list(t_el)[0])
+                tref = declared_type(t_el[0])
                 if tref is None:
+                    model.warnings.append(f"跳过 FB 不可解析成员: {orig_name}.{v.attrib['name']}")
                     continue
                 members.append(MemberDef(name=v.attrib["name"], type_ref=tref, access=sym))
         ud.members = members
@@ -984,7 +1086,7 @@ def load_model_from_plcopen_xml(
                 t_el = v.find(_q("type"))
                 if t_el is None or len(list(t_el)) == 0:
                     continue
-                tref = resolve_type_elem(list(t_el)[0])
+                tref = declared_type(t_el[0])
                 if tref is None:
                     model.warnings.append(f"跳过 PRG 不可解析变量: {pname}.{vname}")
                     continue
@@ -995,7 +1097,7 @@ def load_model_from_plcopen_xml(
             model.containers.append(ContainerDef(name=pname, kind="PRG", variables=sym_vars))
 
     # 2b. GVLs（含嵌套多段 <globalVars>，如 系统、配方数据）
-    for gv in root.findall(f"./{_q('addData')}/{_q('data')}/{_q('globalVars')}"):
+    for gv in global_groups:
         gname = gv.attrib.get("name", "")
         if not gname:
             continue
@@ -1012,7 +1114,7 @@ def load_model_from_plcopen_xml(
             t_el = v.find(_q("type"))
             if t_el is None or len(list(t_el)) == 0:
                 continue
-            tref = resolve_type_elem(list(t_el)[0])
+            tref = declared_type(t_el[0])
             if tref is None:
                 model.warnings.append(f"跳过 GVL 不可解析变量: {gname}.{vname}")
                 continue
@@ -1029,32 +1131,66 @@ def load_model_from_plcopen_xml(
 # 路径三：实时 iFA OpenApi 客户端封装（严格只读 RPC）
 # ---------------------------------------------------------------------------
 def _run_ifa_cli(ifa_tool: str, args: List[str], addr: str, timeout: int = 120) -> str:
-    import shutil
+    if args not in (["devices"], ["summary"]) and not (
+            len(args) == 3 and args[:2] == ["call", "GetPlcNodeItemsToXml"]):
+        raise ValueError("仅支持 iFA 设备、摘要与符号只读查询")
+    target = urlsplit(addr)
+    if (target.scheme not in ("http", "https") or not target.hostname or target.port == 0
+            or target.username is not None or target.fragment or target.netloc.endswith(":")
+            or re.search(r"[\s\\\x00-\x1f\x7f]", addr)):
+        raise ValueError("无效的 iFA OpenApi HTTP 或 HTTPS 地址")
     resolved = ifa_tool or os.environ.get("MCGS_IFA_TOOL", "") or shutil.which("iFA接口工具.exe") or ""
+    if resolved and Path(resolved).name == resolved:
+        resolved = shutil.which(resolved) or ""
+    if resolved and os.name == "nt" and Path(resolved).suffix.casefold() != ".exe":
+        raise ValueError("请指定 iFA 接口工具可执行文件")
     if not resolved or not Path(resolved).is_file():
         raise FileNotFoundError(
             f"找不到 iFA接口工具.exe ({resolved!r})；实时 --addr 模式请通过 --ifa-tool 或环境变量 MCGS_IFA_TOOL 指定，或改用免工具的纯离线 --project / --inoapp 模式"
         )
     cmd = [resolved, *args, "--addr", addr, "--timeout", str(timeout)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8-sig", errors="replace",
+                          timeout=timeout + 5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0:
         raise RuntimeError(f"iFA 接口调用失败 ({' '.join(args)}): rc={proc.returncode} {proc.stderr.strip()} {proc.stdout.strip()}")
     return proc.stdout
 
 
-def find_latest_inoapp_in_project(project_dir: str) -> Optional[str]:
-    """在 iFA 工程目录的 PLC 子目录下只读查找最新修改的 .inoapp 文件。"""
-    p = Path(project_dir)
-    if p.is_file():
-        p = p.parent
-    plc_dir = p / "PLC"
-    if not plc_dir.is_dir():
-        plc_dir = p
-    matches = list(plc_dir.rglob("*.inoapp"))
-    if not matches:
-        return None
-    matches.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-    return str(matches[0])
+def find_latest_inoapp_in_project(project_dir: str, device_name: Optional[str] = None) -> Optional[str]:
+    """Select a build within the supplied project, never a sibling application's newest file."""
+    root = Path(project_dir).resolve(strict=True)
+    if root.is_file():
+        root = root.parent
+    limit = int(os.environ.get("MCGS_IFA_SCAN_ENTRIES", 250_000))
+    pending, visited, builds = [root], set(), {}
+    while pending:
+        folder = pending.pop()
+        if folder in visited:
+            continue
+        visited.add(folder)
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                limit -= 1
+                if limit < 0:
+                    raise ValueError("汇川目录过大，请指定子目录或调高 MCGS_IFA_SCAN_ENTRIES")
+                if not entry.is_dir() and not entry.name.casefold().endswith(".inoapp"):
+                    continue
+                path = Path(entry.path).resolve()
+                if not path.is_relative_to(root):
+                    continue
+                if entry.is_dir():
+                    pending.append(path)
+                elif entry.is_file() and path.suffix.casefold() == ".inoapp":
+                    match = re.fullmatch(r"[^.]+\.(.+)\.[0-9a-f]{8}\.[0-9a-f]{8}", path.stem, re.I)
+                    app = match[1] if match else path.stem
+                    if device_name and device_name.casefold() not in {
+                            part.casefold() for part in (*path.parent.relative_to(root).parts, app)}:
+                        continue
+                    key = path.parent, app.casefold()
+                    builds[key] = max(builds.get(key, ()), (entry.stat().st_mtime_ns, path))
+    if len(builds) > 1:
+        raise ValueError("检测到多个控制器或应用，请指定 --device-name 或 --inoapp 文件")
+    return str(next(iter(builds.values()))[1]) if builds else None
 
 
 def load_model_from_live_ifa(
@@ -1063,6 +1199,7 @@ def load_model_from_live_ifa(
     device_id: Optional[str] = None,
     explicit_inoapp: Optional[str] = None,
     use_inoapp_enrichment: bool = True,
+    device_name: Optional[str] = None,
 ) -> SymbolModel:
     """通过只读 OpenApi 从运行中的 iFA 实例提取符号模型。"""
     # 1. 查询当前工程中的 PLC 设备列表
@@ -1070,34 +1207,25 @@ def load_model_from_live_ifa(
     devices = dev_json.get("data") or []
     if not devices:
         raise RuntimeError(f"iFA ({addr}) 中未找到任何 PLC 设备（请确认已打开工程）")
-    if device_id:
-        matched = [d for d in devices if d.get("Identity", "").lower() == device_id.lower()]
-        if not matched:
-            raise RuntimeError(f"未找到指定 deviceId={device_id}，当前可用设备: {devices}")
-        dev = matched[0]
-    else:
-        dev = devices[0]
+    matched = [d for d in devices if d.get("Identity") and
+               (not device_id or str(d["Identity"]).casefold() == device_id.casefold()) and
+               (not device_name or str(d.get("Name") or d["Identity"]).casefold() == device_name.casefold())]
+    if len(matched) != 1:
+        raise RuntimeError("未唯一匹配 iFA 控制器，请指定 --device-id 或 --device-name")
+    dev = matched[0]
     dev_id = dev["Identity"]
-    dev_name = dev.get("Name") or "PLC_1"
+    dev_name = dev.get("Name") or str(dev_id)
 
-    # 2. 读取工程摘要，获取 SlnPath（用于可选只读发现本地 .inoapp）
+    # 2. 仅使用调用方已选择的本地文件。远程工程摘要中的路径属于远端电脑，
+    #    不把它用作本机文件路径，也不会自动访问远端提供的共享目录。
     inoapp_model: Optional[SymbolModel] = None
     inoapp_path = explicit_inoapp
-    if use_inoapp_enrichment and not inoapp_path:
-        try:
-            sum_outer = json.loads(_run_ifa_cli(ifa_tool, ["summary"], addr))
-            sum_obj = json.loads(sum_outer) if isinstance(sum_outer, str) else sum_outer
-            sln_path = ((sum_obj.get("data") or {}).get("HeadField") or {}).get("SlnPath")
-            if sln_path and os.path.exists(sln_path):
-                inoapp_path = find_latest_inoapp_in_project(sln_path)
-        except Exception:
-            inoapp_path = None
-
-    if use_inoapp_enrichment and inoapp_path and os.path.exists(inoapp_path):
+    warning = None
+    if use_inoapp_enrichment and inoapp_path:
         try:
             inoapp_model = load_model_from_inoapp(inoapp_path, device_name=dev_name)
-        except Exception:
-            inoapp_model = None
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, struct.error) as exc:
+            warning = f"未能补充本地编译信息: {exc}"
 
     # 3. 单次只读 RPC 导出当前内存完整 PLCopenXML
     xml_rsp = json.loads(_run_ifa_cli(ifa_tool, ["call", "GetPlcNodeItemsToXml", json.dumps({"deviceId": dev_id})], addr))
@@ -1109,13 +1237,16 @@ def load_model_from_live_ifa(
     if inoapp_path and inoapp_model is not None:
         src_label += f" + inoapp:{os.path.basename(inoapp_path)}"
 
-    return load_model_from_plcopen_xml(
-        xml_text,
-        device_name=dev_name,
-        project_name="plc",
-        inoapp_model=inoapp_model,
+    model = load_model_from_plcopen_xml(
+        xml_text, device_name=dev_name, project_name=_metadata(dev, "ProjectName", "SolutionName"),
+        app_name=_metadata(dev, "ApplicationName", "AppName"), inoapp_model=inoapp_model,
         source_label=src_label,
     )
+    model.live_endpoint = addr
+    model.live_device_id = str(dev_id)
+    if warning:
+        model.warnings.append(warning)
+    return model
 
 
 # ---------------------------------------------------------------------------
@@ -1315,8 +1446,9 @@ class SymbolEmitter:
         tags: List[Dict[str, Any]] = []
 
         def plc_tag_to_hmi_name(plc_tag: str) -> str:
-            sanitized = plc_tag.replace(".", "_").replace("[", "_").replace("]", "_").replace(",", "_")
-            return f"{device_prefix}_{sanitized}" if device_prefix else sanitized
+            value = f"{device_prefix}_{plc_tag}" if device_prefix else plc_tag
+            sanitized = re.sub(r"[^\w]", "_", value)
+            return "PLC_" + sanitized if sanitized[0].isdigit() else sanitized
 
         def expand(prefix: str, tref: TypeRef, access: str, gvl: str, ckind: str) -> None:
             kind = tref[0]
@@ -1377,6 +1509,8 @@ class SymbolEmitter:
 
         return {
             "source": self.model.source,
+            **({"openapi": {"addr": self.model.live_endpoint, "device_id": self.model.live_device_id}}
+               if self.model.live_endpoint else {}),
             "project": {
                 "name": self.model.project_name,
                 "device_name": self.model.device_name,
@@ -1414,9 +1548,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--driver", choices=("inovance-freetag", "siemens-s7plus"), default="inovance-freetag",
                    help="符号归档驱动（默认汇川 Inovance FreeTag）")
     add_source_arguments(p)
-    src = p.add_argument_group("数据源（默认使用实时 --addr 模式）")
+    src = p.add_argument_group("数据源（实时模式需指定 --addr）")
     src.add_argument("--addr", default=DEFAULT_ADDR, help=f"运行中的 iFA OpenApi gRPC 地址（默认 {DEFAULT_ADDR}）")
-    src.add_argument("--device-id", default=None, help="指定 PLC 设备 GUID（默认自动取首个 PLC）")
+    src.add_argument("--device-id", default=None, help="指定 OpenApi PLC 设备 GUID")
+    src.add_argument("--device-name", help="按实际控制器名称选择 PLC")
+    src.add_argument("--app-name", help="覆盖导出应用名称与符号路径根")
+    src.add_argument("--project-name", help="覆盖导出工程名称")
     src.add_argument("--ifa-tool", default=DEFAULT_IFA_TOOL, help="iFA接口工具.exe 路径")
     src.add_argument("--inoapp", default=None, help="离线模式：直接指定 .inoapp 文件；或在实时模式下显式指定用于库类型/偏移补全")
     src.add_argument("--project", default=None, help="离线模式：指定 iFA 工程目录或 .fasln（自动只读查找最新 .inoapp）")
@@ -1425,7 +1562,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     out = p.add_argument_group("输出选项")
     out.add_argument("--out-dir", default=".", help="输出目录（默认当前目录）")
-    out.add_argument("--xml-out", default=None, help="输出 XML 路径（默认 <out-dir>/generated_plc.PLC_1.Application.xml）")
+    out.add_argument("--xml-out", default=None, help="输出 XML 路径（默认 <out-dir>/generated_plc.<设备名>.<应用名>.xml）")
     out.add_argument("--manifest-out", default=None, help="输出 JSON 清单路径（默认 <out-dir>/plc_tags_manifest.json）")
     out.add_argument("--device-prefix", default=DEFAULT_DEVICE_PREFIX, help=f"昆仑通态对象名前缀（默认 {DEFAULT_DEVICE_PREFIX}）")
     return p
@@ -1440,7 +1577,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         from plc_export_tia_tags import run_export
 
         iFA_flags = {"--addr", "--device-id", "--ifa-tool", "--inoapp", "--project", "--plcopen",
-                     "--no-inoapp", "--xml-out", "--device-prefix"}
+                     "--no-inoapp", "--xml-out", "--device-prefix", "--app-name", "--project-name", "--device-name"}
         if iFA_flags.intersection(arg.split("=", 1)[0] for arg in argv_args):
             parser.error("Siemens S7Plus 使用 TIA 清单选项，不能混合 iFA 源或 XML 输出")
         try:
@@ -1452,36 +1589,61 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.tia_snapshot_evidence)):
         parser.error("TIA 选项需要 --driver siemens-s7plus")
 
-    # 判断运行模式
+    live = any(flag.split("=", 1)[0] == "--addr" for flag in argv_args)
     if args.plcopen:
         ino_m = load_model_from_inoapp(args.inoapp) if (args.inoapp and not args.no_inoapp) else None
         xml_text = Path(args.plcopen).read_text(encoding="utf-8-sig")
         model = load_model_from_plcopen_xml(xml_text, inoapp_model=ino_m, source_label=f"plcopen:{args.plcopen}")
     elif args.project:
-        ino_path = find_latest_inoapp_in_project(args.project)
+        ino_path = find_latest_inoapp_in_project(args.project, args.device_name)
         if not ino_path:
             raise FileNotFoundError(f"在工程目录下未找到 .inoapp 文件: {args.project}")
         model = load_model_from_inoapp(ino_path)
-    elif args.inoapp and args.addr == DEFAULT_ADDR and "--addr" not in (argv or sys.argv[1:]):
+    elif args.inoapp and not live:
         model = load_model_from_inoapp(args.inoapp)
-    else:
+    elif live:
         model = load_model_from_live_ifa(
             addr=args.addr,
             ifa_tool=args.ifa_tool,
             device_id=args.device_id,
+            device_name=args.device_name,
             explicit_inoapp=args.inoapp,
             use_inoapp_enrichment=not args.no_inoapp,
         )
 
+    else:
+        parser.error("请选择 --project、--inoapp、--plcopen 或实时 --addr")
+    if args.device_name and not model.live_endpoint:
+        model.device_name = args.device_name
+    if args.app_name:
+        model.app_name = args.app_name
+    if args.project_name:
+        model.project_name = args.project_name
     emitter = SymbolEmitter(model)
     xml_content = emitter.emit_xml()
     manifest = emitter.emit_manifest(device_prefix=args.device_prefix)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    xml_path = Path(args.xml_out) if args.xml_out else (out_dir / f"generated_plc.{model.device_name}.{model.app_name}.xml")
+    # Names are XML metadata, not path components. Sanitize only the
+    # generated filename and preserve the original names inside both outputs.
+    def component(name):
+        return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ")
+    generated = f"generated_plc.{component(model.device_name)}.{component(model.app_name)}.xml"
+    xml_path = Path(args.xml_out) if args.xml_out else out_dir / generated
     manifest_path = Path(args.manifest_out) if args.manifest_out else (out_dir / "plc_tags_manifest.json")
 
+    inputs = [Path(p).resolve() for p in (args.plcopen, args.inoapp, args.project) if p]
+    if args.project and not args.plcopen:
+        inputs.append(Path(ino_path).resolve())
+    for path, explicit in ((xml_path, args.xml_out), (manifest_path, args.manifest_out)):
+        resolved = path.resolve()
+        if not explicit and resolved.parent != out_dir.resolve():
+            raise ValueError("自动导出路径超出指定目录")
+        if any(resolved == p or (resolved.exists() and p.exists() and resolved.samefile(p)) for p in inputs):
+            raise ValueError("导出目标不能覆盖工程原件")
+    if xml_path.resolve() == manifest_path.resolve():
+        raise ValueError("XML 与 JSON 导出目标不能相同")
     xml_path.write_text(xml_content, encoding="utf-8")
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 

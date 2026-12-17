@@ -45,10 +45,10 @@ class TiaDaemonClient:
     pipe is handled by one fresh child and a fresh correlation ID.
     """
 
-    def __init__(self, collector_path=None, *, startup_timeout=15, request_timeout=300):
+    def __init__(self, collector_path=None, *, startup_timeout=None, request_timeout=None):
         self._collector_path = Path(collector_path).resolve() if collector_path else None
-        self._startup_timeout = startup_timeout
-        self._timeout = request_timeout
+        self._startup_timeout = float(os.environ.get("TIA_STARTUP_TIMEOUT", 60)) if startup_timeout is None else startup_timeout
+        self._timeout = float(os.environ.get("TIA_REQUEST_TIMEOUT", 600)) if request_timeout is None else request_timeout
         self._lock = Lock()
         self._process = self._work = self._inbox = None
         self._threads = ()

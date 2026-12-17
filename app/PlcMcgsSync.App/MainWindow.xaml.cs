@@ -21,8 +21,8 @@ public partial class MainWindow : Window
     private readonly EngineApiClient _api;
     private readonly EngineLauncher _launcher;
     private readonly StartupOptions _options;
-    private readonly UiSettings _settings = new();
-    private readonly string? _engineRoot = StartupOptions.FindEngineRoot();
+    private readonly UiSettings _settings;
+    private readonly string? _engineRoot;
     private readonly EventPoller _poller = new();
     private readonly IDesktopPrompts _prompts;
     private readonly List<string> _diagnosticMessages = [];
@@ -37,16 +37,20 @@ public partial class MainWindow : Window
     internal MainWindow(StartupOptions options, IDesktopPrompts prompts)
     {
         _options = options;
-        _http.BaseAddress = _options.Endpoint;
+        _engineRoot = options.FindEngineRoot();
+        _settings = new UiSettings(UiSettings.SettingsPath(options, _engineRoot));
+        _http.BaseAddress = Display.EngineEndpoint = _options.Endpoint;
         _prompts = prompts;
         _api = new EngineApiClient(_http);
-        _launcher = new EngineLauncher(_engineRoot, options.Port, CheckHealth);
+        _launcher = new EngineLauncher(_engineRoot, options, CheckHealth);
         InitializeComponent();
         ShowNotificationSetting(_settings.SystemNotificationsEnabled);
         ShowAlwaysOnTop(_settings.AlwaysOnTop);
         _settings.NotificationsChanged += ShowNotificationSetting;
         _settings.AlwaysOnTopChanged += ShowAlwaysOnTop;
         Activated += (_, _) => RefreshWindowSettings();
+        MinWidth = Math.Min(MinWidth, SystemParameters.WorkArea.Width);
+        MinHeight = Math.Min(MinHeight, SystemParameters.WorkArea.Height);
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         Review.Requested += SubmitReview;
@@ -165,12 +169,19 @@ public partial class MainWindow : Window
         if (Diagnostics.Text != text) Diagnostics.Text = text;
     }
 
-    // Foreground commands serialize writes and freeze selection and source until their response arrives.
+    // Keep history, comparison, scrolling, diagnostics and export available while a request is running.
+    private void SetBusy(bool busy)
+    {
+        _busy = busy;
+        Projects.IsEnabled = Add.IsEnabled = Refresh.IsEnabled = Reconnect.IsEnabled =
+            ReviewNotice.IsEnabled = !busy;
+        UpdateSelection();
+    }
+
     private async Task Run(Func<Task> action, string progress)
     {
         if (_busy || _exit) return;
-        _busy = true;
-        Workspace.IsEnabled = Reconnect.IsEnabled = ReviewNotice.IsEnabled = false;
+        SetBusy(true);
         Note(progress);
         try { await action(); }
         catch (Exception ex)
@@ -187,8 +198,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            Workspace.IsEnabled = Reconnect.IsEnabled = ReviewNotice.IsEnabled = true;
-            _busy = false;
+            SetBusy(false);
         }
     }
 
@@ -215,12 +225,14 @@ public partial class MainWindow : Window
     private void UpdateSelection()
     {
         var row = Current;
-        bool valid = row != null && _connected;
+        bool valid = row != null && _connected && !_busy;
         bool writable = valid && ExecutionBadge.CanWrite(row!.Binding);
-        Edit.IsEnabled = Remove.IsEnabled = RefreshHistory.IsEnabled = valid;
+        ExportNames.IsEnabled = ImportNames.IsEnabled = Edit.IsEnabled = Remove.IsEnabled = RefreshHistory.IsEnabled = valid;
         Watch.IsEnabled = Scan.IsEnabled = valid;
-        ScanAndSync.IsEnabled = Adopt.IsEnabled = Review.CanSubmit = writable;
-        Restore.IsEnabled = writable && Backups.SelectedItem != null;
+        ScanAndSync.IsEnabled = Adopt.IsEnabled = writable;
+        // The panel checks execution capability against its own plan and the current binding.
+        Review.CanSubmit = valid;
+        Restore.IsEnabled = valid && Backups.SelectedItem is SnapshotRow snapshot && snapshot.Backup.BindingId == row!.Id;
         Watch.Content = row?.Watching == true ? "停止自动监控" : "开启自动监控";
         CurrentPolicy.Text = row?.Policy ?? "";
         PolicyBadge.Visibility = row == null ? Visibility.Collapsed : Visibility.Visible;
@@ -269,7 +281,7 @@ public partial class MainWindow : Window
     private async Task<HealthInfo> CheckHealth(CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
         return await _api.HealthAsync(timeout.Token);
     }
 
@@ -277,7 +289,7 @@ public partial class MainWindow : Window
     {
         selectedId ??= Current?.Id;
         health ??= await CheckHealth(Token);
-        var rows = (await _api.GetBindingsAsync(Token)).Select(b =>
+        var rows = (await _api.GetBindingsWithCapabilitiesAsync(Token)).Select(b =>
             new BindingRow(b, health.ActiveWatchers.Contains(b.BindingId))).ToArray();
         Projects.ItemsSource = rows;
         Projects.SelectedItem = rows.FirstOrDefault(r => r.Id == selectedId) ?? rows.FirstOrDefault();

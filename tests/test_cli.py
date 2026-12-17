@@ -46,7 +46,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.call("binding-list")["bindings"], [made["binding"]])
         plan = self.call("scan", "--binding-id", bid, "--raw-root", HERE / "fixtures",
                          "--force-full")["plan"]
-        self.assertEqual(plan["summary"]["auto_apply_count"], 10)
+        self.assertTrue(plan["items"])
+        self.assertEqual(plan["summary"]["auto_apply_count"], len(plan["items"]))
         cmd = ["apply", bid, "--run-id", plan["run_id"]]
         preview = self.call(*cmd, "--dry-run")
         self.assertEqual(preview["status"], "dry_run")
@@ -54,7 +55,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(preview["execution_mode"], "offline_mcs")
         self.assertEqual(self.call("backups", bid)["backups"], [])
         result = self.call(*cmd)
-        self.assertEqual(result["applied_count"], 10)
+        self.assertEqual(result["applied_count"], len(plan["items"]))
         self.assertEqual(self.call("runs", bid)["runs"][0]["status"], "applied")
         self.assertEqual(self.call("scan", bid, "--raw-root", HERE / "fixtures")["plan"]["items"], [])
         restored = self.call("rollback", bid, "--backup-id", result["backup_id"])
@@ -69,7 +70,7 @@ class CliTests(unittest.TestCase):
 
     def test_json_config_and_confirm_selection(self):
         config = self.root / "binding.json"
-        config.write_text(json.dumps(dict(name="仅确认", plc_project_path="模拟.ap21",
+        config.write_text(json.dumps(dict(name="仅确认", hmi_device="设备0", plc_project_path="模拟.ap21",
                                           plc_filter=dict(raw_root=str(HERE / "fixtures")),
                                           hmi_project_path="模拟.MCS", sync_policy="option_b")), encoding="utf-8")
         bid = self.call("binding-add", "--config", config)["binding"]["binding_id"]

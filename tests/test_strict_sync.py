@@ -32,7 +32,7 @@ def sha(path):
 
 class StrictInventoryTests(unittest.TestCase):
     def setUp(self):
-        self.binding = BindingConfig(hmi_mode="offline_mcs")
+        self.binding = BindingConfig(hmi_device="设备0", plc_cpu="PLC", hmi_mode="offline_mcs")
         self.old = tag("Q13_6", hmi_var_name="工程原名", hmi_var_id=37, hmi_channel_path="PLC.Tags.默认变量表.Q13_6")
         self.ch = HmiChannelSnapshot(canonical_key=self.old.canonical_key, symbolic_path="Q13_6",
                                      hmi_channel_path=self.old.hmi_channel_path, hmi_var_id=37,
@@ -153,7 +153,7 @@ class NativeSelectionTests(unittest.TestCase):
             copy = work / "staged.MCS"
             shutil.copyfile(S7_SOURCE, copy)
             self.assertEqual(original, sha(copy))
-            binding = BindingConfig(hmi_mode="offline_mcs", hmi_project_path=str(copy))
+            binding = BindingConfig(hmi_device="设备0", hmi_mode="offline_mcs", hmi_project_path=str(copy))
             reader = McgsStuCleanupBridge(work_root=work)
             alias = "设备0_PLC_Tags_默认变量表_"
             inv = reader.read_offline(binding, reference_names=[alias + "Q13_7"])

@@ -1,70 +1,172 @@
-"""Strict PLC-derived MCGS variable names.
-
-The 62-byte limit is the importer's budget, not a vendor scalar-name limit.
-Use a single case-folded reservation set when planning a whole project.
-"""
+"""MCGS name planning, independent from the native channel selector."""
 
 from collections.abc import Iterable
 import hashlib
 import re
+import unicodedata
 
 from engine.ir.models import CanonicalTagIR
 
-HMI_NAME_BYTES = 62
+HMI_NAME_BYTES = 512
 _KEYWORDS = frozenset(
     "if then else elseif endif for to step next while wend endwhile do loop true false and or not xor "
     "select case endselect sub endsub function endfunction return mod dim const break continue end".split()
 )
-_ILLEGAL = re.compile(
-    r"[^A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af]"
-)
-_PUNCTUATION = re.compile(_ILLEGAL.pattern + "+")
+_ILLEGAL = re.compile(r"[^\w]")
+_PUNCTUATION = re.compile(r"[^\w]+")
+_NATIVE_PATH = re.compile(r"^(.+?)\.(Tags|Blocks)\.(.+)$", re.IGNORECASE)
+
+
+def alias_error(name) -> str:
+    if not isinstance(name, str) or not name.strip():
+        return "empty_alias"
+    if any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in name):
+        return "control_character"
+    if name.startswith("$"):
+        return "system_alias"
+    if name != name.strip():
+        return "outer_whitespace"
+    return ""
+
+
+def _identifier(name):
+    if not name.strip("_"):
+        return "PLC_Tag"
+    return "PLC_" + name if name[0].isdigit() or name.casefold() in _KEYWORDS else name
 
 
 def native_name(hmi_platform: str, driver_id: str, device_name: str, native_channel_path: str) -> str:
-    """Confirmed archive spellings. No alias compression across device families."""
-    key = hmi_platform, driver_id
-    if not device_name or not native_channel_path or any(
-            ord(c) < 32 for c in device_name + native_channel_path):
-        raise ValueError("原厂命名需要有效的设备名和通道路径")
-    if key == ("mcgs_stu", "siemens_s7plus"):
-        stem = re.sub(r'[.\[\]"/]', '_', native_channel_path)
-    elif key == ("mcgs_stu", "inovance_freetag"):
-        stem = re.sub(r'[.\[\]]', '_', native_channel_path)
-    elif key == ("mcgs_pro", "siemens_s7plus"):
-        stem = re.sub(r'[._\[\]]+', '_', native_channel_path)
-    elif key == ("mcgs_pro", "siemens_smart200"):
-        stem = native_channel_path.replace(".", "_")
-    elif key == ("mcgs_pro", "h5u_modbustcp"):
+    """Name hints never grant write capability. Preserve known driver spellings."""
+    if not native_channel_path or any(ord(c) < 32 for c in device_name + native_channel_path):
+        raise ValueError("原厂命名需要有效的通道路径")
+    if driver_id == "h5u_modbustcp":
         stem = native_channel_path
+    elif driver_id in ("siemens_s7plus", "inovance_freetag", "siemens_smart200"):
+        stem = _ILLEGAL.sub("_", native_channel_path)
+        if hmi_platform == "mcgs_pro" and driver_id == "siemens_s7plus":
+            stem = re.sub(r"_+", "_", stem)
     else:
-        raise ValueError("unverified：该驱动尚无原厂命名证据，仅允许只读比对")
-    return device_name + "_" + stem
+        return strict_name(native_channel_path)
+    prefix = _ILLEGAL.sub("_", device_name) + "_" if device_name else ""
+    return _identifier(prefix + stem)
 
 
 def native_driver(binding):
     if binding is None:
         return None
-    driver = binding.hmi_driver
+    driver = binding.hmi_driver.casefold() or "auto"
+    module = str(binding.hmi_options.get("observed_ui_module") or "").casefold()
     if driver == "auto":
-        driver = {"tia_portal": "siemens_s7plus", "inovance_ifa": "inovance_freetag"}.get(binding.plc_platform)
-    if driver == "siemens_s7plus" or (driver == "inovance_freetag" and binding.hmi_platform == "mcgs_stu"):
+        from engine.adapters.hmi.driver_registry import classify_ui_driver, evaluate_driver_compatibility
+        if module:
+            driver = classify_ui_driver(module).driver_id
+        else:
+            driver = evaluate_driver_compatibility(binding.plc_platform, binding.hmi_platform)["resolved_driver"]
+    if driver in ("siemens_s7plus", "inovance_freetag"):
         return driver
     if binding.hmi_platform == "mcgs_pro":
-        module = binding.hmi_options.get("observed_ui_module")
-        if driver == "siemens_smart200" and module in (None, "smart200_ex.ui"):
+        if driver == "siemens_smart200" and (not module or "smart200" in module):
             return driver
-        if driver == "modbus_tcp" and module == "h5u_modbustcp.ui":
+        if driver == "modbus_tcp" and "h5u" in module:
             return "h5u_modbustcp"
     return None
 
 
+def native_root(path):
+    """Read the entire display alias, including dots, before the native branch."""
+    match = _NATIVE_PATH.match(path or "")
+    return match[1] if match else None
+
+
+def same_native_path(left, right):
+    """Only the reserved path segment is case insensitive."""
+    if left == right:
+        return True
+    a, b = _NATIVE_PATH.match(left or ""), _NATIVE_PATH.match(right or "")
+    return bool(a and b and a[1] == b[1] and a[2].casefold() == b[2].casefold() and a[3] == b[3])
+
+
 def channel_root(channels):
-    roots = {path.split(".", 1)[0] for ch in channels
-             if (path := ch.hmi_channel_path) and path.partition(".")[2].startswith(("Tags.", "Blocks."))}
-    if len(roots) > 1:
-        raise ValueError("设备中 S7Plus 根别名不唯一，无法确定原厂通道路径")
-    return next(iter(roots), "PLC")
+    """Return a common alias only if every identified channel agrees."""
+    roots = {}
+    for ch in channels:
+        root = native_root(ch.hmi_channel_path)
+        if root:
+            roots.setdefault(root.casefold(), root)
+    return next(iter(roots.values())) if len(roots) == 1 else None
+
+
+def pro_paths(paths, channels):
+    """Use the same flat DB names as the saved host when G2 adds folders.
+
+    Only a complete, already bound symbol can establish a prefix. The
+    detached driver tree must independently prove type and uniqueness.
+    """
+    moved = {}
+    for ch in channels:
+        old = _NATIVE_PATH.match(ch.hmi_channel_path or "")
+        fresh = _NATIVE_PATH.match(paths.get(ch.symbolic_path, ""))
+        if not old or not fresh or old[2].casefold() != fresh[2].casefold():
+            continue
+        if old[2].casefold() == "tags":
+            # Table literals can contain dots. Prefer the full PLC member
+            # when it has been attested by both the old and new selectors.
+            member = ch.symbolic_path
+            if not member or not all(p.endswith("." + member) for p in (old[3], fresh[3])):
+                member = old[3].rpartition(".")[2]
+            container = old[3][:-(len(member) + 1)]
+        else:
+            container, _, member = old[3].partition(".")
+            if not fresh[3].endswith("." + old[3]):
+                continue
+        if not container or not member or not fresh[3].endswith("." + member):
+            continue
+        # Only a shared, fully identified symbol can prove a table rename
+        # or added group. A sibling CPU never inherits this projection.
+        key = (fresh[1].casefold(), fresh[2].casefold())
+        prefix = fresh[3][:-len(member)]
+        moved.setdefault(key, {}).setdefault(prefix, set()).add(container + ".")
+    moved = {root: {p: aliases for p, aliases in prefixes.items() if aliases != {p}}
+             for root, prefixes in moved.items()}
+    if not any(moved.values()):
+        return paths
+    result = {}
+    for symbol, path in paths.items():
+        result[symbol] = path
+        match = _NATIVE_PATH.match(path)
+        if not match:
+            continue
+        prefixes = moved.get((match[1].casefold(), match[2].casefold()), {})
+        matches = [(p, choices) for p, choices in prefixes.items() if match[3].startswith(p)]
+        if not matches:
+            continue
+        if len(matches) != 1 or len(matches[0][1]) != 1:
+            raise ValueError("Pro 数据块或变量表分组路径不唯一，无法安全选点")
+        prefix, choices = matches[0]
+        result[symbol] = path[:match.start(3)] + next(iter(choices)) + match[3][len(prefix):]
+    if len({p.casefold() for p in result.values()}) != len(result):
+        raise ValueError("Pro 数据块或变量表存在同名符号，无法安全选点")
+    return result
+
+
+def _without_table(path, table):
+    """Strip the complete table literal. Periods inside a table are data."""
+    for label in (table, f'"{table}"') if table else ():
+        prefix = label + "."
+        if path[:len(prefix)].casefold() == prefix.casefold():
+            return path[len(prefix):]
+    return None
+
+
+def _tag_member(path, table):
+    member = _without_table(path, table)
+    if member is not None:
+        return member
+    # Older exports may provide a quoted table only in the native selector.
+    quoted = re.match(r'^"(?:[^"]|"")+"\.(.+)$', path)
+    if quoted:
+        return quoted[1]
+    return path.partition(".")[2] or path
 
 
 def native_path(binding, tag, root=None):
@@ -80,56 +182,116 @@ def native_path(binding, tag, root=None):
         if binding.hmi_options.get("native_paths_file"):
             raise ValueError(f"原厂符号树未唯一匹配「{tag.symbolic_path}」，无法确定通道路径")
         path = tag.hmi_channel_path or tag.symbolic_path
-    head, _, tail = path.partition(".")
-    if tail.startswith(("Tags.", "Blocks.")):
-        if not root and head != binding.plc_cpu:
-            root = head
-    elif tag.container_kind.casefold() in ("plc_tag_table", "tag_table", "tagtable"):
-        tail = "Tags." + tag.container_name + "." + tag.symbolic_path
+    cpu = binding.plc_cpu.rsplit("/", 1)[-1]
+    is_table = tag.container_kind.casefold() in ("plc_tag_table", "tag_table", "tagtable")
+    table = tag.container_name if is_table else ""
+    # A raw PLC symbol may itself start with a table named Tags or Blocks.
+    match = _NATIVE_PATH.match(path)
+    if (path == tag.symbolic_path and _without_table(path, table) is not None
+            and (not match or len(table) > len(match[1]))):
+        head, tail = cpu, "Tags." + path
+    elif match:
+        head = match[1]
+        tail = path[len(head) + 1:]
     else:
-        tail = "Blocks." + tag.symbolic_path
-    return (root or "PLC") + "." + tail
+        head = cpu
+        if path.casefold().startswith(("tags.", "blocks.")):
+            tail = path
+        elif is_table:
+            tail = ".".join(filter(None, ("Tags", table, path)))
+        else:
+            tail = "Blocks." + path
+    aliases = binding.hmi_options.get("root_aliases") or {}
+    # The symbol tree may contain the bare CPU name while the selected
+    # station is qualified. Never borrow the selected alias for a sibling.
+    selected = head.casefold() in {cpu.casefold(), binding.plc_cpu.casefold()}
+    keys = [binding.plc_cpu, head] if selected else [head]
+    lookup = {k.casefold(): v for k, v in aliases.items()
+              if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    alias = next((lookup[k.casefold()] for k in keys if k.casefold() in lookup), None)
+    if selected and not alias and cpu:
+        matches = [v for k, v in lookup.items() if k.rsplit("/", 1)[-1] == cpu.casefold()]
+        if len(matches) == 1 and "/" not in binding.plc_cpu:
+            alias, = matches
+    saved = binding.hmi_options.get("saved_root_alias") if selected or not cpu else None
+    if not head and not root and len(lookup) == 1:
+        alias = next(iter(lookup.values()))
+    effective = alias or saved or (root if selected or not aliases or not head else None) or head
+    return f"{effective}.{tail}" if effective else tail
 
 
-def planned_name(binding, tag, *, root=None):
+def reviewed_channel(binding, tag, expected, reviewed):
+    """Check a reviewed ADD against the raw tree before the live selector check.
+
+    Pro projects selected in plan_inventory may omit G2 folders or use
+    saved table names. The bridge independently verifies the exact live
+    path again in check_selection before it can use a projected name.
+    """
+    if not reviewed or expected == reviewed:
+        return expected
+    if native_driver(binding) == "siemens_s7plus":
+        if same_native_path(expected, reviewed):
+            return reviewed
+        if binding.hmi_platform == "mcgs_pro" and binding.hmi_options.get("native_paths_file"):
+            raw, saved = _NATIVE_PATH.match(expected), _NATIVE_PATH.match(reviewed)
+            if raw and saved and raw[1] == saved[1] and raw[2].casefold() == saved[2].casefold():
+                symbol = tag.symbolic_path
+                if raw[2].casefold() == "blocks":
+                    if "." in saved[3] and saved[3] == symbol and raw[3].endswith("." + symbol):
+                        return reviewed
+                else:
+                    member = _without_table(symbol, tag.container_name) or symbol
+                    if member and all(p.endswith("." + member) for p in (raw[3], saved[3])):
+                        return reviewed
+    raise ValueError("实时库变量名对应的原厂通道与选点不符")
+
+
+def planned_name(binding, tag, *, root=None, channel_path=None):
+    if binding is not None:
+        pending = binding.hmi_options.get("pending_aliases", {}).get(tag.normalized_key)
+        if pending:
+            return pending["hmi_var_name"]
+    if tag.alias_locked and tag.hmi_var_name:
+        return tag.hmi_var_name
+    if binding is not None:
+        rules = binding.hmi_options.get("naming_rules", binding.plc_filter.get("naming_rules"))
+        if rules:
+            # Import lazily: the rule planner also uses these native spelling helpers.
+            from .mapping_rules import NamingRuleSet, apply_naming_rules
+            if isinstance(rules, dict):
+                rules = NamingRuleSet.from_dict(rules)
+            if rules != NamingRuleSet():
+                return apply_naming_rules([tag], rules)[0].hmi_var_name
     driver = native_driver(binding)
     if driver:
-        return native_name(binding.hmi_platform, driver, binding.hmi_device, native_path(binding, tag, root))
+        path = channel_path if channel_path is not None else native_path(binding, tag, root)
+        return native_name(binding.hmi_platform, driver, binding.hmi_device, path)
     return strict_tag_name(tag)
 
 
 def alias_stem(preferred: str) -> str:
-    """Compatibility spelling used only with the legacy allocator."""
-    stem = _ILLEGAL.sub("_", preferred)
-    if not stem.strip("_"):
-        return "PLC_Tag"
-    if stem[0].isdigit() or stem.casefold() in _KEYWORDS:
-        return "PLC_" + stem
-    return stem
+    return _identifier(_ILLEGAL.sub("_", preferred))
 
 
 def strict_name(preferred: str) -> str:
-    # Replace a run such as "]." once, preserving every legal underscore
-    # (including leading/trailing ones) in the original PLC identifier.
     if not isinstance(preferred, str) or not preferred:
         raise ValueError("PLC 变量名不能为空")
-    name = _PUNCTUATION.sub("_", preferred.rstrip("])）"))
-    if not name.strip("_") or name[0].isdigit() or name.casefold() in _KEYWORDS:
-        raise ValueError(f"「{preferred}」无法用作实时库变量名，请显式指定合法别名")
-    return name
+    return _identifier(_PUNCTUATION.sub("_", preferred.rstrip("])）")))
 
 
 def strict_tag_name(tag: CanonicalTagIR) -> str:
-    """Map the PLC symbol, never an HMI channel path or device alias."""
+    """Map the PLC symbol independently of the native CPU or display alias."""
     path = tag.symbolic_path or tag.logical_address or tag.canonical_key.partition("::")[2] or tag.canonical_key
-    if tag.container_kind.casefold() in {"plc_tag_table", "tag_table", "tagtable"} or (
-            tag.platform == "tia_portal" and not tag.container_kind and path.casefold().startswith("plc.tags.")):
-        # SimaticML normally supplies the bare symbol. Replayed inventories
-        # may still contain the table qualifier or the TIA host hierarchy.
-        if path.casefold().startswith("plc.tags."):
-            path = path.split(".", 3)[-1]
-        elif tag.container_name and path.casefold().startswith(tag.container_name.casefold() + "."):
-            path = path[len(tag.container_name) + 1:]
+    is_table = tag.container_kind.casefold() in {"plc_tag_table", "tag_table", "tagtable"}
+    table = tag.container_name if is_table else ""
+    member = _without_table(path, table)
+    match = _NATIVE_PATH.match(path)
+    if member is not None and (not match or len(table) > len(match[1])):
+        path = member
+    elif match and match[2].casefold() == "tags":
+        path = _tag_member(match[3], tag.container_name)
+    elif is_table and path.casefold().startswith("tags."):
+        path = _tag_member(path[5:], table)
     return strict_name(path)
 
 
@@ -150,7 +312,7 @@ def allocate_hmi_name(preferred: str, identity: str, reserved: set[str], *,
     if not allow_hash_fallback:
         raise ValueError(f"实时库变量名「{stem}」重名（不区分大小写），请显式指定其他别名")
     prefix = encoded[:HMI_NAME_BYTES - 22].decode("utf-16-le", errors="ignore")
-    for attempt in range(256):
+    for attempt in range(len(reserved) + 1):
         digest = hashlib.sha256(f"{identity}\0{attempt}".encode("utf-8")).hexdigest()[:10]
         candidate = f"{prefix}_{digest}"
         key = candidate.casefold()

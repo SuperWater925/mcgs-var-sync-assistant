@@ -133,12 +133,12 @@ internal static class DriverApiTests
             inspection.Replace("车间 A.MCS", "车间 B.MCS"),
             inspection.Replace("mcgs_stu", "mcgs_pro"),
             inspection.Replace("\"device_count\":2", "\"device_count\":3"),
-            inspection.Replace("\"device_row\":\"17\"", "\"device_row\":\"1\"")
+            inspection.Replace("\"device_row\":\"17\"", "\"device_row\":\"1\"").Replace("设备1", "设备0")
         })
         {
             transport.Expect(inspect, invalid, arguments);
             await ExpectInvalidReceipt(() => api.InspectHmiDevicesAsync(path, "mcgs_stu", "tia_portal"),
-                "工程或平台不对应、设备数量不符或设备行重复");
+                "工程或平台不对应、设备数量不符或设备身份重复");
         }
 
         const string fields = """
@@ -178,12 +178,16 @@ internal static class DriverApiTests
             transport.Expect("POST /api/bindings", """{"ok":true,"binding":""" + stale + "}", selected);
             await ExpectInvalidReceipt(() => api.SaveBindingAsync(saved), "显式驱动被丢弃或设备行被更换");
         }
-        try
+        var station = selected.Replace("PLC_1", "North/CPU-02");
+        transport.Expect("POST /api/bindings", """{"ok":true,"binding":""" + station.Replace("North/", "South/") + "}", station);
+        await ExpectInvalidReceipt(() => api.SaveBindingAsync(saved with { PlcCpu = "North/CPU-02" }),
+            "同名 CPU 不能被静默保存为另一个站点");
+        foreach (var id in new[] { "inovance_freetag", "future.driver" })
         {
-            await api.SaveBindingAsync(saved with { HmiDriver = "inovance_freetag" });
-            throw new Exception("不兼容绑定不应发起保存请求。");
+            var cross = selected.Replace("siemens_s7plus", id);
+            transport.Expect("POST /api/bindings", """{"ok":true,"binding":""" + cross + "}", cross);
+            Check((await api.SaveBindingAsync(saved with { HmiDriver = id })).HmiDriver == id, "跨协议与新驱动由服务判断");
         }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("不匹配")) { checks++; }
 
         foreach (var missing in new[] { """{"ok":false,"error":"未知接口"}""", "<html>404</html>" })
         {
@@ -196,8 +200,8 @@ internal static class DriverApiTests
         transport.Expect(drivers + "?plc_platform=tia_portal&hmi_platform=mcgs_stu&hmi_driver=siemens_smart200",
             "404", code: HttpStatusCode.NotFound);
         Check(await api.GetDriversAsync("tia_portal", "mcgs_stu", "siemens_smart200") is
-            { IsFallback: true, Compatibility: { Compatible: false, Severity: "error", RecommendedDriver: "siemens_s7plus" } },
-            "旧引擎下仍阻止博图错配 SMART");
+            { IsFallback: true, Compatibility: { Compatible: true, Severity: "warning", RealWriteSupported: false, RecommendedDriver: "siemens_s7plus" } },
+            "旧引擎下保留博图与 SMART 对比能力");
         transport.Expect(drivers + "?hmi_driver=other%2B%26%23", """{"ok":false,"error":"无效驱动参数"}""",
             code: HttpStatusCode.BadRequest);
         await ExpectError(() => api.GetDriversAsync(hmiDriver: "other+&#"), HttpStatusCode.BadRequest, "无效驱动参数");

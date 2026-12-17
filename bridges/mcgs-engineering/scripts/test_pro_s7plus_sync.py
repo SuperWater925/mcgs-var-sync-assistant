@@ -271,6 +271,22 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len({row["request_id"] for row in report["requests"]}), len(self.queue.calls))
         self.assertEqual(report, json.loads((self.output / "online_sync_report.json").read_bytes()))
 
+    def test_unsaved_import_has_only_memory_proof(self):
+        report = self.invoke("--no-save", "--no-compile")
+        self.assertEqual(report["status"], "imported_unsaved")
+        self.assertFalse(report["saved"])
+        self.assertFalse(report["native_compile_verified"])
+        self.assertIn("memory", report["stages"])
+        self.assertNotIn("device-tree-flush", self.queue.calls)
+        self.assertNotIn(pro.ROOT85, self.queue.calls)
+        self.assertEqual(self.project.read_bytes(), b"fixture project")
+
+    def test_without_compile_still_checks_saved_catalog(self):
+        report = self.invoke("--no-compile")
+        self.assertFalse(report["native_compile_verified"])
+        self.assertNotIn(pro.ROOT85, self.queue.calls)
+        self.assertIn("saved", report["stages"])
+
     def test_ap21_reuses_staged_cache(self):
         tia = self.root / "sample.ap21"
         tia.write_bytes(b"marker")
@@ -356,6 +372,40 @@ class SyncTests(unittest.TestCase):
         self.queue.change = change
         self.invoke(success=False)
         self.assertNotIn("device-tree-flush", self.queue.calls)
+
+    def test_readonly_dirty_catalog_marks_actual_status_slot(self):
+        self.queue.typed = False
+        calls = []
+        def inspect(phase, actions, clean):
+            calls.append((phase, clean, [action["kind"] for action in actions]))
+            result = [self.queue.before(action) for action in actions]
+            if phase == "catalog":
+                result[0]["native_device_document_dirty_int32"] = 1
+                result[1]["records"] = [dict(native_id=0, name="State-A", native_type=2),
+                                        dict(native_id=1, name="Pump_通信状态", native_type=1)]
+            else:
+                result[0].update(status_variable_name="state-a", status_variable_id=0)
+            return result
+        session = SimpleNamespace(inspect=inspect, expected_sha=bridge.digest(self.project))
+        result = pro.catalog(session, "catalog", "", None)
+        self.assertEqual(calls, [("catalog", False, ["device-catalog", "data-catalog"]),
+                                 ("catalog_probe", False, [pro.PLAN])])
+        self.assertTrue(result.variables["state-a"]["is_system"])
+        self.assertFalse(result.variables["pump_通信状态"].get("is_system", False))
+
+    def test_status_slot_unbound_or_inconsistent_identity(self):
+        for name, ident in (("", 0xffffffff), ("状态", 8), ("", 7)):
+            with self.subTest(name=name, ident=ident):
+                devices = self.queue.devices()
+                devices["devices"][0].update(status_variable_name=name, status_variable_id=ident)
+                session = SimpleNamespace(inspect=Mock(return_value=[
+                    devices, self.queue.before({"kind": "data-catalog"})]))
+                if name:
+                    with self.assertRaisesRegex(ValueError, "status binding"):
+                        pro.catalog(session, "catalog", "", None)
+                else:
+                    result = pro.catalog(session, "catalog", "", None)
+                    self.assertEqual(result.variables["状态"].get("is_system", False), ident == 7)
 
     def test_probe_when_typed_records_are_separate(self):
         self.queue.typed = False

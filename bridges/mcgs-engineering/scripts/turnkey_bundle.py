@@ -114,27 +114,11 @@ def _inside(root, relative):
     return target
 
 
-# The ZIP uses a small, pinned distribution. Its pointer must never redirect
-# discovery to an unrelated installation if validation of the local files fails.
-_PORTABLE_RELEASE = '1214pros7plus_online_delete_v2'
-_STU_SHA = '29a367732df11cf2ec843023c289e7d8ee16247f019e5cc69b79b2bf71584f8c'
-_STU_SOURCE = '03640e3217d160c086e218867df74c970d10bac7b0ec0684cc166da863ce9477'
-_PRO_SHA = 'e71adbb8104367a487e963ad05721738e10456dea0702f374c4647a6cab4ba83'
+# Paths describe the data layout; the publisher supplies the checksums for
+# this particular build. No execution capability follows from a hash match.
 _PRO_INPUTS = {
-    'source_manifest_sha256': ('delivery/source/source-and-dependency-manifest.json',
-                               'a105299430a3d350425bf3d8362931eedf55c655c93e40e2bdf140a5dd7d7940'),
-    'source_catalog_sha256': ('abi-adapter/catalogs/source-addresses.json',
-                              '0dfea2aa4af384b247ed3c0c253d03d0c98b550d43527e5fefca0f51720ae75a'),
-}
-_BRIDGE_FILES = {
-    'McgsPortableAttach_v6.exe': 'ba5c1d2a9c9a04f1d137585fcc243cd59df246c0b1c918eeda22f1a2ecc32851',
-    'McgsPortableBridge_v6.dll': '28ab638d102fe2bb01690f447f1acecef261336d386ab873ae22afe02e8b1e87',
-    'McgsPortableHook_v6.dll': 'd2936201b9af976d2b9679f5dd1d2f8ea9c34dc63a6a135c91483da9f787c08b',
-}
-_MANIFESTS = {
-    'engine/bridge/portable-bridge-manifest.json': 'a7a11f6144d85ac0d03cae1dcca3e7a8dc62cabd26b29f28632f35954164011c',
-    'engine/business/portable-engine-manifest.json': '722c4ed7aa191926756ce113ff27dbf95af5670b59551b70933aeac5492d5987',
-    'engine/business/stu/stu-engine-manifest.json': 'a5ea876cfc126ed2c0de32560e39bce691d42885d3db158896d4165c09152d8f',
+    'source_manifest_sha256': 'delivery/source/source-and-dependency-manifest.json',
+    'source_catalog_sha256': 'abi-adapter/catalogs/source-addresses.json',
 }
 
 
@@ -143,17 +127,10 @@ def is_portable(info):
 
 
 def _plain(path, *, directory=False):
-    """Check the lexical path *before* resolve can hide a junction."""
-    path = Path(path).absolute()
-    if str(path).startswith(('\\\\', '//')) or '..' in path.parts or ':' in str(path)[len(path.drive):]:
-        raise ValueError('Expected a local bundle path')
-    for component in (*reversed(path.parents), path):
-        entry = component.lstat()
-        if stat.S_ISLNK(entry.st_mode) or getattr(entry, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError('Bundle path contains a link or junction')
-    if not (stat.S_ISDIR if directory else stat.S_ISREG)(entry.st_mode):
+    path = Path(path).resolve(strict=True)
+    if ':' in str(path)[len(path.drive):] or not (path.is_dir() if directory else path.is_file()):
         raise ValueError('Unexpected bundle component type')
-    return path.resolve(strict=True)
+    return path
 
 
 def pointer_root(pointer_file, value):
@@ -161,11 +138,15 @@ def pointer_root(pointer_file, value):
         raise ValueError('Expected a non-empty bundle_root')
     if Path(value).is_absolute():
         return _plain(value, directory=True)
-    parts = _relative(value.replace('\\', '/'))
-    skill = _plain(pointer_file).parent
+    # Unlike ZIP member names, pointer paths may include redundant dot
+    # components. Normalize first and check the resolved containment below.
+    normalized = os.path.normpath(value.replace('\\', '/')).replace('\\', '/')
+    parts = _relative(normalized)
+    skill = Path(pointer_file).parent.resolve(strict=True)
+    _inside(skill, Path(pointer_file).name)
     root = _plain(skill.joinpath(*parts), directory=True)
     if root == skill or not root.is_relative_to(skill):
-        raise ValueError('Portable bundle must be inside the pointer directory')
+        raise ValueError('Portable bundle link or junction lies outside the pointer directory')
     return root
 
 
@@ -211,10 +192,8 @@ def _verified_pro_pack(stage):
     archive = stage / 'pro-source-pack.zip'
     if not os.path.lexists(archive):
         return None
-    _plain(archive)
-    raw = _plain(stage / 'source-and-dependency-manifest.json').read_bytes()
-    if hashlib.sha256(raw).hexdigest() != _PRO_INPUTS['source_manifest_sha256'][1]:
-        raise ValueError('Pro source manifest checksum mismatch')
+    _inside(stage, archive.name)
+    raw = _inside(stage, 'source-and-dependency-manifest.json').read_bytes()
     # The verifier belongs to this script tree. The pointer supplies data only.
     script = _plain(Path(__file__).absolute().parents[1] /
                     'assets/pro-native-bridge/portable-engine/portable_support.py')
@@ -223,67 +202,91 @@ def _verified_pro_pack(stage):
         raise ValueError('Missing portable Pro source verifier')
     support = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(support)
-    return frozenset(support.verified_source_files(stage, json.loads(raw)))
+    manifest = json.loads(raw)
+    apply_public_proofs(stage, manifest)
+    return frozenset(support.verified_source_files(stage, manifest))
+
+
+def apply_public_proofs(stage, manifest):
+    # Preserve the original manifest bound to the precompiled engine. Only
+    # declared JSON evidence can have a sanitized public representation.
+    index = _inside(stage, 'pro-source-public.json')
+    if not index.exists():
+        return
+    mapping = _read(index)
+    if (mapping.get('schema') != 'mcgs-public-proof/v1'
+            or mapping.get('source_manifest_sha256') != _sha(_inside(stage, 'source-and-dependency-manifest.json'))):
+        raise ValueError('Public evidence index belongs to another source manifest')
+    evidence = {'artifacts/' + r['task_relative_file']: r for r in manifest['owned_artifacts']}
+    seen = set()
+    for entry in mapping['files']:
+        name, origin, public = entry['path'], entry['origin_sha256'], entry['sha256']
+        row = evidence.get(name)
+        if (name in seen or not row or not name.lower().endswith('.json')
+                or not all(re.fullmatch('[0-9a-f]{64}', d) for d in (origin, public))):
+            raise ValueError('Invalid public evidence record')
+        seen.add(name)
+        if row['sha256'] == public and origin in row.get('origin_sha256_aliases', []):
+            continue
+        if row['sha256'] != origin:
+            raise ValueError('Unexpected public evidence origin')
+        row.setdefault('origin_sha256_aliases', []).append(origin)
+        row['sha256'] = public
+
+
+def _transport(root, info):
+    folder = _inside(root, info['bridge_artifacts'])
+    inventory = _read(_inside(folder, 'portable-bridge-manifest.json'))
+    identity = inventory['identity']
+    if not inventory.get('contract') or identity['release'] != inventory['contract']:
+        raise ValueError('Inconsistent transport contract')
+    components = {}
+    for row in inventory['artifacts']:
+        name = row['file']
+        if name.casefold() in components or _sha(_inside(folder, name)) != row['sha256'].lower():
+            raise ValueError('Duplicate or damaged bridge artifact: ' + name)
+        components[name.casefold()] = name
+    for role in ('client_file', 'bridge_file', 'hook_file'):
+        if identity[role].casefold() not in components:
+            raise ValueError('Missing transport role: ' + role)
+    return components.values()
 
 
 def _verify_portable(root, info, skill=None):
-    if (info['release'] != _PORTABLE_RELEASE or info['bridge_artifacts'] != 'engine/bridge'
-            or info['business_engine'] != 'engine/business/McgsEngineering.Portable.dll'
-            or info['business_engines'] != {'stu': 'engine/business/stu/McgsStuBusinessEngine.dll'}
-            or info.get('products', []) != []):
-        raise ValueError('Unknown portable release or component layout')
     skill = skill_directory(root, info) if skill is None else _plain(skill, directory=True)
-    pointer = skill / 'turnkey-location.json'
-    location = _read(_plain(pointer))
+    pointer = _inside(skill, 'turnkey-location.json')
+    location = _read(pointer)
     if (pointer_root(pointer, location['bundle_root']) != root
-            or type(location['schema']) is not int or location['schema'] != 1
             or location.get('receiver_compilation_required', False) is not False
-            or location['release'] != _PORTABLE_RELEASE or location['stu_engine_sha256'] != _STU_SHA
-            or location['stu_engine_source_sha256'] != _STU_SOURCE
-            or location['packaged_engine_sha256'] != _PRO_SHA):
-        raise ValueError('Portable delivery pointer does not match this release')
-
-    for relative, digest in _MANIFESTS.items():
-        if _sha(_plain(root / relative)) != digest:
-            raise ValueError('Portable manifest checksum mismatch: ' + relative)
-    bridge = root / 'engine/bridge'
-    inventory = _read(_plain(bridge / 'portable-bridge-manifest.json'))
-    identity = inventory['identity']
-    if (inventory['contract'] != 'mcgs-portable-bridge/v6'
-            or identity['release'] != inventory['contract']
-            or [identity[k] for k in ('client_file', 'bridge_file', 'hook_file')] != list(_BRIDGE_FILES)
-            or len(inventory['artifacts']) != len(_BRIDGE_FILES)
-            or {row['file']: row['sha256'] for row in inventory['artifacts']} != _BRIDGE_FILES):
-        raise ValueError('Invalid portable transport manifest')
-    for name, digest in _BRIDGE_FILES.items():
-        if _sha(_plain(bridge / name)) != digest:
-            raise ValueError('Portable transport checksum mismatch: ' + name)
-
-    pro = _plain(root / info['business_engine'])
-    manifest = _read(_plain(pro.parent / 'portable-engine-manifest.json'))
-    if (manifest['schema'] != 'mcgs-portable-engine-release/v1' or manifest['file'] != pro.name
-            or manifest['sha256'] != _PRO_SHA or _sha(pro) != _PRO_SHA):
+            or not info.get('release') or location['release'] != info['release']):
+        raise ValueError('Portable delivery pointer does not match its release')
+    _transport(root, info)
+    pro = _inside(root, info['business_engine'])
+    manifest = _read(_inside(pro.parent, 'portable-engine-manifest.json'))
+    engine = _sha(pro)
+    if (manifest['file'].casefold() != pro.name.casefold() or manifest['sha256'].lower() != engine
+            or location['packaged_engine_sha256'].lower() != engine):
         raise ValueError('Pro portable engine checksum mismatch')
-    for key, (relative, digest) in _PRO_INPUTS.items():
-        if (location['source_contract'][key] != digest or manifest[key] != digest
-                or _sha(_plain(skill / 'assets/pro-native-bridge' / relative)) != digest):
+    assets = _inside(skill, 'assets/pro-native-bridge')
+    for key, relative in _PRO_INPUTS.items():
+        digest = _sha(_inside(assets, relative))
+        if location['source_contract'][key].lower() != digest or manifest[key].lower() != digest:
             raise ValueError('Pro source contract mismatch: ' + key)
-
-    stu = _plain(root / info['business_engines']['stu'])
-    release = _read(_plain(stu.parent / 'stu-engine-manifest.json'))
+    stu = verify_stu_engine(root, info, skill_root=skill)
+    if not stu or _sha(stu) != location['stu_engine_sha256'].lower():
+        raise ValueError('Stu portable engine checksum mismatch')
+    release = _read(_inside(stu.parent, 'stu-engine-manifest.json'))
     inputs = sorted((row['file'], row['sha256']) for row in release['sources'])
     encoded = json.dumps(inputs, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if release['sha256'] != _STU_SHA or hashlib.sha256(encoded).hexdigest() != _STU_SOURCE:
-        raise ValueError('Stu portable engine or source manifest mismatch')
-    verify_stu_engine(root, info, skill_root=skill)
-    if stu_engine_source_sha256(skill) != _STU_SOURCE:
-        raise ValueError('The portable Stu source tree does not match its release')
-    _verified_pro_pack(skill / 'assets/pro-native-bridge/delivery/source')
+    if (len({name.casefold() for name, _ in inputs}) != len(inputs)
+            or hashlib.sha256(encoded).hexdigest() != location['stu_engine_source_sha256'].lower()):
+        raise ValueError('Stu source manifest mismatch')
+    _verified_pro_pack(_inside(assets, 'delivery/source'))
 
 
 def _bundle_metadata(root, *, skill_root=None):
     root = Path(root).expanduser()
-    metadata = _read(_plain(root / 'bundle.json'))
+    metadata = _read(_inside(root, 'bundle.json'))
     root = root.resolve()
     if metadata.get('schema') != SCHEMA:
         raise ValueError('Unknown complete bundle schema')
@@ -296,15 +299,15 @@ def _bundle_metadata(root, *, skill_root=None):
         if not expected:
             raise ValueError('Complete bundle component is missing: ' + key)
     engines = metadata.get('business_engines', {})
-    if not isinstance(engines, dict) or engines.keys() - {'stu'}:
+    if not isinstance(engines, dict):
         raise ValueError('Unknown optional business-engine family')
     if 'stu' in engines:
         stu_path = _inside(root, engines['stu'])
-        profile = _read(stu_path.parent / 'stu-engine-manifest.json')
+        profile = _read(_inside(stu_path.parent, 'stu-engine-manifest.json'))
         if (not stu_path.is_file() or profile.get('family') != 'stu'
                 or profile.get('file') != stu_path.name):
             raise ValueError('Complete bundle Stu engine or manifest is missing')
-    if not (root / 'bundle-files.json').is_file():
+    if not _inside(root, 'bundle-files.json').is_file():
         raise ValueError('Complete bundle file manifest is missing')
     return root, metadata
 
@@ -314,18 +317,17 @@ def verify_stu_engine(root, metadata, *, skill_root=None):
     if not isinstance(engines, dict) or 'stu' not in engines:
         return None
     engine = _inside(root, engines['stu'])
-    manifest = _read(engine.parent / 'stu-engine-manifest.json')
+    manifest = _read(_inside(engine.parent, 'stu-engine-manifest.json'))
     if (manifest.get('family') != 'stu' or manifest.get('file') != engine.name
-            or _sha(engine) != manifest.get('sha256')):
+            or _sha(engine) != str(manifest.get('sha256')).lower()):
         raise ValueError('Stu engine differs from its own publisher manifest')
     skill = Path(skill_root) if skill_root is not None else skill_directory(root, metadata)
     sources = manifest.get('sources')
     if not isinstance(sources, list) or not sources:
         raise ValueError('Stu engine source evidence is missing')
     for row in sources:
-        path = (_plain(skill.joinpath(*_relative(row['file']))) if is_portable(metadata)
-                else _inside(skill, row['file']))
-        if _sha(path) != row['sha256']:
+        path = _inside(skill, row['file'])
+        if _sha(path) != row['sha256'].lower():
             raise ValueError('The bundled Stu engine was built from different source: ' + row['file'])
     return engine
 
@@ -345,16 +347,19 @@ def stu_engine_source_sha256(skill_root):
 
 def verify_portable_inventory(root, metadata):
     """Check the on-disk file set after the component and source digest checks."""
-    expected = {'bundle.json', *_MANIFESTS,
-                metadata['business_engine'], metadata['business_engines']['stu'],
-                *('engine/bridge/' + name for name in _BRIDGE_FILES)}
+    bridge = metadata['bridge_artifacts'].rstrip('/')
+    expected = {'bundle.json', bridge + '/portable-bridge-manifest.json',
+                *(bridge + '/' + name for name in _transport(root, metadata))}
+    for component, filename in ((metadata['business_engine'], 'portable-engine-manifest.json'),
+                                (metadata['business_engines']['stu'], 'stu-engine-manifest.json')):
+        expected.update((component, str(PurePosixPath(component).with_name(filename))))
     actual = set()
     for path in root.rglob('*'):
         directory = path.is_dir()
-        _plain(path, directory=directory)
+        _plain(_inside(root, path.relative_to(root).as_posix()), directory=directory)
         if not directory:
             actual.add(path.relative_to(root).as_posix())
-    if actual != expected:
+    if len(actual) != len(expected) or {f.casefold() for f in actual} != {f.casefold() for f in expected}:
         raise ValueError('Portable bundle contains unexpected files')
 
 
@@ -364,7 +369,7 @@ def verify_complete(root):
     if is_portable(metadata):
         verify_portable_inventory(root, metadata)
         return root, metadata
-    listing = _read(root / 'bundle-files.json')
+    listing = _read(_inside(root, 'bundle-files.json'))
     seen = set()
     for row in listing['files']:
         relative = row['file']

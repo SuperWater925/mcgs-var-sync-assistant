@@ -1,6 +1,7 @@
 """Pro ObjData notes and the corresponding native data-edit field."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,16 +22,14 @@ def comment(value):
         size = len(text.encode("utf-16le"))
     except UnicodeEncodeError:
         raise ValueError("Pro 注释不是有效的 UTF-16 文本") from None
-    require("\0" not in text and size <= 8192,
-            "Pro 注释不允许包含 NUL 或超过 4096 个 UTF-16 单元")
-    return text
+    return text.encode("utf-16-le")[:8192].decode("utf-16-le", errors="ignore")
 
 
 def validate_item(item):
     old, new = item.old_tag, item.new_tag
     require(old and new and old.canonical_key == new.canonical_key == item.canonical_key
             and old.hmi_var_name == item.hmi_var_name and not protected_name(item.hmi_var_name)
-            and old.hmi_channel_path and old.hmi_channel_path.split(".")[-1] not in ("通讯状态", "通信状态")
+            and old.hmi_channel_path
             and old.mcgs_kind == new.mcgs_kind and new.mcgs_kind in (1, 2, 3)
             and old.canonical_type == new.canonical_type and old.access == new.access
             and type(old.hmi_var_id) is int and old.hmi_var_id == item.hmi_var_id
@@ -104,8 +103,16 @@ def online_actions(before, edits, preview):
         if preview and row["id"] is None:
             require(text and key not in variables and path not in before.channels, "Pro 新增注释前像不符")
             continue
-        prior, ch = variables[key], before.channels[path]
-        require(prior["native_id"] == row["id"] == ch["var_id"] and type(row["id"]) is int
+        prior = variables[key]
+        if preview and path not in before.channels:
+            # Import may bind a new channel to a pre-existing object. Its
+            # channel identity is checked again after the import and before edit.
+            require(not prior.get("is_system") and prior["native_id"] == row["id"]
+                    and prior["native_type"] == row["kind"] and prior["name"] == row["alias"]
+                    and prior.get("comment") == row["before"], "Pro 复用变量预检前像不符")
+            continue
+        ch = before.channels[path]
+        require(not prior.get("is_system") and prior["native_id"] == row["id"] == ch["var_id"] and type(row["id"]) is int
                 and prior["name"] == row["alias"] == ch["var_name"]
                 and prior["native_type"] == row["kind"] == ch["var_type"] and row["kind"] in (1, 2, 3)
                 and isinstance(prior.get("comment"), str) and prior["comment"] == row["before"],

@@ -22,7 +22,8 @@ sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "native")]
 import mcs_device_s7plus as codec
 from mcs_device_freetag import MfcString, TlvContainer, TlvEntry, make_device_objdata_record
 from s7plus_channels import TagMapEntry, encode_tag_map, native_import_record
-from s7plus_aglink import DRIVER_FILES, create_cache
+from s7plus_aglink import create_cache
+DRIVER_FILES = ("AGLink40.dll", "optional-build.dll")
 from s7plus_native_source import _read_receipt, _records
 import 对象归档 as objdata
 
@@ -145,7 +146,9 @@ class TestOfflineS7PlusSync(unittest.TestCase):
     def test_wrong_driver_fails(self):
         wnd, _ = fixture(compressed=False)
         other = wnd.replace("Siemens".encode("utf-16-le"), "Private".encode("utf-16-le"))
-        self.assertFalse(codec.is_s7plus_archive(other))
+        self.assertTrue(codec.is_s7plus_archive(other))
+        self.assertEqual(codec.checked_archive(other).encode(), other)
+        other = other.replace("S7plus".encode("utf-16-le"), "OtherX".encode("utf-16-le"))
         with self.assertRaisesRegex(ValueError, "unexpected driver path"):
             codec.checked_archive(other)
 
@@ -155,18 +158,25 @@ class TestOfflineS7PlusSync(unittest.TestCase):
             with self.subTest(length=len(corrupt)), self.assertRaises(ValueError):
                 codec.checked_archive(corrupt)
 
-    def test_unknown_tlv_not_silently_roundtripped(self):
+    def test_unknown_tlv_roundtrips_and_duplicate_required_entry_is_rejected(self):
         wnd, _ = fixture()
         device = codec.checked_archive(wnd)
         device.device.driver.outer.entries[3] = TlvEntry(100, b"fixture")
-        with self.assertRaisesRegex(ValueError, "directory entries"):
+        changed = device.encode()
+        self.assertEqual(codec.checked_archive(changed).encode(), changed)
+        device.device.driver.outer.entries.append(TlvEntry(10, b"duplicate"))
+        with self.assertRaisesRegex(ValueError, "directory entries|entry_id=10"):
             codec.checked_archive(device.encode())
 
-    def test_multiple_top_level_devices_fail_closed(self):
+    def test_multiple_top_level_devices_roundtrip_and_truncated_vector_rejected(self):
         wnd, _ = fixture(compressed=False)
         start = len(struct.pack("<IBd", 4, 5, 12345.6)) + len(MfcString.new(DOC).encode())
         invalid = wnd[:start] + b"\x02\0" + wnd[start + 2:]
-        with self.assertRaisesRegex(ValueError, "unsupported device count"):
+        valid = invalid + wnd[start + 2:]
+        archive = codec.checked_archive(valid)
+        self.assertEqual(archive.encode(), valid)
+        self.assertEqual(len(archive.spans), 2)
+        with self.assertRaises(ValueError):
             codec.checked_archive(invalid)
 
     def test_default_groups_object_linkage_and_four_proofs(self):
@@ -235,8 +245,9 @@ class TestOfflineS7PlusSync(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binding"):
             plan(wnd, od)
 
-    def test_explicit_empty_duplicate_unknown_and_definition_refused(self):
-        for paths in ([], [INPUT, INPUT], ["PLC.Tags.Unknown"], [PLACEHOLDER], [UDT]):
+    def test_explicit_empty_no_add_and_invalid_paths_refused(self):
+        self.assertEqual(plan(explicit_tags=[])["added_channel_count"], 0)
+        for paths in ( [INPUT, INPUT], ["PLC.Tags.Unknown"], [PLACEHOLDER], [UDT]):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 plan(explicit_tags=paths)
 
@@ -385,7 +396,9 @@ class TestOfflineS7PlusSync(unittest.TestCase):
             plan(native=incomplete)
 
     def test_direct_ap20_and_ap21_alias_preserve_immutable_inputs(self):
-        for suffix, expected in ((".ap20", [".ap20"]), (".ap21", [".ap21", ".ap20"])):
+        for suffix, expected in ((".ap20", [".ap20"]), (".ap21", [".ap21", ".ap20"]),
+                                 (".ap24_1", [".ap24_1", ".ap20"]), (".als22", [".als22", ".ap20"]),
+                                 (".ams19", [".ams19"]), (".ap15_1", [".ap15_1"])):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 staged = root / "source"
@@ -407,7 +420,7 @@ class TestOfflineS7PlusSync(unittest.TestCase):
                     self.assertFalse(source.is_relative_to(staged))
                     self.assertEqual(source.read_bytes(), project.read_bytes())
                     visited.append(source.suffix)
-                    if source.suffix == ".ap21":
+                    if len(visited) == 1 and len(expected) > 1:
                         return subprocess.CompletedProcess(args, 3, "load=0xFFFA0075", "")
                     Path(args[4]).write_bytes(codec.AGLINK_HEADER + b"test")
                     return subprocess.CompletedProcess(args, 0, "load=0x00000000 root_nonnull=True", "")
@@ -415,8 +428,8 @@ class TestOfflineS7PlusSync(unittest.TestCase):
                 with patch("s7plus_aglink.run_command", side_effect=command):
                     result = create_cache(project, vendor, root / "run", 30)
                 self.assertEqual(visited, expected)
-                self.assertEqual(result["cache"]["mode"], "direct_ap20" if suffix == ".ap20" else "alias_ap20")
-                self.assertEqual([item.name for item in staged.glob("*.ap*")], [project.name])
+                self.assertEqual(result["cache"]["mode"], "direct_" + suffix[1:] if len(expected) == 1 else "alias_ap20")
+                self.assertEqual([item.name for item in staged.iterdir() if item.is_file()], [project.name])
                 self.assertEqual(project.read_bytes(), b"metadata")
 
     def test_activation_timeout_does_not_retry_via_alias(self):

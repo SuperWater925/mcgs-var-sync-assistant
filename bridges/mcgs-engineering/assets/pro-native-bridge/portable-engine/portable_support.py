@@ -54,7 +54,13 @@ def preparation_input_sha256(stage=None, abi_catalog=None, module_overrides=None
         "delivery_config": ROOT / "delivery/device-entry-v2/native_delivery_config.py",
     }
     sources.update((file.relative_to(ROOT).as_posix(), file) for file in adapter.glob("*.py"))
+    if _plain_entry(source_stage / _PUBLIC_INDEX):
+        sources["public_proofs"] = source_stage / _PUBLIC_INDEX
+        sources["public_verifier"] = _BUNDLE_VERIFIER
     checksums = {name: digest(file.read_bytes()) for name, file in sorted(sources.items())}
+    if _plain_entry(source_stage / SOURCE_PACK):
+        with (source_stage / SOURCE_PACK).open("rb") as stream:
+            checksums["source_pack"] = hashlib.file_digest(stream, "sha256").hexdigest()
     overrides = sorted((name, str(Path(path).resolve())) for name, path in (module_overrides or {}).items())
     return digest(encoded({"schema": 1, "decoder": decoder_version, "sources": checksums,
                            "module_overrides": overrides}))
@@ -83,6 +89,9 @@ def source_key(row, kind="a"):
 
 
 SOURCE_PACK = "pro-source-pack.zip"
+_PUBLIC_INDEX = "pro-source-public.json"
+# Always get verifier code from this distribution, never from the chosen data stage.
+_BUNDLE_VERIFIER = ROOT.parent.parent / "scripts/turnkey_bundle.py"
 # The published inventory is ~7 MiB, with no individual file over 1 MiB.
 _MAX_FILE = 8 << 20
 _MAX_TOTAL = 32 << 20
@@ -159,6 +168,30 @@ def _packed_inputs(path, expected):
         raise ValueError("Invalid Pro source archive: " + str(exc)) from exc
 
 
+def _public_inventory(stage, manifest):
+    """Apply the publisher's proof map to a private copy until every byte is verified."""
+    contract = stage / "source-and-dependency-manifest.json"
+    need(_plain_entry(contract), "Missing original Pro source manifest")
+    need(_BUNDLE_VERIFIER.is_file(), "Missing bundled public evidence verifier")
+    spec = importlib.util.spec_from_file_location("_mcgs_public_verifier", _BUNDLE_VERIFIER)
+    need(spec and spec.loader, "Cannot load bundled public evidence verifier")
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    raw = contract.read_bytes()
+    candidate = json.loads(raw)
+    try:
+        original = _source_inventory(candidate, False)
+        verifier.apply_public_proofs(stage, candidate)
+        expected = _source_inventory(candidate, False)
+        changed = {name for name in expected if original[name] != expected[name]}
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid Pro source manifest or public evidence index") from exc
+    # Turnkey may have applied the same map already. Do not accept a different
+    # source snapshot, nor accumulate more aliases with each validation.
+    need(manifest == candidate or manifest == json.loads(raw), "Different Pro source manifest supplied")
+    return candidate, expected, changed
+
+
 def verified_source_files(stage, manifest, *, sources_only=False):
     """Read a single immutable byte snapshot, keyed relative to delivery/source.
 
@@ -167,7 +200,11 @@ def verified_source_files(stage, manifest, *, sources_only=False):
     """
     stage = Path(stage).absolute()
     need(_plain_entry(stage, directory=True), "Missing Pro source directory")
-    expected = _source_inventory(manifest, sources_only)
+    candidate, changed = None, ()
+    if not sources_only and _plain_entry(stage / _PUBLIC_INDEX):
+        candidate, expected, changed = _public_inventory(stage, manifest)
+    else:
+        expected = _source_inventory(manifest, sources_only)
     archive = stage / SOURCE_PACK
     packed = _packed_inputs(archive, expected) if _plain_entry(archive) else {}
     # Check directories once, stopping at the first missing component. In
@@ -197,6 +234,16 @@ def verified_source_files(stage, manifest, *, sources_only=False):
         total += len(raw)
         need(total <= _MAX_TOTAL, "Pro source inputs exceed limits")
         result[name] = raw
+    if candidate is not None:
+        for name in changed:
+            evidence = json.loads(result[name])
+            help_info = evidence.get("local_official_help") if isinstance(evidence, dict) else None
+            need(isinstance(help_info, dict) and help_info.get("path") == "",
+                 "Public Pro evidence must have a cleared local help path: " + name)
+        # Keep compile-time pins available to downstream dependency resolution.
+        # Never change the original manifest on disk, even for a failed read.
+        declared_aliases(candidate, {})
+        manifest["owned_artifacts"] = candidate["owned_artifacts"]
     return result
 
 

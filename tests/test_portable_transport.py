@@ -16,6 +16,7 @@ from engine.adapters.hmi import stu_daemon, stu_python, tool_runner
 
 class PortableTransport(unittest.TestCase):
     def setUp(self):
+        self.shells = {path for name in ("pwsh", "powershell.exe") if (path := shutil.which(name))}
         self.work = Path(self.enterContext(TemporaryDirectory())).resolve() / "便携 中文"
         self.skill = self.work / "bridges/mcgs-engineering"
         self.scripts = self.skill / "scripts"
@@ -73,9 +74,10 @@ def main():
 
     def test_repository_clients_can_parse_help_with_no_vendor_or_installed_interpreter(self):
         source = Path(__file__).resolve().parents[1] / "bridges/mcgs-engineering/scripts"
-        for name in ("turnkey.py", "turnkey_installation.py", "sync_plc_to_hmi_online.py",
-                     "stu_native_client.py", "stu_project_lifecycle.py"):
-            shutil.copyfile(source / name, self.scripts / name)
+        for module in (*source.rglob("*.py"), *source.joinpath("native").glob("*.json")):
+            destination = self.scripts / module.relative_to(source)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(module, destination)
         commands = [
             ["turnkey", "prepare-online", "--family", "stu", "--no-download", "--help"],
             ["sync-plc-online", "sync", "--family", "pro", "--help"],
@@ -114,9 +116,42 @@ def main():
             # Compare synthetic fingerprints only. No project, COM provider or editor.
             sample = self.work / "指纹 样例.json"
             sample.write_text(json.dumps(dict(sha256="a" * 64, fingerprints={"System": {"ObjData": {}}})))
-            result = mcgs_stu_bridge._ps(self.work, "compare", "-Left", sample, "-Right", sample)
-            self.assertTrue(result["equal"])
-            self.assertFalse(result["source_written"])
+            for provider in ("auto", "Microsoft.Jet.OLEDB.4.0", "Microsoft.ACE.OLEDB.23.0"):
+                with self.subTest(provider=provider):
+                    result = mcgs_stu_bridge._ps(self.work, "compare", "-Left", sample, "-Right", sample,
+                                                 "-Provider", provider)
+                    self.assertTrue(result["equal"])
+                    self.assertFalse(result["source_written"])
+
+    def test_local_pointer_takes_precedence_over_unrelated_bundles(self):
+        source = Path(__file__).resolve().parents[1] / "bridges/mcgs-engineering"
+        launcher = self.skill / "run.ps1"
+        shutil.copyfile(source / "run.ps1", launcher)
+        script = self.scripts / "turnkey.py"
+        script.write_text("import os,sys,json; print(json.dumps([os.environ['MCGS_BUNDLE_ROOT'],sys.argv[1:]]))")
+        unrelated = self.work / "other"
+        unrelated.mkdir()
+        for directory in (self.bundle, unrelated):
+            (directory / "bundle.json").write_text(json.dumps({"schema": "mcgs-turnkey-bundle/v1", "portable": True}))
+        env = dict(os.environ, MCGS_BUNDLE_ROOT=str(unrelated), MCGS_PYTHON=sys.executable)
+        expected = self.bundle.resolve()
+        if os.name == "nt":
+            self.assertTrue(self.shells)
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                command = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                           "-File", str(launcher), "turnkey", "--help"]
+                result = subprocess.run(command, capture_output=True, env=env, cwd=self.work, timeout=20,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selected, arguments = json.loads(result.stdout)
+                self.assertEqual(Path(selected).resolve(), expected)
+                self.assertEqual(arguments, ["--help"])
+                invalid = subprocess.run([*command, "--bundle-root", str(unrelated)], capture_output=True,
+                                         env=env, cwd=self.work, timeout=20,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertFalse(invalid.stdout.strip())
 
     def test_missing_portable_script_never_invokes_the_legacy_launcher(self):
         command = [*tool_runner.bridge_command(self.skill), "baseline"]

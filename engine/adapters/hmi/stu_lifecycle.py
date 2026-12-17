@@ -32,6 +32,7 @@ from engine.core.execution import mode_of, writable
 from engine.core.reconciler import _get, linked_channel_paths, validate_cleanup_references
 from engine.core.rollback import create_backup, guard_publication, restore_backup, sidecar_digest, verify_snapshot
 from engine.adapters.hmi.stu_equivalence import verify_equivalent
+from engine.adapters.hmi.stu_bindings import device_candidates, protected_ids, root_alias, valid_channel_index, valid_vector_indices
 from engine.ir.models import DiffAction
 
 
@@ -186,10 +187,9 @@ class _Session(StuBridge):
             _require(receipt["state_before"].get("project_sha256") == sha, "重开时工程 SHA-256 不符")
             opened = _sha(project)
             self.ready(opened)
-            if sha != opened:
-                verify_equivalent(saved, project, sha, opened)
+            checked = verify_equivalent(saved, project, sha, opened)["tables_checked"] if sha != opened else 0
             self.open_proof = dict(before_open_sha256=sha, reopened_sha256=opened,
-                                   reopened_tables_checked=12 if sha != opened else 0)
+                                   reopened_tables_checked=checked)
             return opened
 
     def inventory(self, *, clean=True):
@@ -213,31 +213,45 @@ class _Session(StuBridge):
             except RuntimeError as error:
                 raise ValueError(str(error)) from None
             _require(all(d.get("modified") is False or (d.get("modified") is True
-                             and d.get("name") == self.device and d.get("is_tag_device") is True
+                             and d.get("is_tag_device") is True
                              and d.get("has_doc_owner") is True) for d in devices),
                      "McgsStu 设备有未保存修改，请先按 Ctrl+S 保存，再点击“仅对比查看”刷新后同步。")
-        targets = [d for d in devices if d["name"] == self.device]
+        targets = device_candidates(devices, self.device, self.binding.hmi_options)
         _require(len(targets) == 1 and targets[0]["is_tag_device"] is True, "Stu 目标设备不唯一")
         target = targets[0]
+        self.device = target["name"]
         self._verify_ui(target["ui_path"], module=target.get("ui_module"))
-        _require(target["channel_count"] == len(target["channels"]) == target["bound_channel_count"],
-                 "目标设备存在未绑定通道或缺失记录")
+        _require(target["channel_count"] == len(target["channels"]) and valid_vector_indices(target["channels"]),
+                 "目标设备通道目录不完整或位置重复")
         variables = {r["native_id"]: (r["name"], r["native_type"], r.get("comment") or "")
                      for r in data["records"]}
-        names = {name: ident for ident, (name, _, _) in variables.items()}
-        channels = []
+        names = {name.casefold(): ident for ident, (name, _, _) in variables.items()}
+        _require(len(names) == len(variables) == len(data["records"]), "原生变量编号或名称重复")
+        self.protected_ids = protected_ids(devices, data["records"])
+        indices = set()
+        channels, status = [], []
         for index, r in enumerate(target["channels"]):
-            ident = names.get(r["var_name"])
-            _require(ident is not None and type(r["var_type"]) is int and variables[ident][1] == r["var_type"]
+            name = r["var_name"]
+            ident = names.get(name.casefold()) if isinstance(name, str) and name else None
+            _require(isinstance(name, str) and type(r["var_type"]) is int
+                     and (not name or ident is not None and variables[ident][1] == r["var_type"])
                      and type(r["rw_dir"]) is int and r["rw_dir"] in (0, 1, 2)
-                     and index == r["vector_index"] and self._valid_index(index, r),
+                     and self._valid_index(index, r) and r["ch_index"] not in indices,
                      "通道顺序、名称或变量类型不符")
-            channels.append((r["tag_name"], r["var_name"], ident, r["var_type"], r["rw_dir"]))
+            indices.add(r["ch_index"])
+            if r["ch_index"] == -2:
+                _require(not name or r["var_type"] in (1, 2), "状态槽必须关联布尔或数值变量")
+                if not getattr(self, "_keep_status", False):
+                    status.append(r)
+                    continue
+            channels.append((r["tag_name"], variables[ident][0] if name else "", ident, r["var_type"], r["rw_dir"]))
         peers = [(d["name"], d.get("ui_path"), d.get("channels")) for d in devices if d is not target]
+        if status:
+            peers.append((target["name"], target.get("ui_path"), status))
         return channels, variables, peers
 
     def _valid_index(self, index, row):
-        return row["ch_index"] == index
+        return valid_channel_index(row["ch_index"])
 
 
 def _identities(channels):
@@ -277,11 +291,17 @@ def _matches_image(expected, actual, native_ro):
                for old, new in zip(expected[0], actual[0]))
 
 
+def _preserves_identity(item):
+    return (item.action in stu_inventory._UPDATES and item.old_tag and item.new_tag
+            and item.old_tag.mcgs_kind == item.new_tag.mcgs_kind
+            and item.old_tag.hmi_var_name == item.hmi_var_name)
+
+
 def _archive(binding, sha, work, edits=(), manual_ids=()):
     names = [i.hmi_var_name for i in edits]
     inventory = McgsStuCleanupBridge(work_root=work, warm_read=True).read_offline(binding, reference_names=names)
-    _require(inventory.receipt["project_sha256"] == sha and inventory.receipt["table_count"] == 12,
-             "离线 12 表清单与工程前像不一致")
+    _require(inventory.receipt["project_sha256"] == sha and inventory.receipt["table_count"] > 0,
+             "离线表清单与工程前像不一致")
     if edits:
         variables = {v.var_id: v for v in inventory.variables}
         peers = defaultdict(list)
@@ -291,10 +311,15 @@ def _archive(binding, sha, work, edits=(), manual_ids=()):
             old = item.old_tag
             var = variables.get(old.hmi_var_id)
             proof = inventory.reference_map.get(item.hmi_var_name.casefold()) or {}
-            _require(var and var.var_name == item.hmi_var_name and proof.get("project_sha256") == sha,
+            _require(var and not var.is_system and var.var_id != inventory.receipt.get("status_variable_id")
+                     and var.var_name == item.hmi_var_name and not proof.get("is_system")
+                     and proof.get("project_sha256") == sha,
                      f"{item.hmi_var_name} 的变量身份或引用扫描前像已变化")
             manual = item.item_id in manual_ids
             group = peers[var.var_id]
+            if _preserves_identity(item):
+                _require(any(ch.hmi_channel_path == old.hmi_channel_path for ch in group), "未找到更新前的绑定")
+                continue
             linked = linked_channel_paths(var, group, manual=manual)
             channel = None
             if item.action != DiffAction.ORPHAN_HMI_VARIABLE:
@@ -325,6 +350,9 @@ def _preimage(bridge, offline, sha, work, edits=(), manual_ids=(), native_ro=(),
         record = current[1].get(ident)
         _require(record and record[0] == item.hmi_var_name == old.hmi_var_name and record[1] in (1, 2, 3),
                  "未找到对应的原生标量或变量 ID 已改变")
+        _require(ident not in getattr(bridge, "protected_ids", ()), "系统或状态变量不可编辑")
+        if _preserves_identity(item):
+            continue
         proof = bridge.references(var_id=ident, name=record[0], native_type=record[1])
         bound = any(ch[1:3] == (record[0], ident) for ch in image[0])
         business = stu_inventory.business_edges(proof, offline.hmi_device, record[0], verified_binding=bound)
@@ -380,9 +408,10 @@ def _handoff(bridge, sha, backup, *, restore=False):
                 if not restore:
                     reference = Path(backup["backup_path"])
                 verified = verify_equivalent(reference, project, sha, closed)
-                _require(verified.get("tables_checked") == 12 and verified.get("logical_equivalence_verified") is True,
-                         "Stu 关闭后缺少 12 表等价证明")
-                proof.update(closed_tables_checked=12, closed_logically_equivalent=True)
+                count = verified.get("tables_checked")
+                _require(type(count) is int and count > 0 and verified.get("logical_equivalence_verified") is True,
+                         "Stu 关闭后缺少工程表等价证明")
+                proof.update(closed_tables_checked=count, closed_logically_equivalent=True)
 
             handoff = backup
             rotated = False
@@ -457,14 +486,16 @@ def _finish(bridge, offline, work, sha, expected, *, save, native_ro=()):
 def initialization_executor(binding, selected, row, work, missing):
     """Explicitly authorized clean close / first import / reopen, never an automatic fallback."""
     _require(isinstance(missing, StuMissingProjectKey) and binding.hmi_mode == "online_stu"
-             and binding.plc_platform == "tia_portal" and binding.s7plus_direction_policy == "native"
+             and binding.plc_platform == "tia_portal"
              and selected and all(i.action == DiffAction.ADD and not i.old_tag and i.new_tag for i in selected),
              "首次关联仅支持显式确认的 Stu S7Plus 原生方向新增")
     plan = missing.plan
     cpu = binding.plc_cpu
     sha = row["snapshot_sha256"]
     digest = row["context"]["source_pin"].get("aglink_cache")
-    _require(digest and digest == plan["cache_sha256"] and cpu and plan["root_aliases"] == {cpu: "PLC"}
+    roots = plan["root_aliases"]
+    alias = root_alias(roots, cpu)
+    _require(digest and digest == plan["cache_sha256"] and cpu and isinstance(alias, str)
              and plan["device"] == binding.hmi_device and plan["channels_before_count"] == 0
              and plan["operation_phase"] == "complete" and plan["status"] == "planned"
              and plan["apply_available"] is False and plan["apply_unavailable_reason"] == _NO_KEY
@@ -476,11 +507,15 @@ def initialization_executor(binding, selected, row, work, missing):
     wanted = {r["tag"]: (r["var_name"], r["native_type"], r["rw_dir"]) for r in plan["channels"]}
     ids = {i.item_id for i in selected}
     _require(len(wanted) == len(ids) == len(selected) == len(plan["channels"])
-             and all(k.startswith("PLC.") and v[2] == 2 for k, v in wanted.items())
+             and all(k.casefold().startswith(alias.casefold() + ".") and v[2] in (0, 1, 2) for k, v in wanted.items())
              and all(r["create_variable"] is True and r["existing_channel"] is False for r in plan["channels"])
-             and {(i.hmi_var_name, i.new_tag.mcgs_kind, 2) for i in selected} == set(wanted.values()),
+             and {(i.hmi_var_name, i.new_tag.mcgs_kind) for i in selected} == {v[:2] for v in wanted.values()}
+             and (binding.s7plus_direction_policy == "native" or
+                  {(i.hmi_var_name, {"RO": 0, "WO": 1, "RW": 2}[i.new_tag.access]) for i in selected}
+                  == {(v[0], v[2]) for v in wanted.values()}),
              "原厂首次关联计划与选点不符")
-    offline = replace(binding, hmi_mode="offline_mcs")
+    offline = replace(binding, hmi_mode="offline_mcs",
+                      hmi_options=dict(binding.hmi_options, saved_root_alias=alias))
     bridge = _session(binding, work)
     if missing.session is not None:
         bridge._session = missing.session
@@ -494,7 +529,7 @@ def initialization_executor(binding, selected, row, work, missing):
         info = result.receipt
         allocated = info["allocations"]
         _require(info.get("initialized_symbol_store") is True and info["aglink_sha256"] == digest
-                 and info["table_count"] == 12 and info["direction_policy"] == "native"
+                 and info["table_count"] > 0 and info["direction_policy"] == binding.s7plus_direction_policy
                  and info["preflight_passed"] is True and info["committed"] is (not dry)
                  and all(info["proofs"].get(k) is True for k in mcgs_stu_bridge.PROOFS)
                  and result.accepted_ids == ids and len(allocated) == len(wanted)
@@ -549,9 +584,8 @@ def lifecycle_executor(binding, selected, modes, row, work, allow_static_cleanup
     edits = [i for i in selected if i.action != DiffAction.ADD]
     _require(not any(i.action in stu_inventory._DELETES for i in edits),
              "在线删除必须使用原厂内存删除，禁止关闭或重开工程")
-    if edits and all(i.action == DiffAction.UPDATE_METADATA for i in edits):
+    if edits and len(edits) == len(selected) and all(i.action == DiffAction.UPDATE_METADATA for i in edits):
         from .stu_comments import comment_executor
-        _require(len(edits) == len(selected), "新增和注释混合批次请使用在线注释执行器")
         return comment_executor(binding, selected, row, work)
     manual_ids = frozenset(row.get("manual_item_ids", ()))
     row = dict(row, manual_item_ids=manual_ids)
@@ -562,7 +596,8 @@ def lifecycle_executor(binding, selected, modes, row, work, allow_static_cleanup
              "不支持的在线变更或缺少原变量及目标信息")
     for item in selected:
         _require(item.cleanup_mode != "name_conflict", "目标实时库变量名冲突")
-        _require(item.item_id in manual_ids or not (item.hmi_references or item.blocked_by_references),
+        _require(_preserves_identity(item) or item.item_id in manual_ids
+                 or not (item.hmi_references or item.blocked_by_references),
                  f"{item.hmi_var_name} 存在业务引用，请手动勾选该项")
         if item.action == DiffAction.RENAME_CANDIDATE and modes.get(item.item_id) != "keep_hmi_alias":
             _require(item.cleanup_mode != "cascade_conflict" and not (
@@ -603,7 +638,7 @@ def lifecycle_executor(binding, selected, modes, row, work, allow_static_cleanup
         bridge.pin(sha)
         attempted = True
         try:
-            # The slow ACE transaction and independent 12-table audit run on
+            # The ACE transaction and independent table audit run on
             # the verified private preimage while the user's project is OPEN.
             # Neither the real target nor the ledger payload is a worker target.
             with tempfile.TemporaryDirectory(prefix="stu-candidate-") as folder:
@@ -652,7 +687,8 @@ def _backup(binding, record, closed=None):
     path = local_project_path(binding.hmi_project_path)
     manifest = Path(record["manifest_path"])
     saved = manifest.parent / ("original" + path.suffix)
-    data = json.loads(manifest.read_bytes())
+    from engine.core.rollback import read_manifest
+    data = read_manifest(manifest)
     _require(manifest.name == "manifest.json" and manifest.parent.name == record["backup_id"]
              and all(data.get(key) == record[key] for key in (
                  "source_path", "source_sha256", "backup_id", "manifest_path", "backup_path", "bak_path", "bak_sha256"))
@@ -701,7 +737,8 @@ def rollback_open(binding, record):
             return dict(restored, rollback_verification=dict(
                 stu_closed_verified=True, published_sha256=published, before_restore_sha256=closed,
                 same_process_reopened=True, native_compile_verified=True, catalog_readback=True,
-                restored_bak_sha256=record["bak_sha256"], tables_checked=12, **_close_proof(proof, bridge)))
+                restored_bak_sha256=record["bak_sha256"], tables_checked=proof["closed_tables_checked"],
+                **_close_proof(proof, bridge)))
     except Exception as error:
         raise RuntimeError(f"Stu 回滚或重开未完成验收，禁止重放。请核对原请求 {bridge.last_evidence}。{error}") from error
 

@@ -27,7 +27,8 @@ internal static class ReviewSelectionTests
         var columns = grid.Elements().Single(x => x.Name.LocalName == "DataGrid.Columns").Elements().ToArray();
         var first = columns.First();
         Check(first.Descendants().Count(x => x.Name.LocalName == "CheckBox") == 2, "首列同时提供列头和单行勾选");
-        Check(columns.Length == 6 && columns.Sum(x => (int)x.Attribute("MinWidth")!) <= 848 &&
+        Check(columns.All(x => (int)x.Attribute("MinWidth")! > 0) &&
+            (string?)grid.Attribute("ScrollViewer.HorizontalScrollBarVisibility") == "Auto" &&
             columns.Skip(1).Select(x => (string?)x.Attribute("Header")).SequenceEqual(
                 ["修改内容", "PLC 变量", "触摸屏变量名", "类型", "画面使用情况"]),
             "窄窗口仍能容纳勾选列和五个中文标题");
@@ -61,20 +62,20 @@ internal static class ReviewSelectionTests
         list.Choose(PickMode.SafeOnly);
         Check(Picked() is ["clean", "own", "add"], "仅选可自动同步项替换全选范围");
         list.Filter("DELETE", 0);
-        Check(!rows[4].Selected && list.Visible.Length == 4, "隐藏行自动取消勾选");
+        Check(rows[4].Selected && list.Visible.Length == 4 && list.HiddenSelected == 1, "隐藏行保留勾选");
         list.Choose(PickMode.All);
         Check(ReviewRow.Request(plan.RunId, list.Visible, false).ItemIds is ["clean", "mixed", "own"],
             "全选只提交筛选范围内可选行");
         list.Toggle(rows[3]);
         list.Toggle(rows[4]);
-        Check(!rows[3].Selected && !rows[4].Selected, "不切换受保护或隐藏的行");
+        Check(!rows[3].Selected && rows[4].Selected, "不切换受保护或隐藏的行");
         list.Toggle(rows[1]);
         Check(list.Count() is { Selected: 2, Forced: 0, HeaderState: null }, "单行切换更新表头和使用提醒");
         list.Filter("", 4);
         list.ToggleAll();
         Check(Picked() is ["mixed"] && list.Count().HeaderState == true, "仅选中画面正在使用的变量");
         list.Filter("", 0);
-        Check(Picked() is ["mixed"] && list.Count().HeaderState == null, "清除筛选不暗中恢复其他勾选");
+        Check(Picked() is ["clean", "mixed", "own", "add"] && list.Count().HeaderState == true && list.HiddenSelected == 0, "清除筛选后保留跨筛选勾选");
         list.Choose(PickMode.Clear);
         Check(!rows.Any(row => row.Selected), "工具栏清空");
         list.Filter("", 3);

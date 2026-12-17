@@ -110,16 +110,13 @@ namespace McgsInternalBridge {
                     var options = StuNativeProfile.Map(rawOptions);
                     ValidateFreeTagImportOptions(options);
 
-                    string deviceName = NativeEngineeringDeliveryLayout.Value(options, "device");
+                    var selector = DeviceSelector.Read(options);
                     string xmlPath = NativeEngineeringDeliveryLayout.Absolute(NativeEngineeringDeliveryLayout.Value(options, "xml_path"));
                     Require(File.Exists(xmlPath), "FreeTag XML file does not exist: " + xmlPath);
                     Require(new FileInfo(xmlPath).Length > 0, "FreeTag XML file is empty: " + xmlPath);
 
                     bool hasExplicitTags = options.ContainsKey("tags") && options["tags"] != null;
                     bool importAll = ReadBoolOption(options, "import_all", !hasExplicitTags);
-                    string varPrefix = options.ContainsKey("var_prefix") && options["var_prefix"] != null
-                        ? NativeEngineeringDeliveryLayout.Value(options, "var_prefix")
-                        : deviceName + "_";
                     bool autoCreateVars = ReadBoolOption(options, "auto_create_variables", true);
                     bool bindVars = ReadBoolOption(options, "bind_variables", true);
                     bool preserveOldBindings = ReadBoolOption(options, "preserve_existing_bindings", true);
@@ -160,15 +157,8 @@ namespace McgsInternalBridge {
                     }
 
                     var devices = EnumerateDevices(devDoc, true);
-                    DeviceRecord targetDev = null;
-                    foreach (var d in devices) {
-                        if (String.Equals(d.Name, deviceName, StringComparison.Ordinal)) {
-                            Require(targetDev == null, "Multiple Stu devices matched name: " + deviceName);
-                            targetDev = d;
-                        }
-                    }
-                    Require(targetDev != null, "Target Stu device was not found: " + deviceName);
-                    Require(targetDev.IsTagDevice, "Target Stu device is not a FreeTag CDeviceDllTag device: " + targetDev.NativeClass);
+                    var targetDev = FindFreeTagDevice(devices, selector);
+                    string varPrefix = FreeTagVariablePrefix(options, targetDev);
                     Require(targetDev.HelperPointer != IntPtr.Zero && targetDev.DataTagPointer != IntPtr.Zero,
                         "Target Stu FreeTag device has null helper or dataTag pointer.");
 
@@ -189,7 +179,7 @@ namespace McgsInternalBridge {
                     Abi.CheckSlot(dataTagPtr, "device_data_tag", 27, "device_data_delete_channels");
                     Abi.CheckSlot(dataTagPtr, "device_data_tag", 48, "device_data_sync_channels");
 
-                    result["device_name"] = targetDev.Name;
+                    WriteDeviceIdentity(result, targetDev);
                     result["ui_path"] = targetDev.UiPath;
                     result["channels_before_count"] = targetDev.Channels.Count;
 
@@ -496,16 +486,31 @@ namespace McgsInternalBridge {
                 }
             }
 
+            private static string FreeTagVariablePrefix(Dictionary<string, object> options, DeviceRecord target) {
+                object raw;
+                if (!options.TryGetValue("var_prefix", out raw) || raw == null) return target.Name + "_";
+                var prefix = raw as string;
+                Require(prefix != null && prefix.IndexOf('\0') < 0, "Invalid FreeTag variable prefix.");
+                return prefix;
+            }
+
+            private static DeviceRecord FindFreeTagDevice(IEnumerable<DeviceRecord> devices, DeviceSelector selector) {
+                DeviceRecord target = null;
+                foreach (var row in devices) {
+                    if (!row.IsTagDevice || !selector.Matches(row) || MatchesS7PlusDriver(row.UiPath)) continue;
+                    // Explicit paths also support renamed modules. The loaded controller
+                    // and its import interface are verified before the native call.
+                    if (!selector.Specified && !Regex.IsMatch(Path.GetFileName(row.UiPath ?? ""),
+                        @"free[ _.-]*tag", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) continue;
+                    Require(target == null, "Multiple FreeTag devices match. Specify a unique parent/device path.");
+                    target = row;
+                }
+                Require(target != null, "Target Stu FreeTag device was not found: " + selector.Device);
+                return target;
+            }
+
             private static void ValidateFreeTagImportOptions(Dictionary<string, object> options) {
-                string[] allowed = {
-                    "device", "xml_path", "tags", "import_all", "var_prefix",
-                    "auto_create_variables", "bind_variables", "preserve_existing_bindings",
-                    "skip_existing_channels", "save", "compile", "allow_dirty"
-                };
-                foreach (string key in options.Keys)
-                    Require(Array.IndexOf(allowed, key) >= 0, "Unsupported Stu device-freetag-import option: " + key);
-                Require(options.ContainsKey("device") && options.ContainsKey("xml_path"),
-                    "Stu device-freetag-import requires device and xml_path.");
+                Require(options.ContainsKey("xml_path"), "Stu device-freetag-import requires xml_path.");
             }
 
             private static List<TagImportSpec> BuildRequestedTagSpecs(

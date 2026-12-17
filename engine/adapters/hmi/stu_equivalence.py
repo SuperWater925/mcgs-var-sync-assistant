@@ -1,13 +1,14 @@
 """Compare two pinned Stu images across a native Jet clean close.
 
 Page locations, free space, deleted slots and physical row order can all change.
-Only the validated, live 12-table contents count. No field data or row digests
+Only the validated, live table contents count. No field data or row digests
 (in particular, no security-table contents) leave this comparison.
 """
 from __future__ import annotations
 
 from collections import Counter
 import hashlib
+import datetime
 from pathlib import Path
 import struct
 
@@ -42,6 +43,11 @@ def _row_digest(fields, row):
             digest.update(b"T" if value else b"F")
         elif type(value) is int:
             digest.update(struct.pack("<cq", b"I", value))
+        elif isinstance(value, float):
+            digest.update(struct.pack("<cd", b"D", value))
+        elif isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            payload = value.isoformat().encode("ascii")
+            digest.update(struct.pack("<cI", b"A", len(payload)) + payload)
         elif isinstance(value, (str, bytes)):
             text = isinstance(value, str)
             payload = value.encode("utf-16le") if text else value
@@ -79,7 +85,7 @@ def _read(path, expected, *, full):
         tables = _tables(jet)
         return _contents(jet, tables) if full else tables
     except (KeyError, ValueError, IndexError, TypeError, struct.error, OverflowError):
-        raise ValueError("Stu 12 表逻辑核验失败，工程结构异常或无法完整读取") from None
+        raise ValueError("Stu 工程表逻辑核验失败，工程结构异常或无法完整读取") from None
 
 
 def verify_equivalent(before: Path, after: Path, expected_before: str, expected_after: str) -> dict:
@@ -92,14 +98,15 @@ def verify_equivalent(before: Path, after: Path, expected_before: str, expected_
         original = _read(left, pins[0], full=changed)
         if changed:
             current = _read(right, pins[1], full=True)
-            different = sorted(name for name in original if original[name] != current[name])
+            different = sorted(name for name in original.keys() | current.keys()
+                               if original.get(name) != current.get(name))
             if different:
-                raise ValueError("Stu 关闭前后 12 表存在逻辑差异，禁止写入（" + "、".join(different) + "）")
+                raise ValueError("Stu 关闭前后工程表存在逻辑差异，禁止写入（" + "、".join(different) + "）")
         if ((_regular(left), _regular(right)) != stamps
                 or _sha256(right) != pins[1] or _sha256(left) != pins[0]):
-            raise ValueError("Stu 12 表核验期间工程或备份 SHA-256 已变化")
+            raise ValueError("Stu 工程表核验期间工程或备份 SHA-256 已变化")
     except OSError:
-        raise ValueError("Stu 12 表核验无法读取工程或独立备份") from None
+        raise ValueError("Stu 工程表核验无法读取工程或独立备份") from None
     return dict(tables_checked=len(original), logical_equivalence_verified=True,
                 method="jet4" if changed else "sha256",
                 before_sha256=pins[0], after_sha256=pins[1])

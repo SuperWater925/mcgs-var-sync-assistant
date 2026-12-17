@@ -2,7 +2,7 @@
  [Parameter(Mandatory,Position=0)][ValidateSet('doctor','inspect','snapshot','baseline','fingerprints','compare','apply')][string]$Command,
  [string]$Project, [string]$Out, [string]$Left, [string]$Right, [string]$Manifest,
  [string]$RecipeRoot, [string]$Report, [string]$Backup, [string]$ExportAfter,
- [ValidateSet('auto','Microsoft.ACE.OLEDB.16.0','Microsoft.ACE.OLEDB.12.0')][string]$Provider='auto',
+ [ValidatePattern('^(?:auto|Microsoft\.(?:ACE\.OLEDB\.\d+(?:\.\d+)*|Jet\.OLEDB\.4\.0))$')][string]$Provider='auto',
  [switch]$Commit, [switch]$InPlace
 )
 $ErrorActionPreference='Stop'
@@ -12,7 +12,7 @@ if($Command -notin @('snapshot','compare')){
  $worker=Get-McgsAceWorker $Provider
  if($worker.ready -and $worker.path -ine (Get-Process -Id $PID).Path){
   $workerArgs=@();foreach($key in $PSBoundParameters.Keys){$value=$PSBoundParameters[$key];if($value -is [Management.Automation.SwitchParameter]){if($value.IsPresent){$workerArgs+='-'+$key}}else{$workerArgs+='-'+$key;$workerArgs+=[string]$value}}
-  & $worker.path -NoProfile -NonInteractive -File $PSCommandPath @workerArgs
+  & $worker.path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath @workerArgs
   exit $LASTEXITCODE
  }
 }
@@ -158,7 +158,7 @@ function CompareMaps($A,$B){
 }
 function ManifestBlob($Value,[string]$Directory){
  if($Value -isnot [Collections.IDictionary] -or -not $Value.Contains('blob') -or -not $Value.Contains('sha256')){throw 'Only blob + sha256 values are supported by this bounded updater.'}
- if([IO.Path]::IsPathRooted([string]$Value.blob)){throw 'Manifest BLOB paths must be relative.'}
+ if([IO.Path]::IsPathRooted([string]$Value.blob) -or $Value.blob -match ':'){throw 'Manifest BLOB paths must be relative.'}
  $p=FullPath ([IO.Path]::Combine($Directory,[string]$Value.blob))
  if(-not $p.StartsWith($Directory+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Manifest BLOB path escapes its directory.'}
  $raw=[IO.File]::ReadAllBytes($p)

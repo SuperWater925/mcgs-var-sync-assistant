@@ -18,7 +18,9 @@ def writable(binding, *, required=False):
 def mode_of(binding):
     if not writable(binding):
         return "read_only"
-    if binding.plc_platform == "inovance_ifa" and binding.hmi_mode in ("online_stu", "offline_mcs"):
+    driver = evaluate_driver_compatibility(binding.plc_platform, binding.hmi_platform,
+                                           binding.hmi_driver, binding.hmi_mode)["resolved_driver"]
+    if driver == "inovance_freetag" and binding.hmi_mode in ("online_stu", "offline_mcs"):
         return binding.hmi_mode + "_freetag"
     return binding.hmi_mode
 
@@ -45,7 +47,7 @@ def public_evidence(data):
     raw = data.get("receipt") or {}
     receipt = {k: raw[k] for k in (
         "run_id", "backup_id", "project_sha256", "source_sha256", "published", "committed", "dry_run",
-        "errors", "warnings", "table_count", "channel_count", "variable_count", "before_channel_count",
+        "errors", "new_errors", "warnings", "table_count", "channel_count", "variable_count", "before_channel_count",
         "before_variable_count", "added_channel_count", "allocated_object_count", "preflight_passed",
         "independent_readback", "zero_dangling_channels", "dangling_channel_count", "references_rechecked",
         "all_unlisted_fields_unchanged", "all_written_values_reread_equal", "all_original_rows_preserved",

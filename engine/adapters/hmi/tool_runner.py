@@ -12,7 +12,7 @@ from engine.bridge_paths import portable_bundle, powershell_executable
 from engine.core.errors import launch_error, process_json, report_error, subprocess_error
 
 
-_ACE = {"baseline": "MCGS 离线基线导出", "apply": "MCGS 离线写入", "compare": "MCGS 12 表比对"}
+_ACE = {"baseline": "MCGS 离线基线导出", "apply": "MCGS 离线写入", "compare": "MCGS 工程表比对"}
 _WORKERS = {"mcgs_stu_cleanup.py": "Stu 离线设备与实时库核验",
             "mcgs_stu_bridge.py": "Stu S7Plus 离线处理",
             "mcgs_stu_freetag.py": "Stu FreeTag 离线处理",
@@ -55,8 +55,8 @@ def bridge_transport(argv, env):
     else:
         raise ValueError("未支持的便携版桥接命令")
     script = skill / "scripts" / entry
-    if not script.is_file() or script.resolve(strict=True) != script:
-        raise ValueError(f"便携版缺少独立桥接脚本或路径包含链接：{entry}")
+    if not script.is_file() or not script.resolve().is_relative_to(skill.resolve()):
+        raise ValueError(f"便携版缺少独立桥接脚本或路径超出桥接目录：{entry}")
     if action:
         # Stock Windows PowerShell 5.1 otherwise defaults to Restricted. Keep
         # signature checks for downloaded files and leave machine policy intact.
@@ -70,7 +70,7 @@ def bridge_transport(argv, env):
 
 def _read_report(path, action, argv):
     """Do not follow a returned path outside this invocation's expected outputs."""
-    if not path.is_file() or path.resolve() != path or path.stat().st_nlink != 1:
+    if not path.is_file() or path.is_symlink():
         raise ValueError("未生成独立的 UTF-8 回执")
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -87,7 +87,7 @@ def _read_report(path, action, argv):
         return Path(argv[argv.index(flag) + 1])
 
     def check(key, expected):
-        if not isinstance(data.get(key), str) or Path(data[key]) != expected:
+        if not isinstance(data.get(key), str) or Path(data[key]).resolve() != expected.resolve():
             raise ValueError(f"回执路径与本次请求不一致（{key}）")
 
     project, out = arg("-Project"), arg("-Out")
@@ -95,7 +95,7 @@ def _read_report(path, action, argv):
     if action == "baseline":
         snapshot = out / ("project" + project.suffix)
         check("snapshot", snapshot)
-        if not snapshot.is_file() or snapshot.resolve() != snapshot:
+        if not snapshot.is_file() or not snapshot.resolve().is_relative_to(out.resolve()):
             raise ValueError("缺少独立工程快照")
         export = out / "export"
         check("fingerprints", export / "fingerprints.json")
@@ -107,7 +107,7 @@ def _read_report(path, action, argv):
     check("export_directory", export)
     for name in ("index.json", "fingerprints.json"):
         artifact = export / name
-        if not artifact.is_file() or artifact.resolve() != artifact:
+        if not artifact.is_file() or not artifact.resolve().is_relative_to(export.resolve()):
             raise ValueError(f"缺少独立导出文件 {name}")
     return data
 

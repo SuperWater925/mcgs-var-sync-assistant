@@ -22,7 +22,7 @@ class ProjectedStuPlan(TestCase):
         connection = self.root / "connection.json"
         for path in (self.project, self.cache, connection):
             path.write_bytes(b"isolated")
-        self.binding = BindingConfig(plc_cpu="G2_PLC_1", hmi_mode="online_stu",
+        self.binding = BindingConfig(hmi_device="设备0", plc_cpu="G2_PLC_1", hmi_mode="online_stu",
             hmi_project_path=str(self.project),
             hmi_options={"connection": str(connection), "aglink_cache": str(self.cache)})
         self.ui = "Siemens_S7plus_1200_1500_Tag.ui"

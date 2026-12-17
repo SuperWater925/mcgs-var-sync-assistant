@@ -153,7 +153,7 @@ internal static class ReviewPolicyTests
         Check(!new ReviewRow(ownPlan.Items[0], true, true).Selected &&
             !new ReviewRow(ownPlan.Items[0], false, false).Available,
             "本设备连接仍遵循手动确认和只读限制");
-        foreach (var unresolved in new string?[] { null, "", "  ", "加热炉", "加热炉a", "加热炉B" })
+        foreach (var unresolved in new string?[] { null, "", "  ", "加热炉", "加热炉B" })
         {
             var restored = ReviewRow.ForDevice(ownPlan, unresolved);
             var retained = new ReviewRow(restored.Items[0], true, false);
@@ -182,7 +182,7 @@ internal static class ReviewPolicyTests
         ReviewRow.CheckSelection(mixed, mixed, ReviewRow.Request("run", [actual], false));
         var protectedSelf = ReviewRow.ForDevice(Plan(ownOnly with
         {
-            Reason = "跨设备通道不可编辑；引用扫描不完整，存在未覆盖区域"
+            Blocked = true, BlockedByReferences = false, Reason = "跨设备通道不可编辑；引用扫描不完整，存在未覆盖区域"
         }), deviceName);
         var protectedDevice = new ReviewRow(protectedSelf.Items[0], true, false);
         Check(protectedDevice.Blocked && !protectedDevice.Selected &&
@@ -209,7 +209,9 @@ internal static class ReviewPolicyTests
         foreach (var name in new[] { "InputSTime", "inputetime", "InputUser1", "INPUTUSER2", "设备0_通讯状态",
                      "设备2通信状态" })
         {
-            var system = new ReviewRow(ordinary with { HmiVarName = name }, true, false) { Selected = true };
+            var system = new ReviewRow(ordinary with { HmiVarName = name, IsSystem = true }, true, false) { Selected = true };
+            Check(new ReviewRow(ordinary with { HmiVarName = name }, true, false).Available,
+                "用户命名与系统名称相似时按身份判定");
             Check(system.Blocked && !system.Safe && !system.Selected && !system.Available, name + " 系统变量保护");
         }
         Check(new ReviewRow(ordinary with { HmiVarName = "@A1" }, true, false).Available,
@@ -218,7 +220,7 @@ internal static class ReviewPolicyTests
         {
             ordinary with { IsSystem = true }, ordinary with { HasConflict = true },
             ordinary with { Action = "CONFLICT_HMI_DRIFT" }, ordinary with { Action = "UNKNOWN" },
-            ordinary with { Reason = "设备通道受保护", HmiReferences = ["首页"] }
+            ordinary with { Blocked = true, Reason = "设备通道受保护", HmiReferences = ["首页"] }
         })
         {
             var denied = new ReviewRow(target, true, false) { Selected = true };
@@ -243,7 +245,7 @@ internal static class ReviewPolicyTests
             var other = cleanup with { BoundChannels = ["设备0/温度", "设备2/温度"] };
             Rejected(Plan(cleanup), Plan(other), request, "通道");
             Rejected(Plan(cleanup), Plan(cleanup with { CleanupMode = "delete_variable" }), request, "清理方式");
-            var denied = cleanup with { CleanupMode = "review_only", Reason = "跨设备通道不可编辑，设备1 驱动受保护" };
+            var denied = cleanup with { Blocked = true, CleanupMode = "review_only", Reason = "跨设备通道不可编辑，设备1 驱动受保护" };
             var blocked = new ReviewRow(denied, true, false) { Selected = true };
             Check(!blocked.Selected && blocked.BlockReason.Contains(Display.Friendly(denied.Reason)), action + " 不可编辑通道拦截整项");
             Rejected(Plan(cleanup), Plan(denied), request, "设备1");
@@ -310,7 +312,7 @@ internal static class ReviewPolicyTests
         const string natural = "温度_0123456789";
         Check(new ReviewRow(add with { SymbolicPath = natural, HmiVarName = natural }, true, false).Safe,
             "PLC 原生同名的十六进制结尾不误拦截");
-        foreach (var conflict in new[]
+        foreach (var normalName in new[]
         {
             add with { Reason = "与既有实时库变量重名" },
             add with { Reason = "名称超长，超过 62 字节 UTF-16LE", ExecutionTier = "require_confirm" },
@@ -322,6 +324,9 @@ internal static class ReviewPolicyTests
             add with { HmiVarName = "设备0_PLC_Tags_默认变量表_急停_A1b2C3D4e5" }
         })
         {
+            Check(new ReviewRow(normalName, true, false) is { Available: true, NamingConflict: false },
+                "自然后缀和无结构化冲突标记的说明不能用于拦截");
+            var conflict = normalName with { CleanupMode = "name_conflict" };
             var rejected = new ReviewRow(conflict, true, false) { Selected = true };
             Check(rejected.NamingConflict && rejected.Blocked && !rejected.Selected && !rejected.Safe &&
                 rejected.Color != normal.Color && rejected.Reason.Contains(rejected.BlockReason) &&
@@ -337,10 +342,10 @@ internal static class ReviewPolicyTests
         wire.Expect("POST /api/bindings/b/scan", """
             {"ok":true,"run_id":"run","plan":{"run_id":"run","binding_id":"b","generated_at":"t","policy":"option_a",
             "summary":{"total_items":3,"auto_apply_count":2,"require_confirm_count":1},
-            "items":[{"item_id":"a","action":"ADD","execution_tier":"auto_apply","symbolic_path":"急停","reason":"与既有实时库变量重名"},
-                     {"item_id":"b","action":"ADD","execution_tier":"require_confirm","reason":"变量名超过 62 字节"},
+            "items":[{"item_id":"a","action":"ADD","execution_tier":"auto_apply","symbolic_path":"急停","cleanup_mode":"name_conflict","reason":"与既有实时库变量重名"},
+                     {"item_id":"b","action":"ADD","execution_tier":"require_confirm","cleanup_mode":"name_conflict","reason":"变量名超过 62 字节"},
                      {"item_id":"d","action":"DELETE","execution_tier":"auto_apply","hmi_references":[],
-                      "cleanup_mode":"review_only","reason":"跨设备通道不可编辑","bound_channels":["设备1/温度"]}]}}
+                      "blocked":true,"cleanup_mode":"review_only","reason":"跨设备通道不可编辑","bound_channels":["设备1/温度"]}]}}
             """, """{"trigger":"manual","force_full":false,"auto_execute_safe":false}""");
         var received = (await api.ScanAsync("b", new())).Plan;
         var rows = received.Items.Select(i => new ReviewRow(i, true, false)).ToArray();

@@ -100,6 +100,15 @@ internal static class ScanWorkflowTests
         Scan(single, new { ok = false, error = "文件被占用" });
         try { await ScanOutcome.ScanAsync(api, binding, true); throw new Exception("不应报告成功"); }
         catch (InvalidOperationException ex) { Check(ex.Message.Contains("文件被占用"), "保留自动写入错误"); }
+        Scan(single, new { status = "preview", applied_count = 1 });
+        try { await ScanOutcome.ScanAsync(api, binding, true); throw new Exception("预演回执不应显示自动同步成功"); }
+        catch (InvalidOperationException ex) { Check(ex.Message.Contains("自动同步"), "预演不能代替实际写入"); }
+        Scan(single, new { applied_count = 1, receipt = new { real_write_supported = false } });
+        try { await ScanOutcome.ScanAsync(api, binding, true); throw new Exception("矛盾的回执不应显示成功"); }
+        catch (InvalidOperationException ex) { Check(ex.Message.Contains("只读"), "核对自动写入能力和回执数量"); }
+        Scan(single, new { applied_count = "1", execution_mode = "Next.Route" });
+        var next = await ScanOutcome.ScanAsync(api, binding, true);
+        Check(next.Message.Contains("已自动同步") && !next.CanApply, "未来写入模式和字符串计数");
         wire.AssertComplete();
         return (checks, wire.Count);
     }

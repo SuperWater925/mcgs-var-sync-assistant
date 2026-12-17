@@ -35,13 +35,16 @@ public partial class BindingWindow : Window
         BindingName.Text = Result.Name;
         PlcPlatform.SelectedValue = Result.PlcPlatform;
         HmiPlatform.SelectedValue = Result.HmiPlatform;
-        HmiMode.SelectedValue = ExecutionBadge.NormalizeMode(Result.HmiMode) switch
+        var mode = ExecutionBadge.NormalizeMode(Result.HmiMode) switch
         {
             "online_stu" or "online_pro" => "online",
             "offline_mcs" or "offline_mcp" => "offline",
             "auto" => "auto",
-            _ => null
+            var value => value
         };
+        if (mode is not ("auto" or "online" or "offline"))
+            HmiMode.Items.Add(new ComboBoxItem { Content = mode, Tag = mode });
+        HmiMode.SelectedValue = mode;
         HmiDevice.Text = Result.HmiDevice;
         OptionA.IsChecked = Result.SyncPolicy == "option_a";
         OptionB.IsChecked = Result.SyncPolicy == "option_b";
@@ -64,7 +67,8 @@ public partial class BindingWindow : Window
 
     private PlatformOptions CurrentOptions() =>
         new(GvlNames.Text, UseOpenApi.IsChecked == true, IfaAddress.Text,
-            Vendor.SelectedValue as string ?? "", Prefixes.Text);
+            Vendor.SelectedItem is ComboBoxItem item && item.Content?.ToString() == Vendor.Text
+                ? item.Tag?.ToString() ?? "" : Vendor.Text.Trim(), Prefixes.Text, IfaTool.Text);
 
     private void UpdateSource()
     {
@@ -80,9 +84,10 @@ public partial class BindingWindow : Window
         GvlNames.Text = options.Gvls;
         UseOpenApi.IsChecked = options.UseOpenApi;
         IfaAddress.Text = options.IfaAddress;
+        IfaTool.Text = options.IfaTool;
         if (_legacyVendor is not null) Vendor.Items.Remove(_legacyVendor);
         _legacyVendor = null;
-        CodesysVendor.Visibility = _plc == PlatformOptions.Xml || options.Vendor == "codesys"
+        CodesysVendor.Visibility = _plc is PlatformOptions.Xml or PlatformOptions.Table
             ? Visibility.Visible : Visibility.Collapsed;
         Vendor.SelectedValue = options.Vendor;
         if (Vendor.SelectedIndex == -1)
@@ -96,7 +101,7 @@ public partial class BindingWindow : Window
 
         PlcCpu.Text = cpu;
         AllowHeadlessOpen.Visibility = _plc == PlatformOptions.Tia ? Visibility.Visible : Visibility.Collapsed;
-        FolderButton.Visibility = _plc == PlatformOptions.Ifa ? Visibility.Visible : Visibility.Collapsed;
+        FolderButton.Visibility = _plc is PlatformOptions.Ifa or PlatformOptions.Xml ? Visibility.Visible : Visibility.Collapsed;
         FileFields.Visibility = _plc is PlatformOptions.Table or PlatformOptions.Xml
             ? Visibility.Visible : Visibility.Collapsed;
         SourceLabel.Text = _plc switch
@@ -106,7 +111,7 @@ public partial class BindingWindow : Window
             PlatformOptions.Xml => "PLC 变量文件",
             _ => "PLC 工程"
         };
-        SourceHint.Text = PlatformOptions.Hint(_plc);
+        SourceHint.Text = PlatformOptions.PathHint(_plc, path);
         ValidationError.Text = "";
     }
 
@@ -125,7 +130,7 @@ public partial class BindingWindow : Window
 
     private void BrowseFolder(object sender, RoutedEventArgs e)
     {
-        var picker = new OpenFolderDialog { Title = "选择汇川 iFA 工程文件夹" };
+        var picker = new OpenFolderDialog { Title = "选择 PLC 工程文件夹" };
         if (picker.ShowDialog(this) != true) return;
         // Keep a terminal separator to distinguish dotted folder names from file extensions.
         PlcPath.Text = Path.EndsInDirectorySeparator(picker.FolderName)
@@ -133,6 +138,9 @@ public partial class BindingWindow : Window
         if (string.IsNullOrWhiteSpace(BindingName.Text))
             BindingName.Text = Path.GetFileName(Path.TrimEndingDirectorySeparator(picker.FolderName));
     }
+
+    private void BrowseIfaTool(object sender, RoutedEventArgs e) =>
+        Browse(IfaTool, "选择 iFA 接口工具", "应用程序 (*.exe)|*.exe|所有文件 (*.*)|*.*");
 
     private void BrowseHmi(object sender, RoutedEventArgs e)
     {
@@ -171,10 +179,10 @@ public partial class BindingWindow : Window
             HmiDevice = HmiDevice.Text,
             HmiDriver = SelectedDriver,
             SyncPolicy = OptionA.IsChecked == true ? "option_a" : OptionB.IsChecked == true ? "option_b" : "",
-            S7PlusDirectionPolicy = Direction.SelectedValue as string ?? "",
+            S7PlusDirectionPolicy = Direction.SelectedValue as string ?? Result.S7PlusDirectionPolicy,
             AutoWatchEnabled = AutoWatch.IsChecked == true
         };
-        draft = DriverSelection.Target(Result, draft, SelectedDevice);
+        draft = DriverSelection.Target(Result, draft, SelectedDevice, _inspection is { DeviceCount: 0 });
         var issue = CurrentOptions().Prepare(Result, draft, out var saved);
         if (issue is not null)
         {

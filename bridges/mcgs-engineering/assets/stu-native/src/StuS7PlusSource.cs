@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace McgsInternalBridge {
     internal sealed class S7PlusAgLinkException : InvalidOperationException {
@@ -21,6 +22,25 @@ namespace McgsInternalBridge {
 
         [DllImport("kernel32.dll", ExactSpelling = true)]
         private static extern uint GetACP();
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetShortPathName(string path, StringBuilder output, int capacity);
+
+        internal static byte[] NativePath(string path, Encoding encoding) {
+            // Only the staging directory can require an ANSI alias. All staged file names are ASCII.
+            try {
+                byte[] bytes = encoding.GetBytes(path + '\0');
+                if (encoding.GetString(bytes) == path + '\0') return bytes;
+            } catch (EncoderFallbackException) { }
+            string parent = Path.GetDirectoryName(path);
+            var buffer = new StringBuilder(32768);
+            uint length = GetShortPathName(parent, buffer, buffer.Capacity);
+            if (length > 0 && length < buffer.Capacity) {
+                string shortPath = Path.Combine(buffer.ToString(), Path.GetFileName(path));
+                byte[] bytes = encoding.GetBytes(shortPath + '\0');
+                if (encoding.GetString(bytes) == shortPath + '\0') return bytes;
+            }
+            throw new InvalidOperationException("AGLink cannot represent the staging directory in the system code page. Use an encodable temporary directory.");
+        }
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int LoadProjectFn(IntPtr file, ref IntPtr root, uint flags);
@@ -47,26 +67,38 @@ namespace McgsInternalBridge {
             Directory.CreateDirectory(StageDirectory);
         }
 
+        private static readonly Regex ProjectSuffix = new Regex(
+            @"^\.(?:ap|als|ams|zap)([0-9]+)(?:_[0-9]+)?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         internal static bool IsProjectFile(string path) {
-            string extension = Path.GetExtension(path);
-            if (extension.Length <= 3 || !extension.StartsWith(".ap", StringComparison.OrdinalIgnoreCase)) return false;
-            for (int i = 3; i < extension.Length; i++)
-                if (extension[i] < '0' || extension[i] > '9') return false;
-            return true;
+            return !String.IsNullOrEmpty(path) && ProjectSuffix.IsMatch(Path.GetExtension(path));
         }
 
-        internal static string CopyProjectInputs(string path, string stageDirectory, out bool aliasUsed) {
-            string extension = Path.GetExtension(path);
-            aliasUsed = String.Equals(extension, ".ap21", StringComparison.OrdinalIgnoreCase);
-            string dst = Path.Combine(stageDirectory, "project" + (aliasUsed ? ".ap20" : extension));
+        internal static bool NeedsCompatibilityAlias(string path, int status) {
+            if (unchecked((uint)status) != 0xFFFA0075u) return false;
+            Match match = ProjectSuffix.Match(Path.GetExtension(path));
+            int major;
+            return match.Success && Int32.TryParse(match.Groups[1].Value, NumberStyles.None,
+                CultureInfo.InvariantCulture, out major) && major >= 21;
+        }
+
+        internal static string CopyProjectInputs(string path, string stageDirectory) {
+            if (!IsProjectFile(path)) throw new InvalidOperationException("Unsupported TIA project, archive or session name.");
+            string dst = Path.Combine(stageDirectory, "project" + Path.GetExtension(path));
             string fromSystem = Path.Combine(Path.GetDirectoryName(path), "System");
             string toSystem = Path.Combine(stageDirectory, "System");
-            Directory.CreateDirectory(toSystem);
             CopyVerified(path, dst);
-            CopyVerified(Path.Combine(fromSystem, "PEData.idx"), Path.Combine(toSystem, "PEData.idx"));
-            CopyVerified(Path.Combine(fromSystem, "PEData.plf"), Path.Combine(toSystem, "PEData.plf"));
-            foreach (string part in Directory.GetFiles(fromSystem, "PEData-*.plf", SearchOption.TopDirectoryOnly))
-                CopyVerified(part, Path.Combine(toSystem, Path.GetFileName(part)));
+            if (Directory.Exists(fromSystem)) {
+                Directory.CreateDirectory(toSystem);
+                foreach (string part in Directory.GetFiles(fromSystem, "PEData*", SearchOption.TopDirectoryOnly)) {
+                    string name = Path.GetFileName(part);
+                    if (name.Equals("PEData.idx", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("PEData.plf", StringComparison.OrdinalIgnoreCase) ||
+                        (name.StartsWith("PEData-", StringComparison.OrdinalIgnoreCase) &&
+                         name.EndsWith(".plf", StringComparison.OrdinalIgnoreCase)))
+                        CopyVerified(part, Path.Combine(toSystem, name));
+                }
+            }
             return dst;
         }
 
@@ -87,22 +119,33 @@ namespace McgsInternalBridge {
 
         internal byte[] Read() {
             if (cache != null) return ReadCache(cache);
-            bool aliasUsed;
-            string isolatedPath = CopyProjectInputs(project, StageDirectory, out aliasUsed);
-            AliasUsed = aliasUsed;
+            string isolatedPath = CopyProjectInputs(project, StageDirectory);
             string cachePath = Path.Combine(StageDirectory, "symbols.aglink");
             var loader = Export<LoadProjectFn>("LoadTIAProjectSymbols");
             var writer = Export<SaveCacheFn>("SaveAGLinkSymbolsToFile");
             var release = Export<FreeRootFn>("FreeHandle");
             IntPtr root = IntPtr.Zero;
             try {
-                using (var input = new AgLinkPath(isolatedPath)) {
-                    int status = loader(input.Pointer, ref root, 0);
-                    if (status != 0) throw new S7PlusAgLinkException("project symbol load", status);
+                int status;
+                using (var input = new AgLinkPath(isolatedPath))
+                    status = loader(input.Pointer, ref root, 0);
+                if (NeedsCompatibilityAlias(isolatedPath, status)) {
+                    if (root != IntPtr.Zero) {
+                        IntPtr failedRoot = root;
+                        root = IntPtr.Zero;
+                        int released = release(failedRoot);
+                        if (released != 0) throw new S7PlusAgLinkException("release rejected project", released);
+                    }
+                    string alias = Path.ChangeExtension(isolatedPath, ".ap20");
+                    CopyVerified(isolatedPath, alias);
+                    AliasUsed = true;
+                    using (var input = new AgLinkPath(alias))
+                        status = loader(input.Pointer, ref root, 0);
                 }
+                if (status != 0) throw new S7PlusAgLinkException("project symbol load", status);
                 if (root == IntPtr.Zero) throw new InvalidOperationException("AGLink symbol loader returned no root.");
                 using (var output = new AgLinkPath(cachePath)) {
-                    int status = writer(root, output.Pointer);
+                    status = writer(root, output.Pointer);
                     if (status != 0) throw new S7PlusAgLinkException("symbol cache save", status);
                 }
                 return ReadCache(cachePath);
@@ -171,7 +214,7 @@ namespace McgsInternalBridge {
             internal AgLinkPath(string path) {
                 var encoding = Encoding.GetEncoding((int)GetACP(), EncoderFallback.ExceptionFallback,
                     DecoderFallback.ExceptionFallback);
-                byte[] bytes = encoding.GetBytes(path + '\0');
+                byte[] bytes = NativePath(path, encoding);
                 Pointer = Marshal.AllocHGlobal(bytes.Length);
                 Marshal.Copy(bytes, 0, Pointer, bytes.Length);
             }

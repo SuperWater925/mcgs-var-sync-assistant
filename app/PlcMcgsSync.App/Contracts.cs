@@ -33,6 +33,7 @@ public sealed record BindingInfo : ExecutionEvidence
     public string HmiProjectPath { get; init; } = "";
     public string HmiDevice { get; init; } = "";
     public string HmiDriver { get; init; } = "auto";
+    public string? ResolvedDriver { get; init; }
     public Dictionary<string, JsonElement> HmiOptions { get; init; } = new();
     public string SyncPolicy { get; init; } = "option_a";
     [JsonPropertyName("s7plus_direction_policy")]
@@ -50,10 +51,7 @@ internal sealed record BindingUpsertRequest(
 {
     public static BindingUpsertRequest From(BindingInfo b)
     {
-        // The inactive address is a form preference, not a parameter of the offline collector.
         var filter = new Dictionary<string, JsonElement>(b.PlcFilter);
-        if (b.PlcPlatform == PlatformOptions.Ifa && filter.TryGetValue("ifa_mode", out var mode) && mode.ToString() == "offline")
-            filter.Remove("ifa_addr");
         return new(b.BindingId, b.Name, b.PlcPlatform, b.PlcProjectPath, b.PlcCpu, filter,
             b.HmiPlatform, b.HmiProjectPath, b.HmiDevice, b.SyncPolicy, b.S7PlusDirectionPolicy,
             b.AutoWatchEnabled, ExecutionBadge.NormalizeMode(b.HmiMode), b.HmiDriver == "auto" ? null : b.HmiDriver,
@@ -71,10 +69,16 @@ public sealed record DriverCompatibility(bool Compatible, string Severity, strin
 public sealed record DriverRegistry(DriverSpec[] Drivers, DriverCompatibility? Compatibility)
 {
     [JsonIgnore] public bool IsFallback { get; init; }
+    [JsonIgnore] internal bool WriteReported { get; init; } = true;
 }
 public sealed record HmiDeviceInfo(string DeviceRow, string DeviceName, string DriverId, string DriverDisplayName,
     string UiModule, string UiPath, string AddressingMode, int ChannelCount, bool RealWriteSupported,
-    bool? Compatible, string? CompatibilitySeverity, string? CompatibilityReason);
+    bool? Compatible, string? CompatibilitySeverity, string? CompatibilityReason)
+{
+    public string[] FullPath { get; init; } = [];
+    [JsonIgnore] internal bool WriteReported { get; init; } = true;
+    [JsonIgnore] public string Location => FullPath is { Length: > 0 } ? string.Join(" / ", FullPath) : DeviceName;
+}
 public sealed record HmiInspection(string HmiProjectPath, string ProjectFamily, string HmiPlatform,
     string ProjectSha256, int DeviceCount, HmiDeviceInfo[] Devices)
 {
@@ -83,6 +87,12 @@ public sealed record HmiInspection(string HmiProjectPath, string ProjectFamily, 
 
 public sealed record PlcCpuInfo(string Name, int DbCount, int TagTableCount, int UdtCount, string Summary)
 {
+    internal static bool Matches(string? qualifiedName, string selected) =>
+        !string.IsNullOrWhiteSpace(qualifiedName) &&
+        (qualifiedName.Equals(selected, System.StringComparison.OrdinalIgnoreCase) ||
+            !selected.Contains('/') && qualifiedName.Contains('/') &&
+            qualifiedName.Split('/', 2).Contains(selected, System.StringComparer.OrdinalIgnoreCase));
+
     [JsonIgnore] public string Description => string.IsNullOrWhiteSpace(Summary)
         ? $"{DbCount} 个数据块 · {TagTableCount} 个变量表 · {UdtCount} 个自定义类型" : Display.Friendly(Summary);
 }
@@ -91,9 +101,19 @@ public sealed record PlcCpuInspection(bool Ok, string PlcPlatform, string PlcPro
 {
     [JsonIgnore] public bool IsFallback { get; init; }
 
-    // Multiple CPUs always require an explicit choice. Preserve a matching choice when editing.
-    internal PlcCpuInfo? InitialSelection(string currentName) =>
-        !Ok ? null : Cpus.Length == 1 ? Cpus[0] : Cpus.FirstOrDefault(c => c.Name == currentName.Trim());
+    // Preserve exact station identity. A legacy short name may identify one
+    // station or CPU, but must never silently choose between namesakes.
+    internal PlcCpuInfo? InitialSelection(string currentName)
+    {
+        if (!Ok || Cpus.Length == 0) return null;
+        if (Cpus.Length == 1) return Cpus[0];
+        var name = currentName.Trim();
+        if (name.Length == 0) return null;
+        var exact = Cpus.FirstOrDefault(c => c.Name == name);
+        if (exact != null) return exact;
+        var matches = Cpus.Where(c => PlcCpuInfo.Matches(c.Name, name)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
+    }
 }
 
 public record HealthInfo(string Service, string Version, string[] ActiveWatchers) : ExecutionEvidence
@@ -134,6 +154,7 @@ public sealed record DiffItem
     public string CanonicalKey { get; init; } = "";
     public string SymbolicPath { get; init; } = "";
     public string? OldSymbolicPath { get; init; }
+    public string? NativeChannelPath { get; init; }
     public string HmiVarName { get; init; } = "";
     public long? HmiVarId { get; init; }
     public bool AliasLocked { get; init; }
@@ -151,6 +172,8 @@ public sealed record DiffItem
     public bool Blocked { get; init; }
     public bool HasConflict { get; init; }
     public bool IsSystem { get; init; }
+    public int? ChIndex { get; init; }
+    public long? StatusVariableId { get; init; }
     public string[]? BoundChannels { get; init; }
     public string? CleanupMode { get; init; }
     // Missing evidence and an explicitly empty reference scan have different meanings.

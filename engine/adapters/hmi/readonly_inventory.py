@@ -8,24 +8,18 @@ from pathlib import PureWindowsPath
 from engine.adapters.plc.tabular_plc import parse_address
 from engine.core.reconciler import HmiVariableRecord
 from engine.ir.models import HmiChannelSnapshot
-from .driver_registry import _read_copy, classify_ui_driver, evaluate_driver_compatibility
+from .driver_registry import select_device, _read_copy, classify_ui_driver, evaluate_driver_compatibility
 
 
 _VENDOR = {"siemens_s7_tcp": "siemens", "siemens_smart200": "siemens",
-           "mitsubishi_mc": "mitsubishi", "xinje_plc": "xinje", "modbus_tcp": "modbus"}
+           "mitsubishi_mc": "mitsubishi", "xinje_plc": "xinje", "modbus_tcp": "modbus", "modbus_serial": "modbus"}
 
 
 def _selection(binding, rows, decision):
-    row = str(binding.hmi_options.get("device_row", 1))
-    matches = [r for n, r in enumerate(rows, 1) if str(n) == row]
-    if not matches:
-        raise ValueError(f"未找到设备行 {row}，请重新探测工程设备")
-    selected = matches[0]
-    if selected["name"] != binding.hmi_device or sum(
-            r["name"].casefold() == binding.hmi_device.casefold() for r in rows) != 1:
-        raise ValueError(f"设备行 {row} 的名称已变化或名称不唯一，请重新探测工程设备")
+    entries = [dict(device_row=str(n), device_name=r["name"], **r) for n, r in enumerate(rows, 1)]
+    selected = rows[int(select_device(binding, entries)["device_row"]) - 1]
     driver = classify_ui_driver(selected["ui_path"]).driver_id
-    if driver != decision["resolved_driver"]:
+    if binding.hmi_driver not in ("auto", "") and driver != decision["resolved_driver"]:
         raise ValueError(f"目标设备驱动不匹配，期望 {decision['resolved_driver']}，实际为 {driver}")
     return selected, driver
 
@@ -35,12 +29,9 @@ def _lookup(driver, plc_tags):
     vendor = _VENDOR.get(driver)
     index = defaultdict(list)
     for tag in plc_tags:
-        if vendor:
-            if not tag.canonical_key.startswith(f"tabular_plc::{vendor}::") or not tag.logical_address:
-                continue
-            index[tag.logical_address.casefold()].append(tag)
-        elif tag.symbolic_path:
-            index[tag.symbolic_path.casefold()].append(tag)
+        keys = {v.casefold() for v in (tag.logical_address, tag.symbolic_path) if v}
+        for key in keys:
+            index[key].append(tag)
 
     def resolve(path):
         symbol = path
@@ -48,9 +39,7 @@ def _lookup(driver, plc_tags):
             try:
                 symbol = parse_address(path, vendor)["logical_address"]
             except ValueError:
-                # An unknown private address encoding is still a real channel.
-                # Never manufacture an address or infer it from an HMI alias.
-                return "", path
+                symbol = path
         elif driver == "inovance_freetag":
             from .mcgs_stu_freetag import _symbol
             symbol = _symbol(path)
@@ -71,8 +60,6 @@ def read_inventory(binding, *, plc_tags=(), device_evidence=None):
                                              binding.hmi_driver, binding.hmi_mode)
     if not decision["compatible"]:
         raise ValueError(decision["reason"])
-    if decision["real_write_supported"]:
-        raise ValueError("该驱动需使用专用原生适配器读取通道")
     _, _, _, raw = _read_copy(binding.hmi_project_path, binding.hmi_platform,
                               binding.plc_platform, None, inventory=True)
     selected, driver = _selection(binding, raw["rows"], decision)
@@ -98,11 +85,11 @@ def read_inventory(binding, *, plc_tags=(), device_evidence=None):
         if (proof.var_id, proof.var_name) != (obj["obj_id"], obj["name"]):
             raise ValueError("ObjData 变量身份与引用证据不符")
         system = (proof.is_system or key in protected or obj["kind"] not in (1, 2, 3)
-                  or key.startswith(("$", "!", "@")))
+                  or key.startswith("$"))
         paths = tuple(bound[key])
         variables.append(HmiVariableRecord(obj["name"], obj["obj_id"], obj["kind"], obj["comment"],
                                            system, paths))
-        evidence = tuple(p.removeprefix(binding.hmi_device + ":") for p in proof.device_channels)
+        evidence = tuple(p.removeprefix(selected["name"] + ":") for p in proof.device_channels)
         # Preserve positive hits from either decoder. A disagreement is a gap.
         if sorted(paths) != sorted(evidence):
             proof = replace(proof, scan_complete=False, uncovered_areas=(*proof.uncovered_areas,

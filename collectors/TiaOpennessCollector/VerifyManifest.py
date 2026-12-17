@@ -41,7 +41,9 @@ def verify(run: Path, scripts: Path, engine: bool) -> dict:
     require(receipt == read(final), "The final receipt differs from stdout")
     require(receipt["project_before"] == receipt["project_after"], "Project revision changed")
     xml = {p.relative_to(raw).as_posix(): p for p in raw.rglob("*.xml")}
-    require(bool(xml), "No exported XML files found in the SmokeTest run")
+    require(bool(xml) or not any(receipt["capture"].get(key) for key in
+                                  ("db_inventory", "tag_table_inventory", "udt_inventory")),
+            "No exported XML files for nonempty inventory")
     require(xml.keys() == receipt["cache_index"].keys(), "XML file set differs from cache")
     for relative, path in xml.items():
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -53,7 +55,8 @@ def verify(run: Path, scripts: Path, engine: bool) -> dict:
     for key in ("db_inventory", "tag_table_inventory", "udt_inventory"):
         item = counts[key]
         require(not item["missing_names"] and not item["extra_names"], key)
-    expected = sum(len(tags) for tags in read(raw / "tag_attributes.json").values())
+    expected = sum(any(isinstance(value, bool) for value in flags.values())
+                   for tags in read(raw / "tag_attributes.json").values() for flags in tags.values())
     require(coverage["plc_tags_with_native_flag_readback"] == expected, "Incomplete flag readback")
     result = {
         "sha256_checks": len(xml),

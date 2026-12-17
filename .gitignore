@@ -1,5 +1,7 @@
 # Local projects, customer files and installation data
 /测试/
+# Local customer sample folders (station, unit and job number)
+/OP[0-9][0-9]-[0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]/
 /dist/
 /engine/state/
 /collectors/TiaOpennessCollector/.smoke/

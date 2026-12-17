@@ -19,7 +19,7 @@ internal sealed partial class StuS7PlusRoleBinding
     }
     private readonly PeImage ui;
     private readonly PeImage ag;
-    private readonly string path;
+    private readonly string path, companionPath;
     private readonly Dictionary<string, Site> roles = new Dictionary<string, Site>(StringComparer.Ordinal);
 
     internal IntPtr UiBase { get; private set; }
@@ -33,7 +33,23 @@ internal sealed partial class StuS7PlusRoleBinding
     internal int ParserRecordBytes { get { return 120; } }
     internal int MemoryBufferBytes { get { return 0x28; } }
     internal IntPtr NarrowStringAssign { get { return Bound("NarrowStringAssign"); } }
-    internal IntPtr NativeDelete { get { return Bound("NativeDelete"); } }
+    // Only the optional metadata probe allocates native narrow strings. Resolve
+    // scalar operator delete from the same UI's named import before allocating.
+    internal IntPtr NativeDelete {
+        get {
+            const string symbol = "??3@YAXPAX@Z";
+            Check(UiBase != IntPtr.Zero && IntPtr.Size == 4, "Native string release needs the loaded x86 driver.");
+            string provider = null;
+            int slot = ui.ImportName(null, symbol, name => provider = name);
+            Check(!String.IsNullOrEmpty(provider), "Missing operator delete provider.");
+            ui.VerifyLoaded(UiBase, new Site { Rva = slot, Length = IntPtr.Size, Iat = true });
+            IntPtr imported = Marshal.ReadIntPtr(IntPtr.Add(UiBase, slot));
+            IntPtr runtime = GetModuleHandle(provider);
+            Check(runtime != IntPtr.Zero && imported != IntPtr.Zero && GetProcAddress(runtime, symbol) == imported,
+                "The driver's scalar operator delete import does not match its loaded runtime.");
+            return imported;
+        }
+    }
     internal IntPtr ParserFactory { get { return Bound("ParserFactory"); } }
     internal IntPtr ParserAttachApi { get { return Bound("ParserAttachApi"); } }
     internal IntPtr ParserParse { get { return Bound("ParserParse"); } }
@@ -64,8 +80,11 @@ internal sealed partial class StuS7PlusRoleBinding
     {
         path = Path.GetFullPath(image);
         ui = new PeImage(path);
-        if (agPath != null)
-            ag = new PeImage(agPath);
+        companionPath = agPath;
+        if (companionPath != null) {
+            ag = new PeImage(companionPath);
+            foreach (string export in CompanionExports) ag.ExportRva(export);
+        }
         UiBase = module;
         AgLinkBase = agModule;
         LocateRoles();
@@ -86,16 +105,36 @@ internal sealed partial class StuS7PlusRoleBinding
 
     internal static StuS7PlusRoleBinding Resolve(IntPtr module, string image)
     {
-        string sibling = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(image)), "AGLink40.dll");
+        string folder = Path.GetDirectoryName(Path.GetFullPath(image));
+        string sibling = SelectCompanion(Directory.EnumerateFiles(folder, "AGLink*.dll", SearchOption.TopDirectoryOnly),
+            file => GetModuleHandle(file) != IntPtr.Zero);
         return Resolve(module, image, GetModuleHandle(sibling), sibling);
+    }
+
+    internal static string SelectCompanion(IEnumerable<string> files, Func<string, bool> loaded)
+    {
+        var candidates = files.Where(file => Path.GetExtension(file).Equals(".dll", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var active = candidates.Where(loaded).ToList();
+        if (active.Count != 0) candidates = active;
+        // Prefer the driver's conventional companion when there is more than one helper.
+        if (candidates.Count > 1) {
+            string standard = candidates.FirstOrDefault(file =>
+                String.Equals(Path.GetFileName(file), "AGLink40.dll", StringComparison.OrdinalIgnoreCase));
+            if (standard != null) return standard;
+        }
+        Check(candidates.Count == 1, "A unique AGLink companion was not found next to the S7Plus driver.");
+        return candidates[0];
     }
 
     internal static StuS7PlusRoleBinding Resolve(IntPtr module, string image, IntPtr agModule, string agPath)
     {
         Check(module != IntPtr.Zero, "Selected S7Plus UI is not loaded.");
-        string sibling = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(image)), "AGLink40.dll");
-        Check(String.Equals(Path.GetFullPath(agPath), sibling, StringComparison.OrdinalIgnoreCase),
-            "AGLink40 must be the exact .ui sibling.");
+        string sibling = Path.GetFullPath(agPath);
+        Check(String.Equals(Path.GetDirectoryName(sibling), Path.GetDirectoryName(Path.GetFullPath(image)),
+                StringComparison.OrdinalIgnoreCase) && Path.GetFileName(sibling).StartsWith("AGLink", StringComparison.OrdinalIgnoreCase)
+                && Path.GetExtension(sibling).Equals(".dll", StringComparison.OrdinalIgnoreCase),
+            "The AGLink companion must be a driver-sibling DLL.");
         // Some workflows resolve roles before the sibling has been loaded. They
         // can inspect or report the role set, but AgLinkExport requires a handle.
         return new StuS7PlusRoleBinding(image, module, agModule, sibling);
@@ -113,6 +152,7 @@ internal sealed partial class StuS7PlusRoleBinding
             { "image_path", path }, { "mode", "current_pe_opcode_and_rtti" },
             { "loaded_bytes_verified", UiBase != IntPtr.Zero },
             { "aglink_loaded_exact_sibling", AgLinkBase != IntPtr.Zero },
+            { "aglink_path", companionPath },
             { "controller_device_offset", ControllerDeviceOffset },
             { "device_tag_manager_offset", DeviceTagManagerOffset },
             { "device_project_key_offset", DeviceProjectKeyOffset },
@@ -371,11 +411,6 @@ internal sealed partial class StuS7PlusRoleBinding
         ExpectCode("NarrowStringAssign", stringAssign,
             "55 8B EC 53 8B 5D 08 56 8B F1 85 DB 74 ?? 8B 4E 14 83 F9 10 72 ?? 8B 06 EB ?? 8B C6 3B D8");
 
-        int deleteIat = ui.ImportName("msvcr110.dll", "??3@YAXPAX@Z");
-        int[] deletePattern = Mask("FF 25 ?? ?? ?? ??");
-        int nativeDelete = Unique(ui.Find(deletePattern, true).Where(at => ui.HasRelocatedTarget(at + 2, deleteIat)), "Native delete import thunk");
-        ExpectCode("NativeDelete", nativeDelete, "FF 25 ?? ?? ?? ??");
-
         int saveEntry = ui.Relocated(device + 15 * 4);
         ExpectCode("DeviceSaveConfigSlot", saveEntry, Frame + "81 EC 88 01 00 00 53 56 57 " + Cookie.TrimEnd());
         int cacheCaller = Code("DeviceCacheReadCaller",
@@ -427,7 +462,7 @@ internal sealed partial class StuS7PlusRoleBinding
         ExpectCode("ProjectKeyStringInitialize", ui.Rel32(create + 27),
             "C7 41 14 0F 00 00 00 C7 41 10 00 00 00 00 C6 01 00 8B C1 C3");
         int offset = ui.Displacement(writer + 5);
-        Check(offset == 0x98 && offset == ui.Displacement(reader + 37)
+        Check(offset > 0 && (offset & (IntPtr.Size - 1)) == 0 && offset == ui.Displacement(reader + 37)
             && offset == ui.Displacement(create + 38),
             "Project key field displacement differs between constructor and TLV-10 read/write.");
         DeviceProjectKeyOffset = offset;
@@ -731,27 +766,30 @@ internal sealed partial class StuS7PlusRoleBinding
             return Import(name, value => value == (0x80000000U | (uint)ordinal), ordinal.ToString(CultureInfo.InvariantCulture));
         }
 
-        internal int ImportName(string dll, string function)
+        internal int ImportName(string dll, string function, Action<string> captureProvider = null)
         {
             return Import(dll, value => (value & 0x80000000U) == 0
-                && Ascii(checked((int)value + 2)) == function, function);
+                && Ascii(checked((int)value + 2)) == function, function, captureProvider);
         }
 
-        private int Import(string name, Func<uint, bool> matches, string key)
+        private int Import(string name, Func<uint, bool> matches, string key, Action<string> captureProvider = null)
         {
             var candidates = new List<int>();
             int first = Directory(1);
             int end = checked(first + DirectorySize(1));
             for (int at = first; at + 20 <= end && R32(at + 12) != 0; at += 20)
             {
-                if (!String.Equals(Ascii(checked((int)R32(at + 12))), name, StringComparison.OrdinalIgnoreCase))
+                string provider = Ascii(checked((int)R32(at + 12)));
+                if (name != null && !String.Equals(provider, name, StringComparison.OrdinalIgnoreCase))
                     continue;
                 int lookup = checked((int)R32(at));
                 int iat = checked((int)R32(at + 16));
-                Check(lookup != 0 && iat != 0, "Missing original PE lookup for " + name);
+                Check(lookup != 0 && iat != 0, "Missing original PE lookup for " + provider);
                 for (int i = 0; R32(lookup + i * 4) != 0; ++i)
-                    if (matches(R32(lookup + i * 4)))
-                        candidates.Add(iat + i * 4);
+                    if (matches(R32(lookup + i * 4))) {
+                        if (captureProvider != null) captureProvider(provider);
+                        candidates.Add(checked(iat + i * 4));
+                    }
             }
             return Unique(candidates, name + "!" + key);
         }
@@ -770,7 +808,7 @@ internal sealed partial class StuS7PlusRoleBinding
                 && (!site.Code || (region.Protect & 0xf0) != 0),
                 "Loaded S7Plus role is outside its expected access region.");
             if (site.Iat)
-                return; // Resolved IAT targets are checked against the exact ordinal on use.
+                return; // Check the loaded target against its exact name or ordinal on use.
             var actual = new byte[site.Length];
             Marshal.Copy(address, actual, 0, actual.Length);
             int at = Offset(site.Rva, site.Length);

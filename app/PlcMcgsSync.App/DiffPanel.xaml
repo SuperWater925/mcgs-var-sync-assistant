@@ -99,7 +99,7 @@
                         <Button x:Name="PickSafe" Content="仅选可自动同步项" Click="SelectSafe" Style="{StaticResource QuickAction}"
                                 ToolTip="只选中当前列表中可以自动同步的变量，取消其他勾选"/>
                         <Button x:Name="ClearSelection" Content="清空" Click="ClearChecked" Style="{StaticResource QuickAction}"
-                                ToolTip="取消所有勾选"/>
+                                ToolTip="取消当前列表中的勾选"/>
                         <Border Width="1" Background="{StaticResource Rule}" Margin="7,4,14,4"/>
                         <ComboBox x:Name="Tier" SelectionChanged="FilterChanged" Width="146" Height="32" FontSize="13"
                                   SelectedIndex="0" ToolTip="按处理方式筛选">
@@ -117,10 +117,10 @@
                             ToolTip="导出全部对比结果，包括筛选隐藏和未勾选的变量"/>
                 </DockPanel>
             </Grid>
-            <!-- Flat view, no frozen columns. The six widths fit the smallest supported viewport. -->
-            <DataGrid Grid.Row="1" x:Name="ItemsGrid" FrozenColumnCount="0" CanUserSortColumns="False"
-                      CanUserReorderColumns="False" CanUserResizeColumns="False" EnableColumnVirtualization="False"
-                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+            <!-- Column widths can grow beyond the viewport without cropping the last field. -->
+            <DataGrid Grid.Row="1" x:Name="ItemsGrid" FrozenColumnCount="0" CanUserSortColumns="True"
+                      CanUserReorderColumns="False" CanUserResizeColumns="True" EnableColumnVirtualization="False"
+                      ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"
                       RowHeight="58" MinRowHeight="58" ColumnHeaderHeight="40" HeadersVisibility="Column"
                       PreviewKeyDown="GridKeyDown" SelectionChanged="SelectReference">
                 <DataGrid.Columns>
@@ -140,7 +140,7 @@
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
-                    <DataGridTemplateColumn Header="修改内容" Width="116" MinWidth="116" MaxWidth="116">
+                    <DataGridTemplateColumn Header="修改内容" SortMemberPath="ShortAction" Width="116" MinWidth="116">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <Border CornerRadius="11" Padding="8,3" HorizontalAlignment="Left" VerticalAlignment="Center"
@@ -150,7 +150,7 @@
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
-                    <DataGridTemplateColumn Header="PLC 变量" Width="1.35*" MinWidth="186">
+                    <DataGridTemplateColumn Header="PLC 变量" SortMemberPath="Path" Width="1.35*" MinWidth="186">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <StackPanel VerticalAlignment="Center">
@@ -175,7 +175,7 @@
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
-                    <DataGridTemplateColumn Header="触摸屏变量名" Width="1.15*" MinWidth="150">
+                    <DataGridTemplateColumn Header="触摸屏变量名" SortMemberPath="Item.HmiVarName" Width="1.15*" MinWidth="150">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <DockPanel VerticalAlignment="Center">
@@ -189,7 +189,7 @@
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
                     <DataGridTextColumn Header="类型" Width="0.62*" MinWidth="110" Binding="{Binding Type}" ElementStyle="{StaticResource CellText}"/>
-                    <DataGridTemplateColumn Header="画面使用情况" Width="0.95*" MinWidth="208">
+                    <DataGridTemplateColumn Header="画面使用情况" SortMemberPath="StatusLabel" Width="0.95*" MinWidth="208">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
                                 <Border Background="{Binding StatusTint}" CornerRadius="11" HorizontalAlignment="Left" VerticalAlignment="Center"

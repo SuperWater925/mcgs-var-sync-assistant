@@ -12,7 +12,7 @@ class StuBuiltinInventoryTests(TestCase):
         self.bridge = self.enterContext(patch.object(stu_inventory.StuBridge, "from_binding"))
         self.catalog = self.enterContext(patch.object(stu_inventory.mcgs_stu_bridge, "read_online"))
         self.catalog.side_effect = self._read
-        self.builtins = ("InputSTime", "InputETime", "InputUser1", "InputUser2")
+        self.builtins = ("$InputSTime", "$InputETime", "$InputUser1", "$InputUser2")
         self.rows = [dict(name=name, native_id=i, native_type=3, comment="系统内建数据对象")
                      for i, name in enumerate(self.builtins)]
         self.channels = []
@@ -57,7 +57,7 @@ class StuBuiltinInventoryTests(TestCase):
         self.assertEqual(references.call_args_list, expected + [call(var_id=6, native_type=1, name="主轴")])
 
     def test_native_stu_status_not_an_orphan_among_pending_imports(self):
-        self.rows.extend([dict(name="设备0_通讯状态", native_id=8, native_type=1),
+        self.rows.extend([dict(name="旧设备状态", native_id=8, native_type=1, is_system=True),
                           dict(name="设备0_PLC_Blocks_数据块_1_Static_1", native_id=9, native_type=2)])
         self.channels = [HmiChannelSnapshot(canonical_key="tia::Live", hmi_var_id=9)]
         _, variables, refs = self._snapshot()
@@ -67,8 +67,7 @@ class StuBuiltinInventoryTests(TestCase):
         self.bridge.assert_not_called()
 
     def test_freetag_uses_same_protected_names_and_native_flag(self):
-        self.rows[0]["name"] = "inputstime"
-        for name in ("$时钟", "@参数", "!系统", "设备0通信状态", "设备0通讯状态"):
+        for name in ("$时钟", "inputstime", "@参数", "!系统", "设备0通信状态", "设备0通讯状态"):
             self.rows.append(dict(name=name, native_id=len(self.rows), native_type=1))
         self.rows.append(dict(name="保留项", native_id=len(self.rows), native_type=2, is_system=True))
         with patch.object(stu_inventory, "McgsStuFreeTagBridge") as driver:
@@ -76,6 +75,7 @@ class StuBuiltinInventoryTests(TestCase):
             _, variables, refs = self._snapshot(scan_all=True, platform="inovance_ifa")
         self.catalog.assert_not_called()
         self.assertEqual(len(variables), len(self.rows))
-        self.assertTrue(all(v.is_system for v in variables))
-        self.assertEqual(refs, {})
-        self.bridge.assert_not_called()
+        users = {"inputstime", "@参数", "!系统", "设备0通信状态", "设备0通讯状态"}
+        self.assertEqual({v.var_name for v in variables if not v.is_system}, users)
+        self.assertEqual(set(refs), users)
+        self.assertEqual(self.bridge.return_value.references.call_count, len(users))

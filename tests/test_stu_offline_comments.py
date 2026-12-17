@@ -41,9 +41,10 @@ class FreeTagCommentSelection(unittest.TestCase):
         self.assertEqual(change("")["comment"], "")
         self.assertEqual(change("  温度\r\n上下限  ")["comment"], "温度\n上下限")
         self.assertEqual(change("")["old_comment"], "现有\n注释")
-        for invalid in ("现有\n注释", "不合法\0注释", "长" * 32769):
-            with self.assertRaises(ValueError):
-                change(invalid)
+        self.assertEqual(change("不合法\0注释")["comment"], "不合法注释")
+        self.assertEqual(change("长" * 32769)["comment"], "长" * 32768)
+        with self.assertRaises(ValueError):
+            change("现有\n注释")
 
 
 class IsolatedStuComments(unittest.TestCase):
@@ -79,7 +80,7 @@ class IsolatedStuComments(unittest.TestCase):
         self.addCleanup(self.rollback, backup)
         proof = result.receipt
         self.assertTrue(all(proof["proofs"][k] for k in PROOFS))
-        self.assertEqual(proof["table_count"], 12)
+        self.assertEqual(proof["table_count"], inventory.receipt["table_count"])
         self.assertEqual(proof["dangling_channel_count"], 0)
         self.assertTrue(all(proof[k] for k in ("independent_readback", "all_written_values_reread_equal",
                                                "published", "zero_dangling_channels", "all_unlisted_fields_unchanged")))

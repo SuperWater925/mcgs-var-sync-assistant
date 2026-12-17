@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
 import csv
 import hashlib
@@ -16,10 +16,9 @@ import io
 import json
 from pathlib import Path
 import re
-import unicodedata
 
 from engine.ir.models import CanonicalTagIR as Tag, DiffAction, JsonModel, SyncPlan, encode
-from .naming import (alias_stem, allocate_hmi_name, channel_root, native_driver, native_path,
+from .naming import (alias_error, alias_stem, allocate_hmi_name, channel_root, native_driver, native_path,
                      planned_name, strict_name, strict_tag_name)
 from .registry_db import RegistryDB
 
@@ -50,63 +49,45 @@ def _config(value, cls):
     raise ValueError(f"需要 {cls.__name__} 配置对象")
 
 
-def _alias_error(name) -> str:
-    if not isinstance(name, str) or not name.strip():
-        return "empty_alias"
-    if any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in name):
-        return "control_character"
-    if name != name.strip():
-        return "outer_whitespace"
-    return ""
-
-
 @lru_cache(maxsize=256)
 def _compile(pattern: str, ignore_case: bool, replacement: str | None = None) -> re.Pattern:
-    """Validate a bounded subset of Python re for user-entered rules.
-
-    CPython 3.14 exposes no timeout for re. Inspect the parsed expression so
-    escaping and character classes cannot disguise nested/ambiguous repeats.
-    """
-    if not isinstance(pattern, str) or not 1 <= len(pattern) <= 512:
-        raise ValueError("正则表达式须为 1 至 512 个字符")
+    """Reject ambiguous nested repetitions, not ordinary captures, assertions or alternation."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("正则表达式不能为空")
     flags = re.I if ignore_case else 0
     parser = re._parser
-    repeats = large_repeats = branches = 0
-    previous_large = False
 
-    def check(tokens, repeated=False):
-        nonlocal repeats, large_repeats, branches, previous_large
-        for op, arg in tokens:
-            if op in (parser.MAX_REPEAT, parser.MIN_REPEAT, parser.POSSESSIVE_REPEAT):
+    def check(tokens, repeating=False):
+        # Unwrap captures before deciding if a repeat consumes a whole outer
+        # iteration. A mandatory delimiter makes (word+ separator)+ distinct.
+        seq = list(tokens)
+        while len(seq) == 1 and seq[0][0] == parser.SUBPATTERN:
+            seq = list(seq[0][1][-1])
+        for i, (op, arg) in enumerate(seq):
+            if op in (parser.MAX_REPEAT, parser.MIN_REPEAT):
                 lower, upper, body = arg
-                if repeated or lower > 1024 or (upper != parser.MAXREPEAT and upper > 1024):
-                    raise ValueError("正则表达式包含嵌套或过大的重复")
-                repeats += 1
-                if repeats > 8:
-                    raise ValueError("正则表达式重复项过多")
-                variable = upper != lower
-                if variable and upper > 8:
-                    large_repeats += 1
-                    if large_repeats > 2 or previous_large:
-                        raise ValueError("正则表达式含相邻或过多宽范围重复")
-                    previous_large = True
-                check(body, True)
-            elif op == parser.LITERAL and not repeated:
-                previous_large = False
+                unbounded = upper == parser.MAXREPEAT
+                if repeating and lower != upper and upper > 1 and (
+                        len(seq) == 1 or body.getwidth()[0] == 0 or
+                        parser.SubPattern(tokens.state, seq[:i] + seq[i + 1:]).getwidth()[0] == 0 or
+                        any(t[0] == parser.ANY for t in body)):
+                    raise ValueError("正则表达式包含可能导致大量回溯的嵌套重复")
+                check(body, unbounded)
             elif op == parser.SUBPATTERN:
-                check(arg[-1], repeated)
+                check(arg[-1], repeating and len(seq) == 1)
             elif op == parser.BRANCH:
-                branches += 1
-                if branches > 6:
-                    raise ValueError("正则表达式分支组过多")
-                if repeated:
-                    raise ValueError("正则表达式不支持重复的分支")
-                for branch in arg[1]:
-                    check(branch)
-            elif op in (parser.ASSERT, parser.ASSERT_NOT, parser.GROUPREF, parser.GROUPREF_EXISTS):
-                raise ValueError("正则表达式不支持环视或模式内反向引用")
+                options = arg[1]
+                # The parser factors (a|aa) into a(?:|a).
+                if repeating and any(branch.getwidth()[0] == 0 for branch in options):
+                    if i == 0 or any(branch and (branch[0] == seq[0] or branch[0][0] == parser.ANY)
+                                     for branch in options):
+                        raise ValueError("正则表达式包含重复的重叠分支")
+                for branch in options:
+                    check(branch, repeating and len(seq) == 1)
+            elif op in (parser.ASSERT, parser.ASSERT_NOT, parser.POSSESSIVE_REPEAT):
+                check(arg[-1])
             elif op == parser.ATOMIC_GROUP:
-                check(arg, repeated)
+                check(arg)
 
     try:
         check(parser.parse(pattern, flags))
@@ -120,8 +101,6 @@ def _compile(pattern: str, ignore_case: bool, replacement: str | None = None) ->
 
 def _path(tag: Tag) -> str:
     path = tag.symbolic_path or tag.logical_address or tag.canonical_key
-    if len(path) > 4096:
-        raise ValueError("变量路径超过 4096 字符")
     return path
 
 
@@ -137,27 +116,29 @@ class NamingRuleSet(JsonModel):
     strip: bool = True
     ignore_case: bool = False
 
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**{f.name: data[f.name] for f in fields(cls) if f.name in data})
+
     def __post_init__(self):
-        if not isinstance(self.steps, list) or len(self.steps) > 64:
-            raise ValueError("命名步骤应为不超过 64 项的列表")
-        if not isinstance(self.separator, str) or len(self.separator) > 16:
-            raise ValueError("分隔符长度不得超过 16")
+        if not isinstance(self.steps, list):
+            raise ValueError("命名步骤应为列表")
+        if not isinstance(self.separator, str):
+            raise ValueError("分隔符须为字符串")
         if type(self.strip) is not bool or type(self.ignore_case) is not bool:
             raise ValueError("strip 和 ignore_case 必须是布尔值")
         for step in self.steps:
-            if not isinstance(step, dict) or set(step) != {"kind", "pattern", "replacement"}:
+            if not isinstance(step, dict) or not {"kind", "pattern", "replacement"}.issubset(step):
                 raise ValueError("每个命名步骤须包含 kind、pattern、replacement")
             kind, pattern, repl = step["kind"], step["pattern"], step["replacement"]
             if kind not in ("prefix", "regex") or not isinstance(pattern, str) or not pattern:
                 raise ValueError("命名步骤必须使用 prefix 或 regex，并提供非空模式")
-            if not isinstance(repl, str) or len(repl) > 512 or len(pattern) > 512:
+            if not isinstance(repl, str):
                 raise ValueError("命名模式或替换文本无效")
             if kind == "regex":
                 _compile(pattern, self.ignore_case, repl)
 
     def transform(self, path: str) -> str:
-        if len(path) > 4096:
-            raise ValueError("命名输入超过 4096 字符")
         text = path
         for step in self.steps:
             pattern, repl = step["pattern"], step["replacement"]
@@ -167,8 +148,6 @@ class NamingRuleSet(JsonModel):
                     text = repl + text[len(pattern):]
             else:
                 text = _compile(pattern, self.ignore_case, repl).sub(repl, text)
-            if len(text) > 4096:
-                raise ValueError("命名转换中间结果超过 4096 字符")
         sep = self.separator
         text = re.sub(r"[.\[\]/]+", lambda _: sep, text)
         if self.strip:
@@ -182,7 +161,7 @@ class NamingRuleSet(JsonModel):
 
 
 def _assign(tags, rules, existing, reserved, channel_locks=(), *, allow_hash_fallback=False,
-            report_conflicts=False, binding=None, root=None):
+            report_conflicts=False, binding=None, root=None, pending=None):
     if type(allow_hash_fallback) is not bool:
         raise ValueError("allow_hash_fallback 必须为布尔值")
     config = _config(rules, NamingRuleSet)
@@ -190,7 +169,17 @@ def _assign(tags, rules, existing, reserved, channel_locks=(), *, allow_hash_fal
     source, baseline = _index(tags), _index(existing)
     used = {s.casefold() for s in reserved if s}
     lock_names = set(channel_locks)
-    owners, names, collisions, blocked = {}, {}, set(), {}
+    names, collisions, blocked = {}, set(), {}
+    if pending is None:
+        pending = getattr(existing, "pending_aliases", {})
+    # A refreshed baseline is the actual device, not the requested name.
+    # Keep its identity until this key is genuinely an addition.
+    if baseline and pending:
+        pending = {key: row for key, row in pending.items() if key not in baseline}
+    for key, tag in source.items():
+        if key in pending:
+            row = pending[key]
+            source[key] = replace(tag, hmi_var_name=row["hmi_var_name"], alias_locked=row["alias_locked"])
 
     def reject(key, message):
         if not report_conflicts:
@@ -198,15 +187,16 @@ def _assign(tags, rules, existing, reserved, channel_locks=(), *, allow_hash_fal
         blocked[key] = message
         names[key] = ""
 
-    # A baseline reserves all its native names. A source lock without a
-    # baseline must not take an occupied name from a different channel.
+    # Multiple channels can deliberately use the same object. Only implicit
+    # allocations must avoid existing names; never rename an explicit alias.
+    first_explicit = {}
     for rows in (baseline, source):
         for key, tag in rows.items():
-            if rows is source and not tag.alias_locked:
+            if rows is source and not tag.alias_locked and key not in pending:
                 continue
             name = tag.hmi_var_name
             if tag.alias_locked:
-                err = _alias_error(name)
+                err = alias_error(name)
                 if err:
                     if rows is source:
                         reject(key, "锁定别名为空或含非法字符")
@@ -218,15 +208,10 @@ def _assign(tags, rules, existing, reserved, channel_locks=(), *, allow_hash_fal
             folded = name.casefold()
             if key in names and names[key] != name:
                 raise ValueError(f"锁定别名与台账不一致 {tag.canonical_key}")
-            if rows is source and folded in used and owners.get(folded) != key:
-                message = f"锁定别名「{name}」已被其他通道占用（不区分大小写）"
-                previous = owners.get(folded)
-                if previous in source and previous not in baseline:
-                    reject(previous, message)
-                reject(key, message)
-                continue
-            if owners.setdefault(folded, key) != key:
-                raise ValueError(f"台账别名冲突 {name}")
+            if rows is source:
+                first = first_explicit.setdefault(folded, key)
+                if folded in used:
+                    collisions.update((first, key))
             names[key] = name
             used.add(folded)
     candidates = defaultdict(list)
@@ -235,7 +220,7 @@ def _assign(tags, rules, existing, reserved, channel_locks=(), *, allow_hash_fal
             continue
         try:
             path = _path(source[key])
-            if native_driver(binding):
+            if native_driver(binding) and not custom:
                 name = planned_name(binding, source[key], root=root)
                 candidates[name.casefold()].append(key)
                 names[key] = name
@@ -276,6 +261,8 @@ def name_plan_additions(plan: SyncPlan, rules: NamingRuleSet | dict, *, existing
                         hmi_channels=(), allow_hash_fallback: bool = False,
                         preserve_source: bool = False, binding=None) -> SyncPlan:
     """Apply naming after build_plan, preserving prior review decisions and non-ADD aliases."""
+    if binding and not rules:
+        rules = binding.hmi_options.get("naming_rules", binding.plc_filter.get("naming_rules"))
     channels = list(hmi_channels or ())
     additions = [i.new_tag for i in plan.items if i.action == DiffAction.ADD and i.new_tag]
     if not additions:
@@ -284,19 +271,24 @@ def name_plan_additions(plan: SyncPlan, rules: NamingRuleSet | dict, *, existing
     # that spelling once and need not have distinct aliases themselves.
     driver = native_driver(binding)
     root = channel_root(channels) if driver == "siemens_s7plus" else None
+    options = binding.hmi_options if binding else {}
+    pending = getattr(existing, "pending_aliases", options.get("pending_aliases", {}))
     channels.extend(existing)
     channel_locks = {c.hmi_var_name.casefold() for c in channels if c.alias_locked and c.hmi_var_name}
     named, collisions, blocked = _assign(
         additions, rules, (), (c.hmi_var_name for c in channels), channel_locks,
-        allow_hash_fallback=allow_hash_fallback, report_conflicts=True, binding=binding, root=root)
+        allow_hash_fallback=allow_hash_fallback, report_conflicts=True, binding=binding, root=root, pending=pending)
     by_key = _index(named)
     items = []
     for item in plan.items:
         if item.action == DiffAction.ADD and item.new_tag:
             key = item.canonical_key.casefold()
             tag = by_key[key]
+            # A pre-imported alias is post-collection metadata. Carry it to
+            # the native planner without changing PLC content hashes.
+            retain = preserve_source and key not in pending
             item = replace(item, hmi_var_name=tag.hmi_var_name, alias_locked=tag.alias_locked,
-                           new_tag=item.new_tag if preserve_source else tag)
+                           new_tag=item.new_tag if retain else tag)
             if driver:
                 try:
                     item = replace(item, native_channel_path=native_path(binding, item.new_tag, root))
@@ -313,7 +305,7 @@ def name_plan_additions(plan: SyncPlan, rules: NamingRuleSet | dict, *, existing
             elif item.cleanup_mode == "name_conflict":
                 item = replace(item, cleanup_mode="", reason="命名冲突已按规则解决，请确认新别名")
             elif key in collisions and item.execution_tier == "auto_apply":
-                item = replace(item, execution_tier="require_confirm", reason="命名规则与锁定别名冲突，请确认新别名")
+                item = replace(item, execution_tier="require_confirm", reason="所选名称已被使用，请确认变量共用或改用其他名称")
         items.append(item)
     return replace(plan, items=items)
 
@@ -321,10 +313,10 @@ def name_plan_additions(plan: SyncPlan, rules: NamingRuleSet | dict, *, existing
 def _strings(values, field_name):
     if isinstance(values, str):
         values = [values]
-    if (not isinstance(values, (list, tuple)) or len(values) > 256
-            or not all(isinstance(v, str) and v.strip() for v in values)):
-        raise ValueError(f"{field_name} 需要非空字符串列表")
-    return list(values)
+    if not isinstance(values, (list, tuple)) or not all(isinstance(v, str) for v in values):
+        raise ValueError(f"{field_name} 需要字符串列表")
+    # Blank spreadsheet filter cells must not turn into an exclude-all regex.
+    return [v for v in values if v.strip()]
 
 
 @dataclass
@@ -499,7 +491,9 @@ class MultiHmiRouter(JsonModel):
         hits = defaultdict(list)
         for route in self.routes:
             target = route.hmi_id
-            baseline = list(existing.get(target, ()))
+            baseline = existing.get(target, ())
+            if not isinstance(baseline, (list, tuple)):
+                baseline = list(baseline)
             result = filter_tags(source, route.filters, existing=baseline)
             by_hmi[target] = apply_naming_rules(result.kept, route.naming, existing=baseline,
                                                  reserved=reserved.get(target, ()),
@@ -521,14 +515,28 @@ _HEADERS = {
     "comment": ("注释", "备注", "描述"),
 }
 _HEADER_MAP = {s.casefold(): key for key, names in _HEADERS.items() for s in (key, *names)}
-_REQUIRED = {"canonical_key", "hmi_var_name", "alias_locked"}
+_REQUIRED = {"canonical_key", "hmi_var_name"}
 
 
 def _columns(labels):
     keys = [_HEADER_MAP.get(str(label).strip().casefold()) for label in labels]
-    if None in keys or len(keys) != len(set(keys)) or not _REQUIRED.issubset(keys):
-        raise ValueError("表头重复、未知，或缺少 canonical_key / hmi_var_name / alias_locked")
+    # Several spreadsheet comment columns are descriptive only.
+    mapped = [key for key in keys if key and key != "comment"]
+    if len(mapped) != len(set(mapped)) or not _REQUIRED.issubset(mapped):
+        raise ValueError("表头重复或缺少 canonical_key / hmi_var_name")
     return keys
+
+
+def _alias_rows(tags, pending=None):
+    """Overlay requested names on the alias table only, never on the baseline."""
+    future = dict(getattr(tags, "pending_aliases", {}) if pending is None else pending)
+    for tag in tags:
+        row = future.pop(tag.normalized_key, None) if future else None
+        if row and not tag.hmi_var_name.startswith("$"):
+            tag = replace(tag, hmi_var_name=row["hmi_var_name"], alias_locked=row["alias_locked"])
+        yield tag
+    for row in future.values():
+        yield Tag(**row)
 
 
 def _locked(value) -> bool:
@@ -549,15 +557,21 @@ def _export_row(tag):
         row = {k: tag.get(k, "") for k in _HEADERS}
     else:
         row = {k: getattr(tag, k) for k in _HEADERS}
-    row["alias_locked"] = _locked(row["alias_locked"])
+    row["alias_locked"] = _locked(row["alias_locked"] if row["alias_locked"] != "" else True)
     return row
 
 
-def _snapshot(mappings: dict[str, Tag]) -> str:
-    # The PLC hash deliberately excludes alias locks and native IDs.
+def _alias_snapshot(tags):
+    # Both the observed spelling and the proposed one can change after preview.
+    actual = _index(tags)
+    pending = getattr(tags, "pending_aliases", {})
     rows = [(key, t.symbolic_path, t.hmi_var_name, t.alias_locked, t.hmi_var_id, t.hmi_channel_path, t.content_hash)
-            for key, t in sorted(mappings.items())]
-    return hashlib.sha256(encode(rows).encode("utf-8")).hexdigest()
+            for key, t in sorted(actual.items())]
+    future = [(key, row["canonical_key"], row["symbolic_path"], row["hmi_var_name"], row["alias_locked"])
+              for key, row in sorted(pending.items())]
+    snapshot = hashlib.sha256(encode([rows, future] if future else rows).encode("utf-8")).hexdigest()
+    view = _index(_alias_rows(actual.values(), pending)) if pending else actual
+    return view, snapshot
 
 
 def _csv_safe(value):
@@ -596,7 +610,7 @@ class AliasImportPlan(JsonModel):
 
 
 class AliasLockTableIO:
-    """CSV uses BOM UTF-8 on export and accepts UTF-8 and GBK. JSON is UTF-8.
+    """Export UTF-8. Accept spreadsheet UTF-16, UTF-8 and GB18030.
 
     Previews accept file paths, bytes or in-memory text. Pass binding_id to
     preview for an applicable plan. Unbound plans are reports only. Only canonical_key,
@@ -608,7 +622,7 @@ class AliasLockTableIO:
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
         writer.writerow([aliases[0] if chinese_headers else key for key, aliases in _HEADERS.items()])
-        for tag in tags:
+        for tag in _alias_rows(tags):
             writer.writerow([_csv_safe(value) for value in _export_row(tag).values()])
         data = stream.getvalue().encode("utf-8-sig")
         if path is not None:
@@ -617,7 +631,7 @@ class AliasLockTableIO:
 
     @staticmethod
     def export_json(tags, path: str | Path | None = None) -> str:
-        data = json.dumps([_export_row(tag) for tag in tags], ensure_ascii=False, indent=2, allow_nan=False)
+        data = json.dumps([_export_row(tag) for tag in _alias_rows(tags)], ensure_ascii=False, indent=2, allow_nan=False)
         if path is not None:
             Path(path).write_bytes(data.encode("utf-8"))
         return data
@@ -628,12 +642,17 @@ class AliasLockTableIO:
                                         and source.lower().endswith("." + kind)):
             source = Path(source).read_bytes()
         if isinstance(source, bytes):
-            try:
-                source = source.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                if kind != "csv":
-                    raise
-                source = source.decode("gbk")
+            if source.startswith((b"\xff\xfe", b"\xfe\xff")):
+                source = source.decode("utf-16")
+            elif b"\x00" in source[:128]:
+                sample = source[:128]
+                endian = "le" if sample[1::2].count(0) > sample[::2].count(0) else "be"
+                source = source.decode("utf-16-" + endian)
+            else:
+                try:
+                    source = source.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    source = source.decode("gb18030")
         if not isinstance(source, str):
             raise ValueError("对表文件须为路径、文本或字节")
         return source.removeprefix("\ufeff")
@@ -641,15 +660,28 @@ class AliasLockTableIO:
     @classmethod
     def preview_csv(cls, source, mappings, *, binding_id="") -> AliasImportPlan:
         try:
-            reader = csv.reader(io.StringIO(cls._read(source, "csv"), newline=""), strict=True)
-            keys = _columns(next(reader, []))
+            text = cls._read(source, "csv").lstrip("\r\n")
+            if text.lstrip().startswith("["):
+                return cls.preview_json(text.encode("utf-8"), mappings, binding_id=binding_id)
+            if text[:4].casefold() == "sep=":
+                text = text.partition("\n")[2]
+            for delimiter in (",", ";", "\t"):
+                reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+                try:
+                    keys = _columns(next(reader, []))
+                except ValueError:
+                    continue
+                break
+            else:
+                raise ValueError("缺少规范键、变量名或表头重复")
             rows = []
             for fields in reader:
-                if not fields:
+                if not any(cell.strip() for cell in fields):
                     continue
-                if len(fields) != len(keys):
+                if any(i >= len(fields) for i, key in enumerate(keys) if key in _REQUIRED):
                     raise ValueError(f"CSV 第 {reader.line_num} 行列数不符")
-                rows.append(dict(zip(keys, map(_csv_raw, fields), strict=True)))
+                rows.append({key: _csv_raw(value) for key, value in zip(keys, fields)
+                             if key and (key != "alias_locked" or value.strip())})
         except (OSError, ValueError, csv.Error) as exc:
             return AliasImportPlan(binding_id=binding_id, errors=[dict(code="invalid_csv", message=str(exc))])
         return cls.preview(rows, mappings, binding_id=binding_id)
@@ -673,17 +705,16 @@ class AliasLockTableIO:
     @classmethod
     def preview_file(cls, path, mappings, *, binding_id="") -> AliasImportPlan:
         path = Path(path)
-        if path.suffix.casefold() == ".csv":
+        if path.suffix.casefold() in (".csv", ".tsv", ".txt"):
             return cls.preview_csv(path, mappings, binding_id=binding_id)
         if path.suffix.casefold() == ".json":
             return cls.preview_json(path, mappings, binding_id=binding_id)
-        raise ValueError("仅支持 CSV 和 JSON 对表")
+        raise ValueError("请选择 CSV、TSV、TXT 或 JSON 名称表")
 
     @staticmethod
     def preview(rows: Iterable[dict], mappings: Iterable[Tag], *, binding_id="") -> AliasImportPlan:
-        current = _index(mappings)
-        plan = AliasImportPlan(binding_id=binding_id, snapshot=_snapshot(current))
-        projected = {k: t.hmi_var_name for k, t in current.items()}
+        current, snapshot = _alias_snapshot(mappings)
+        plan = AliasImportPlan(binding_id=binding_id, snapshot=snapshot)
         seen = {}
 
         def error(code, message, row, key=""):
@@ -708,40 +739,33 @@ class AliasLockTableIO:
                 continue
             seen[key] = number
             old = current.get(key)
-            if old is None:
-                plan.unknown_keys.append(canonical)
-                error("unknown_key", "规范键不在当前绑定", number, canonical)
-                continue
-            if row.get("symbolic_path", old.symbolic_path) != old.symbolic_path:
+            path = row.get("symbolic_path", "")
+            if not isinstance(path, str) or (old and path and old.symbolic_path and path != old.symbolic_path):
                 error("path_mismatch", "对表中的符号路径与台账不一致", number, canonical)
                 continue
+            if old and old.hmi_var_name.startswith("$"):
+                error("system_alias", "系统变量受保护", number, canonical)
+                continue
             name = row["hmi_var_name"]
-            problem = _alias_error(name)
+            problem = alias_error(name)
             if problem:
-                error(problem, "别名须非空、无控制字符和首尾空白",
+                error(problem, "系统变量受保护" if problem == "system_alias" else "别名须非空、无控制字符和首尾空白",
                       number, canonical)
                 continue
             try:
-                locked = _locked(row["alias_locked"])
+                locked = _locked(row.get("alias_locked", True))
             except ValueError as exc:
                 error("invalid_lock", str(exc), number, canonical)
                 continue
-            if (old.hmi_var_name, old.alias_locked) == (name, locked):
+            if old and (old.hmi_var_name, old.alias_locked) == (name, locked):
                 plan.unchanged.append(old.canonical_key)
             else:
-                plan.updates.append(dict(canonical_key=old.canonical_key, hmi_var_name=name, alias_locked=locked))
-                projected[key] = name
-
-        # Check the complete final namespace, not sequential intermediate names.
-        owners = {}
-        for key, alias in projected.items():
-            if not alias:
-                continue
-            other = owners.setdefault(alias.casefold(), key)
-            if other != key:
-                offender, peer = (key, other) if key in seen else (other, key)
-                error("duplicate_alias", f"别名与 {current[peer].canonical_key} 冲突",
-                      seen.get(offender), current[offender].canonical_key)
+                update = dict(canonical_key=old.canonical_key if old else canonical,
+                              hmi_var_name=name, alias_locked=locked)
+                if path and old is None:
+                    update["symbolic_path"] = path
+                plan.updates.append(update)
+        # Repeated names deliberately share a variable; canonical keys remain unique.
         if plan.ok:
             plan.checksum = plan._checksum()
         return plan
@@ -750,22 +774,35 @@ class AliasLockTableIO:
     def apply(cls, db: RegistryDB, binding_id: str, plan: AliasImportPlan) -> int:
         """Revalidate under the ledger write lock. No partial edits, even for swaps."""
         if not plan.ok or not binding_id or plan.binding_id != binding_id:
-            raise ValueError("对表预演有错误、未知键或绑定不匹配")
+            raise ValueError("对表预演有错误或绑定不匹配")
         if plan.checksum != plan._checksum():
             raise ValueError("预演内容已变化，请重新预演")
         with db.transaction() as conn:
             db.get_binding(binding_id)
-            current = _index(db.list_mappings(binding_id))
-            if plan.snapshot != _snapshot(current):
+            rows = db.list_mappings(binding_id)
+            current = _index(rows)
+            if plan.snapshot != _alias_snapshot(rows)[1]:
                 raise ValueError("台账已变化，请重新预演")
-            checked = cls.preview(plan.updates, current.values(), binding_id=binding_id)
+            checked = cls.preview(plan.updates, rows, binding_id=binding_id)
             if not checked.ok or len(checked.updates) != len(plan.updates):
                 raise ValueError("对表更新重新校验失败")
             for change in checked.updates:
                 key = change["canonical_key"].casefold()
+                if key not in current or (key in rows.pending_aliases and
+                        current[key].hmi_var_name.casefold() != change["hmi_var_name"].casefold()):
+                    conn.execute("""
+                        INSERT INTO pending_aliases(binding_id,normalized_key,canonical_key,symbolic_path,
+                            hmi_var_name,alias_locked) VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(binding_id,normalized_key) DO UPDATE SET
+                            hmi_var_name=excluded.hmi_var_name,alias_locked=excluded.alias_locked
+                    """, (binding_id, key, change["canonical_key"], change.get("symbolic_path", ""),
+                          change["hmi_var_name"], change["alias_locked"]))
+                    continue
+                if key in rows.pending_aliases:
+                    conn.execute("DELETE FROM pending_aliases WHERE binding_id=? AND normalized_key=?",
+                                 (binding_id, key))
                 tag = replace(current[key], hmi_var_name=change["hmi_var_name"], alias_locked=change["alias_locked"])
-                # Preserve status, native identity and last_synced_at. set_alias would
-                # reject the first half of a valid swap, save_mappings resets status.
+                # Preserve status, native identity and last_synced_at across edits and swaps.
                 result = conn.execute(
                     "UPDATE tag_mappings SET hmi_var_name=?, alias_locked=?, tag_json=? "
                     "WHERE binding_id=? AND normalized_key=?",

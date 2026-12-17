@@ -8,7 +8,6 @@ using System.Text;
 namespace McgsInternalBridge {
     internal static class StuS7PlusNative {
         private const int MaxPayload = 128 * 1024 * 1024;
-        private const int MaxChannels = 65536;
         private const string SymbolPrefix = "AGL_Symbolic_";
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -21,8 +20,6 @@ namespace McgsInternalBridge {
         private delegate IntPtr Ptr0(IntPtr self);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate IntPtr Ptr1(IntPtr self, IntPtr value);
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-        private delegate int Int0(IntPtr self);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate int Int1(IntPtr self, IntPtr value);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
@@ -38,8 +35,6 @@ namespace McgsInternalBridge {
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate IntPtr NarrowAssign(IntPtr self, IntPtr bytes, int length);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate void NativeDelete(IntPtr pointer);
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int ReadDtos(IntPtr context, IntPtr requested, IntPtr output);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate void ResizeDtos(IntPtr self, int size, int grow);
@@ -53,7 +48,6 @@ namespace McgsInternalBridge {
         internal sealed class Channel {
             internal string Path, Alias, Comment;
             internal int NativeType, DataType, RwDir;
-            internal bool IsArrayElement;
         }
 
         internal sealed class DetachedResult {
@@ -137,7 +131,8 @@ namespace McgsInternalBridge {
         };
 
         internal static DetachedResult Build(StuS7PlusRoleBinding roles, byte[] cache, string stageDirectory,
-            int mode, IDictionary<string, string> rootAliases = null) {
+            int mode, IDictionary<string, string> rootAliases = null, string cpu = null,
+            IDictionary<string, string> savedAliases = null, bool enumerate = true) {
             Check(roles != null && IntPtr.Size == 4 && mode == 0, "The observed S7Plus detached import requires x86 and mode 0.");
             Check(cache != null && cache.Length >= 10 && cache.Length <= MaxPayload &&
                 Encoding.ASCII.GetString(cache, 0, 8) == "AGLINK\0\0", "Invalid detached S7Plus cache header or size.");
@@ -146,8 +141,7 @@ namespace McgsInternalBridge {
             string path = Path.Combine(Path.GetFullPath(stageDirectory), "s7plus-" + Guid.NewGuid().ToString("N") + ".aglink");
             Encoding acp = Encoding.GetEncoding(checked((int)GetACP()), EncoderFallback.ExceptionFallback,
                 DecoderFallback.ExceptionFallback);
-            byte[] encodedPath = acp.GetBytes(path + "\0");
-            Check(acp.GetString(encodedPath) == path + "\0", "S7Plus cache path cannot round trip through the local code page.");
+            byte[] encodedPath = S7PlusSource.NativePath(path, acp);
             var load = Bind<LoadCache>(roles.AgLinkExport(SymbolPrefix + "LoadAGLinkSymbolsFromFile"));
             IntPtr freeEntry = roles.AgLinkExport(SymbolPrefix + "FreeHandle");
             var free = Bind<FreeCache>(freeEntry);
@@ -166,12 +160,13 @@ namespace McgsInternalBridge {
                 Check(root != IntPtr.Zero, "AGLink returned no detached root.");
                 var result = new DetachedResult();
                 result.InnerBytes = BuildInner(roles, root, freeEntry, mode, out result.NativeParserRecords);
-                var tree = S7PlusTypeTree.Read(result.InnerBytes, rootAliases);
+                var tree = S7PlusTypeTree.Read(result.InnerBytes, rootAliases, cpu, savedAliases, enumerate);
                 result.InnerBytes = tree.Inner;
                 result.EmptySkipped = tree.EmptySkipped;
                 result.RootAliases = tree.RootAliases;
-                using (var controller = OpenDetached(roles, tree.Inner))
-                    result.Channels = ReadChannels(roles, controller, tree.Paths, acp);
+                if (tree.Paths.Count == 0) result.Channels = new List<Channel>();
+                else using (var controller = OpenDetached(roles, tree.Inner))
+                    result.Channels = ReadChannels(roles, controller, tree.Paths);
                 return result;
             } finally {
                 try {
@@ -216,8 +211,10 @@ namespace McgsInternalBridge {
                     Status(unchecked((uint)Bind<Int1>(roles.ParserParse)(parser, rootSlot.Pointer)), "parse detached S7Plus symbols");
                     IntPtr vector = Bind<Ptr0>(roles.ParserRecords)(parser);
                     Check(vector != IntPtr.Zero, "S7Plus parser record vector is missing.");
-                    long size = Pointer(vector, 4).ToInt64() - Pointer(vector, 0).ToInt64();
-                    Check(size > 0 && size % roles.ParserRecordBytes == 0 && size / roles.ParserRecordBytes <= MaxChannels,
+                    long size = (long)unchecked((uint)Pointer(vector, 4).ToInt32()) -
+                        unchecked((uint)Pointer(vector, 0).ToInt32());
+                    Check(size >= 0 && size <= Int32.MaxValue && size % roles.ParserRecordBytes == 0 &&
+                        (size == 0 || Pointer(vector, 0) != IntPtr.Zero),
                         "Unexpected S7Plus parser record bounds.");
                     parserRecords = (int)(size / roles.ParserRecordBytes);
 
@@ -270,6 +267,10 @@ namespace McgsInternalBridge {
             }
         }
 
+        internal static Dictionary<string, string> ReadSavedRoots(StuS7PlusRoleBinding roles, IntPtr manager) {
+            return S7PlusTypeTree.Read(Serialize(roles, manager), null, null, null, false).RootAliases;
+        }
+
         private static byte[] Serialize(StuS7PlusRoleBinding roles, IntPtr manager) {
             using (var buffer = new NativeMemory(roles.MemoryBufferBytes)) {
                 Bind<Ptr0>(roles.BufferCreate)(buffer.Pointer);
@@ -289,15 +290,14 @@ namespace McgsInternalBridge {
         }
 
         private static List<Channel> ReadChannels(StuS7PlusRoleBinding roles, DetachedController controller,
-            List<string> paths, Encoding acp) {
+            List<string> paths) {
             var addSelected = Bind<Int1>(roles.AddSelectedPath);
             var constructName = Bind<Ptr0>(roles.MfcCStringConstruct);
             var assignName = Bind<WideAssign>(roles.MfcCStringAssign);
             var destroyName = Bind<Release>(roles.MfcCStringDestroy);
-            var addNarrow = Bind<NarrowAssign>(roles.NarrowStringAssign);
-            var deleteNarrow = Bind<NativeDelete>(roles.NativeDelete);
-            var describe = Bind<Ptr1>(Slot(roles, controller.Wrapper, 0x5c));
-            var metadata = new Dictionary<string, Channel>(StringComparer.Ordinal);
+            // The selected DTOs already carry Unicode paths, aliases and comments.
+            // Do not ask GetTagInfo to reinterpret a symbol through the system ANSI code page.
+            var pending = new HashSet<string>(paths, StringComparer.Ordinal);
 
             using (var input = new NativeMemory(4)) {
                 constructName(input.Pointer);
@@ -306,8 +306,6 @@ namespace McgsInternalBridge {
                         assignName(input.Pointer, path);
                         Check((addSelected(controller.Device, input.Pointer) & 0xff) == 1,
                             "S7Plus native selection rejected path: " + path);
-                        metadata.Add(path, ReadMetadata(roles, controller.Wrapper, path, acp,
-                            describe, addNarrow, deleteNarrow));
                     }
                 } finally { destroyName(input.Pointer); }
             }
@@ -324,71 +322,34 @@ namespace McgsInternalBridge {
                     Check(count == paths.Count && Marshal.ReadInt32(output.Pointer, 8) == count && first != IntPtr.Zero,
                         "Native S7Plus selected DTO count differs from the detached scalar tree.");
                     var result = new List<Channel>(count);
-                    var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var indices = new HashSet<int>();
                     for (int i = 0; i < count; i++) {
                         IntPtr row = IntPtr.Add(first, checked(i * 0x58));
                         string path = WideText(row, 0x14), fullPath = WideText(row, 0x24);
-                        Channel item;
-                        Check(Marshal.ReadInt32(row, 4) == i && path == fullPath && metadata.TryGetValue(path, out item),
-                            "Native S7Plus selected DTO order or path disagrees with the symbol tree.");
-                        item = metadata[path];
-                        metadata.Remove(path);
-                        item.Alias = WideText(row, 0x28);
+                        int index = Marshal.ReadInt32(row, 4);
+                        Check(index >= 0 && indices.Add(index) && path == fullPath && pending.Remove(path),
+                            "Native S7Plus selected DTO identity or path disagrees with the symbol tree.");
+                        var item = new Channel { Path = path, Alias = WideText(row, 0x28), Comment = WideText(row, 0x2c) };
                         item.NativeType = Marshal.ReadInt32(row, 0x20);
                         item.DataType = Marshal.ReadInt32(row, 0x18);
                         item.RwDir = Marshal.ReadInt32(row, 0x1c);
-                        Check(item.Alias.Length > 0 && aliases.Add(item.Alias) && item.Comment == WideText(row, 0x2c) &&
-                            item.DataType == 1 &&
-                            Marshal.ReadInt32(row, 8) == 0 && Marshal.ReadInt32(row, 0x0c) == -1 &&
-                            Marshal.ReadInt32(row, 0x10) == -1,
-                            "Native S7Plus selected DTO metadata differs for " + path);
                         result.Add(item);
                     }
-                    Check(metadata.Count == 0, "S7Plus selected DTOs omitted scalar paths.");
+                    Check(pending.Count == 0, "S7Plus selected DTOs omitted scalar paths.");
                     return result;
                 } finally { release(output.Pointer, 0, -1); }
             }
         }
 
-        private static Channel ReadMetadata(StuS7PlusRoleBinding roles, IntPtr wrapper, string path, Encoding acp,
-            Ptr1 describe, NarrowAssign assign, NativeDelete delete) {
-            byte[] bytes = acp.GetBytes(path + "\0");
-            Check(acp.GetString(bytes) == path + "\0", "S7Plus path cannot round trip through the local code page: " + path);
-            using (var input = new NativeMemory(24))
-            using (var raw = new NativeMemory(bytes.Length)) {
-                Marshal.WriteInt32(input.Pointer, 20, 15);
-                Marshal.Copy(bytes, 0, raw.Pointer, bytes.Length);
-                try {
-                    assign(input.Pointer, raw.Pointer, bytes.Length - 1);
-                    IntPtr outer = describe(wrapper, input.Pointer);
-                    Check(outer != IntPtr.Zero, "S7Plus GetTagInfo returned no metadata: " + path);
-                    IntPtr meta = Bind<Ptr0>(Slot(roles, outer, 0))(outer);
-                    Check(meta != IntPtr.Zero, "S7Plus GetTagInfo returned no base metadata: " + path);
-                    int flag = Bind<Int0>(Slot(roles, meta, 0x14))(meta) & 0xff;
-                    Check(flag <= 1, "Unknown S7Plus array flag: " + path);
-                    using (var comment = new NativeMemory(24)) {
-                        try {
-                            Bind<Ptr1>(Slot(roles, meta, 4))(meta, comment.Pointer);
-                            return new Channel { Path = path, Comment = ReadNarrowString(comment.Pointer, acp),
-                                IsArrayElement = flag == 1 };
-                        } finally { ReleaseNarrowString(comment.Pointer, delete); }
-                    }
-                } finally { ReleaseNarrowString(input.Pointer, delete); }
+        // The verified driver owns this std::string. Use its assignment routine so that
+        // allocator ownership, the inline representation and the terminator stay native.
+        internal static void AssignProjectKey(StuS7PlusRoleBinding roles, IntPtr key, byte[] bytes) {
+            using (var input = new NativeMemory(checked(bytes.Length + 1))) {
+                Marshal.Copy(bytes, 0, input.Pointer, bytes.Length);
+                Marshal.WriteByte(input.Pointer, bytes.Length, 0);
+                Check(Bind<NarrowAssign>(roles.NarrowStringAssign)(key, input.Pointer, bytes.Length) == key,
+                    "S7Plus project key assignment failed.");
             }
-        }
-
-        private static string ReadNarrowString(IntPtr value, Encoding encoding) {
-            int capacity = Marshal.ReadInt32(value, 20), length = Marshal.ReadInt32(value, 16);
-            Check(capacity >= 15 && capacity < 4 * 1024 * 1024 && length >= 0 && length <= capacity,
-                "Invalid native S7Plus metadata string.");
-            byte[] bytes = new byte[length];
-            if (length > 0) Marshal.Copy(capacity >= 16 ? Pointer(value, 0) : value, bytes, 0, length);
-            return encoding.GetString(bytes);
-        }
-
-        private static void ReleaseNarrowString(IntPtr value, NativeDelete delete) {
-            if (Marshal.ReadInt32(value, 20) >= 16 && Pointer(value, 0) != IntPtr.Zero)
-                delete(Pointer(value, 0));
         }
 
         private static string WideText(IntPtr value, int offset) {
@@ -453,7 +414,38 @@ namespace McgsInternalBridge {
         private readonly HashSet<string> pathsSeen = new HashSet<string>(StringComparer.Ordinal);
         private int nodes;
 
-        internal static S7PlusTypeTree Read(byte[] inner, IDictionary<string, string> aliases) {
+        internal static string SelectKey(IEnumerable<string> keys, string selector) {
+            if (String.IsNullOrWhiteSpace(selector)) return null;
+            string folded = StuS7PlusCaseFold.Fold(selector);
+            string shortKey = folded.Substring(folded.LastIndexOf('/') + 1);
+            string match = null;
+            int matches = 0;
+            foreach (string key in keys) {
+                string candidate = StuS7PlusCaseFold.Fold(key);
+                if (candidate == folded) return key;
+                if (candidate == shortKey || (shortKey == folded &&
+                    candidate.Substring(candidate.LastIndexOf('/') + 1) == shortKey)) {
+                    match = key;
+                    matches++;
+                }
+            }
+            return matches == 1 ? match : null;
+        }
+
+        internal static string ProjectForPath(IDictionary<string, string> aliases, string path) {
+            string found = null;
+            int length = 0;
+            foreach (var pair in aliases) {
+                if (pair.Value.Length <= length ||
+                    !path.StartsWith(pair.Value + ".", StringComparison.OrdinalIgnoreCase)) continue;
+                found = pair.Key;
+                length = pair.Value.Length;
+            }
+            return found;
+        }
+
+        internal static S7PlusTypeTree Read(byte[] inner, IDictionary<string, string> aliases, string cpu = null,
+            IDictionary<string, string> savedAliases = null, bool expand = true) {
             var result = new S7PlusTypeTree();
             using (var source = new MemoryStream(inner, false))
             using (var reader = new BinaryReader(source)) {
@@ -479,12 +471,14 @@ namespace McgsInternalBridge {
                     if (entry.Id == 3) {
                         byte[] bytes = new byte[entry.Length];
                         Buffer.BlockCopy(inner, entry.Offset, bytes, 0, bytes.Length);
-                        newType = result.ReadTypes(bytes, aliases);
+                        newType = result.ReadTypes(bytes, aliases, cpu, savedAliases, expand);
                         originalTypeSize = bytes.Length;
+                        if (Object.ReferenceEquals(bytes, newType)) result.Inner = inner;
                     }
                 }
                 Check(newType != null && nextOffset == directory, "Missing or incomplete S7Plus type tree.");
-                int newDirectory = checked(directory + newType.Length - originalTypeSize);
+                if (result.Inner != null) return result;
+                int newDirectory = checked(directory - originalTypeSize + newType.Length);
                 using (var output = new MemoryStream())
                 using (var writer = new BinaryWriter(output)) {
                     writer.Write(40000u);
@@ -510,7 +504,8 @@ namespace McgsInternalBridge {
             }
         }
 
-        private byte[] ReadTypes(byte[] bytes, IDictionary<string, string> aliases) {
+        private byte[] ReadTypes(byte[] bytes, IDictionary<string, string> aliases, string cpu,
+            IDictionary<string, string> savedAliases, bool expand) {
             using (var stream = new MemoryStream(bytes, false))
             using (var reader = new BinaryReader(stream)) {
                 string name = Text(reader);
@@ -547,30 +542,71 @@ namespace McgsInternalBridge {
                     Check(item.Name.Length > 0 && !definitions.ContainsKey(item.Name), "Duplicate or empty S7Plus type name.");
                     definitions.Add(item.Name, item);
                 }
-                Check(stream.Position == stream.Length && name == "MCGS_ROOT" && definitions.ContainsKey(name),
+                Check(stream.Position == stream.Length && definitions.ContainsKey(name),
                     "Invalid S7Plus root type.");
                 Definition root = definitions[name];
-                Check(root.Kind == 2 && root.Members.Count == 1,
-                    "S7Plus requires exactly one PLC symbol project; the request has no project selector.");
-                Member project = root.Members[0];
-                Check(project.Type.Length > 0 && definitions.ContainsKey(project.Type), "Unresolved S7Plus PLC root type.");
-                string alias;
-                if (aliases == null || !aliases.TryGetValue(project.Type, out alias)) alias = "PLC";
-                Check(!String.IsNullOrWhiteSpace(alias) && alias.IndexOf('\0') < 0 && alias.IndexOf('.') < 0,
-                    "Invalid S7Plus PLC display alias.");
-                RootAliases.Add(project.Type, alias);
-                string oldAlias = project.Name;
-                project.Name = alias;
-                Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0);
-                Check(Paths.Count > 0, "The detached S7Plus tree exposes no scalar channels.");
-                if (oldAlias == alias) return bytes;
-                byte[] encodedName = Utf8.GetBytes(alias);
+                Check(root.Kind == 2, "S7Plus root is not a structure.");
+                var requested = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (aliases != null) foreach (var pair in aliases) {
+                    string key = StuS7PlusCaseFold.Fold(pair.Key);
+                    Check(!requested.ContainsKey(key), "Ambiguous S7Plus alias selector.");
+                    requested.Add(key, pair.Value);
+                }
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                var displays = new HashSet<string>(StringComparer.Ordinal);
+                var duplicate = new HashSet<string>(StringComparer.Ordinal);
+                foreach (Member project in root.Members) {
+                    Check(project.Type.Length > 0 && definitions.ContainsKey(project.Type), "Unresolved S7Plus PLC root type.");
+                    Check(keys.Add(StuS7PlusCaseFold.Fold(project.Type)), "Ambiguous S7Plus PLC root type.");
+                    if (!displays.Add(StuS7PlusCaseFold.Fold(project.Name)))
+                        duplicate.Add(StuS7PlusCaseFold.Fold(project.Name));
+                }
+                // Preserve every live root by identity. A rename needs one missing root
+                // and an unambiguous replacement, never a positional or substring match.
+                var incoming = new List<string>();
+                foreach (Member project in root.Members) incoming.Add(project.Type);
+                string selected = SelectKey(incoming, cpu);
+                Check(String.IsNullOrWhiteSpace(cpu) || selected != null, "Selected PLC was not found in the S7Plus tree.");
+                if (savedAliases != null) {
+                    var remaining = new HashSet<string>(keys, StringComparer.Ordinal);
+                    var missing = new List<string>();
+                    foreach (var old in savedAliases) {
+                        string key = StuS7PlusCaseFold.Fold(old.Key);
+                        if (!remaining.Remove(key)) missing.Add(old.Value);
+                        else if (!requested.ContainsKey(key)) requested.Add(key, old.Value);
+                    }
+                    if (missing.Count != 0) {
+                        string replacement = selected == null ? null : StuS7PlusCaseFold.Fold(selected);
+                        if (replacement == null && remaining.Count == 1)
+                            foreach (string key in remaining) replacement = key;
+                        Check(missing.Count == 1 && replacement != null && remaining.Contains(replacement),
+                            "The S7Plus source omits existing PLCs or has an ambiguous rename.");
+                        if (!requested.ContainsKey(replacement)) requested.Add(replacement, missing[0]);
+                    }
+                }
+                displays.Clear();
                 using (var rewritten = new MemoryStream())
                 using (var writer = new BinaryWriter(rewritten)) {
-                    writer.Write(bytes, 0, project.NameStart);
-                    writer.Write(encodedName.Length);
-                    writer.Write(encodedName);
-                    writer.Write(bytes, project.NameEnd, bytes.Length - project.NameEnd);
+                    int offset = 0;
+                    foreach (Member project in root.Members) {
+                        string alias;
+                        if (!requested.TryGetValue(StuS7PlusCaseFold.Fold(project.Type), out alias))
+                            alias = String.IsNullOrWhiteSpace(project.Name) ||
+                                duplicate.Contains(StuS7PlusCaseFold.Fold(project.Name)) ? project.Type : project.Name;
+                        Check(!String.IsNullOrWhiteSpace(alias) && alias.IndexOfAny(new[] { '\0', '\r', '\n' }) < 0 &&
+                            displays.Add(StuS7PlusCaseFold.Fold(alias)), "Invalid or ambiguous S7Plus PLC display alias.");
+                        RootAliases.Add(project.Type, alias);
+                        if (project.Name == alias) continue;
+                        project.Name = alias;
+                        byte[] encodedName = Utf8.GetBytes(alias);
+                        writer.Write(bytes, offset, project.NameStart - offset);
+                        writer.Write(encodedName.Length);
+                        writer.Write(encodedName);
+                        offset = project.NameEnd;
+                    }
+                    if (expand) Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0);
+                    if (offset == 0) return bytes;
+                    writer.Write(bytes, offset, bytes.Length - offset);
                     return rewritten.ToArray();
                 }
             }
@@ -585,8 +621,7 @@ namespace McgsInternalBridge {
             Definition definition;
             Check(definitions.TryGetValue(type, out definition) && active.Add(type), "Missing or cyclic S7Plus type: " + type);
             if (definition.Kind == 0) {
-                Check(path.Length > 0 && Paths.Count < 65536 && pathsSeen.Add(path),
-                    "Duplicate, empty or oversized S7Plus channel path set.");
+                Check(path.Length > 0 && pathsSeen.Add(path), "Duplicate or empty S7Plus channel path.");
                 Paths.Add(path);
             } else if (definition.Kind == 2) {
                 foreach (Member member in definition.Members) {

@@ -60,14 +60,13 @@ class ModelTests(unittest.TestCase):
 
 class NamingTests(unittest.TestCase):
     def test_budget_and_supplementary_han_boundary(self):
-        self.assertEqual(HMI_NAME_BYTES, 62)
-        exact = "炉" * 31
+        exact = "炉" * (HMI_NAME_BYTES // 2)
         self.assertEqual(make_alias(exact), exact)
-        long = "炉" * 19 + "𠀀" * 7  # 20 UTF-16 units would cut a surrogate pair
+        long = exact[:-12] + "𠀀" * 7
         self.assertEqual(make_alias(long), long)
         name = make_alias(long, allow_hash_fallback=True)
-        self.assertLessEqual(len(name.encode("utf-16-le")), 62)
-        self.assertRegex(name, r"^炉{19}_[0-9a-f]{10}$")
+        self.assertLessEqual(len(name.encode("utf-16-le")), HMI_NAME_BYTES)
+        self.assertRegex(name, r"^炉+_[0-9a-f]{10}$")
         self.assertEqual(make_alias(long, allow_hash_fallback=True), name)
 
     def test_strict_plc_table_names_and_structured_paths(self):
@@ -83,9 +82,9 @@ class NamingTests(unittest.TestCase):
             tag = CanonicalTagIR(symbolic_path=path, container_kind="global_db")
             self.assertEqual(strict_tag_name(tag), expected)
         self.assertEqual(strict_tag_name(CanonicalTagIR(symbolic_path="𠀀" * 16)), "𠀀" * 16)
-        for invalid in ("if", "20mA", "._-"):
-            with self.assertRaisesRegex(ValueError, "别名"):
-                make_alias(invalid)
+        self.assertEqual(make_alias("if"), "PLC_if")
+        self.assertEqual(make_alias("20mA"), "PLC_20mA")
+        self.assertTrue(make_alias("._-"))
 
     def test_casefold_and_stable_native_digest_retries(self):
         self.assertEqual(make_alias("DB_工艺.温度设定"), "DB_工艺_温度设定")

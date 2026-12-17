@@ -8,7 +8,7 @@ using Row = System.Collections.Generic.Dictionary<string, object>;
 namespace McgsInternalBridge {
     internal static partial class NativeUsableDeviceBatch {
         internal sealed class S7Options {
-            internal string Device, Project, Cache, Output, Uid;
+            internal string Device, Project, Cache, Output, Uid, MatchedDevice;
             internal readonly List<string> PathNames = new List<string>();
             internal readonly HashSet<string> Prefixes = new HashSet<string>(StringComparer.Ordinal);
             internal readonly Dictionary<string, string> Tags = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -34,8 +34,8 @@ namespace McgsInternalBridge {
 
             static IList List(object raw) {
                 var list = raw as IList;
-                if (list == null || list.Count < 1 || list.Count > 65536)
-                    throw new ArgumentException("Expected an array of 1..65536 items.");
+                if (list == null)
+                    throw new ArgumentException("Expected an array.");
                 return list;
             }
 
@@ -86,10 +86,13 @@ namespace McgsInternalBridge {
                         default: throw new ArgumentException("Unknown S7Plus option " + key);
                     }
                 }
-                Device = input.ContainsKey("device") ? Text(input["device"], 256) : "设备0";
-                if (Uid != null && PathNames[PathNames.Count - 1] != Device)
-                    throw new ArgumentException("Target path differs from device.");
-                All = Flag(input,"import_all",true);
+                Device = input.ContainsKey("device") && !Object.Equals(input["device"], "")
+                    ? Text(input["device"], 32767) : null;
+                if (Uid != null) {
+                    if (!MatchesDevice(PathNames, Uid)) throw new ArgumentException("Target path differs from device.");
+                    Device = PathNames[PathNames.Count - 1];
+                }
+                All = Flag(input,"import_all",true) && !input.ContainsKey("tags");
                 Udts = Flag(input,"include_udts",false);
                 Skip = Flag(input,"skip_existing_channels",true);
                 Create = Flag(input,"auto_create_variables",true);
@@ -97,8 +100,8 @@ namespace McgsInternalBridge {
                 if (Flag(input,"save",false))
                     throw new ArgumentException("Pro requires separate persistence and Root85 actions. Use save=false.");
                 Batch = input.ContainsKey("batch_size") && input["batch_size"] is int ? (int)input["batch_size"] : 2000;
-                if (Batch < 1 || Batch > 4500 || (input.ContainsKey("batch_size") && !(input["batch_size"] is int)))
-                    throw new ArgumentException("Expected integer batch_size in 1..4500.");
+                if (Batch < 1 || (input.ContainsKey("batch_size") && !(input["batch_size"] is int)))
+                    throw new ArgumentException("Expected a positive Int32 batch_size.");
                 Project = FilePath(input,"project_file");
                 Cache = FilePath(input,"cache_file");
                 Output = FilePath(input,"cache_out");
@@ -116,15 +119,25 @@ namespace McgsInternalBridge {
                     if (name != null && !Bind) throw new ArgumentException("A variable name requires binding.");
                     Tags.Add(path,name);
                     if (selector.ContainsKey("rw_dir")) {
-                        if (!Object.Equals(selector["rw_dir"], 0) && !Object.Equals(selector["rw_dir"], 2))
+                        if (!Object.Equals(selector["rw_dir"], 0) && !Object.Equals(selector["rw_dir"], 1) && !Object.Equals(selector["rw_dir"], 2))
                             throw new ArgumentException("Invalid rw_dir.");
                         Directions.Add(path,(int)selector["rw_dir"]);
                     }
                 }
                 if (!HasSource && (write || Output != null || input.ContainsKey("tags") || input.ContainsKey("path_prefixes")))
                     throw new ArgumentException("A source is required for selection, export or import.");
-                if (HasSource && !All && Prefixes.Count == 0 && Tags.Count == 0)
-                    throw new ArgumentException("import_all=false needs a selection.");
+            }
+
+            internal bool MatchesDevice(IList<string> path, string uid) {
+                if (path.Count == 0 || !ProS7Driver.IsTagDriver(uid)) return false;
+                const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+                if (Device != null && !Device.Equals(path[path.Count - 1], comparison)
+                    && !Device.Equals(String.Join("/", path), comparison)) return false;
+                if (Uid == null) return true;
+                if (!Uid.Equals(uid, comparison) || path.Count != PathNames.Count) return false;
+                for (int i = 0; i < path.Count; ++i)
+                    if (!PathNames[i].Equals(path[i], comparison)) return false;
+                return true;
             }
 
             internal bool Selected(string tag) {
@@ -142,18 +155,14 @@ namespace McgsInternalBridge {
             readonly HashSet<string> reserved = new HashSet<string>(StringComparer.Ordinal);
             readonly Dictionary<string,S7PlusVariable> vars = new Dictionary<string,S7PlusVariable>(StringComparer.Ordinal);
             readonly Dictionary<string,int> existing = new Dictionary<string,int>(StringComparer.Ordinal);
-            readonly Dictionary<string,string> owners = new Dictionary<string,string>(StringComparer.Ordinal);
             internal readonly List<S7Channel> Final, Added = new List<S7Channel>(), Created = new List<S7Channel>();
             internal readonly Dictionary<int,S7Channel> Rebind = new Dictionary<int,S7Channel>();
             internal readonly List<Row> Rows = new List<Row>(), Conflicts = new List<Row>(), Unsupported = new List<Row>();
             internal int Tags, Blocks, UdtsSkipped, Preserved;
-            internal bool Valid { get { return Conflicts.Count == 0 && Unsupported.Count == 0 && Rows.Count != 0; } }
+            internal bool Valid { get { return Conflicts.Count == 0 && Unsupported.Count == 0; } }
 
             static bool Legal(int value) {
-                return value == '_' || (value >= '0' && value <= '9') || (value >= 'a' && value <= 'z') ||
-                    (value >= 'A' && value <= 'Z') || (value >= 0x3400 && value <= 0x4dbf) ||
-                    (value >= 0x4e00 && value <= 0x9fff) || (value >= 0xf900 && value <= 0xfaff) ||
-                    (value >= 0x20000 && value <= 0x2fa1f) || (value >= 0x30000 && value <= 0x323af);
+                return value == '_' || Char.IsLetterOrDigit(Char.ConvertFromUtf32(value), 0);
             }
 
             // Exact names are identifiers, never inputs to a lossy alias allocator.
@@ -222,8 +231,8 @@ namespace McgsInternalBridge {
                     S7PlusVariable previous;
                     if (!vars.TryGetValue(folded,out previous) || previous.Name != row.Variable ||
                         previous.Kind != row.Kind || previous.Id != row.Id) Problem(row.Tag,row.Variable,"existing_binding_mismatch");
-                    owners[folded] = row.Tag;
                 }
+                var proposed = new Dictionary<string,S7Channel>(StringComparer.Ordinal);
                 var paths = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var leaf in leaves) {
                     string tag = leaf.Path;
@@ -231,14 +240,13 @@ namespace McgsInternalBridge {
                     int pos;
                     bool old = existing.TryGetValue(tag,out pos);
                     if (old && current[pos].Kind != leaf.NativeType) Problem(tag,current[pos].Variable,"existing_channel_type_changed");
-                    if (tag.StartsWith("PLC.Tags.",StringComparison.Ordinal)) ++Tags;
-                    else if (tag.StartsWith("PLC.Blocks.",StringComparison.Ordinal)) ++Blocks;
-                    else if (tag.StartsWith("PLC.UDTs.",StringComparison.Ordinal) && !options.Udts) {
+                    int split = tag.IndexOf('.');
+                    var group = split > 0 ? tag.Substring(split + 1) : "";
+                    if (group.StartsWith("Tags.",StringComparison.OrdinalIgnoreCase)) ++Tags;
+                    else if (group.StartsWith("Blocks.",StringComparison.OrdinalIgnoreCase)) ++Blocks;
+                    else if (group.StartsWith("UDTs.",StringComparison.OrdinalIgnoreCase) && !options.Udts) {
                         ++UdtsSkipped;
                         if (options.Tags.ContainsKey(tag)) Problem(tag,null,"udt_excluded");
-                        continue;
-                    } else if (!tag.StartsWith("PLC.UDTs.",StringComparison.Ordinal)) {
-                        if (options.Tags.ContainsKey(tag)) Problem(tag,null,"unsupported_group");
                         continue;
                     }
                     if (!options.Selected(tag)) continue;
@@ -275,19 +283,22 @@ namespace McgsInternalBridge {
                             continue;
                         }
                         string key = StuS7PlusCaseFold.Fold(desired);
-                        string owner;
                         S7PlusVariable variable;
-                        if (owners.TryGetValue(key,out owner) && owner != tag) {
-                            Problem(tag,desired,"casefold_alias_collision");
-                            continue;
-                        }
+                        S7Channel pending;
                         if (vars.TryGetValue(key,out variable)) {
                             if (variable.Kind != row.Kind || variable.Name != desired) {
                                 Problem(tag,desired,"existing_variable_name_or_type_mismatch");
                                 continue;
                             }
                             row.Id = variable.Id;
+                        } else if (proposed.TryGetValue(key,out pending)) {
+                            if (pending.Variable != desired || pending.Kind != row.Kind) {
+                                Problem(tag,desired,"shared_variable_name_or_type_mismatch");
+                                continue;
+                            }
+                            row.Id = -1;
                         } else if (options.Create) {
+                            proposed.Add(key,row);
                             create = true;
                             row.Id = -1;
                             Created.Add(row);
@@ -295,7 +306,6 @@ namespace McgsInternalBridge {
                             Problem(tag,desired,"binding_variable_missing");
                             continue;
                         }
-                        owners[key] = tag;
                         reserved.Add(key);
                         row.Variable = desired;
                     }

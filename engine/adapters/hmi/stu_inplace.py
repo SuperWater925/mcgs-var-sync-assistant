@@ -9,19 +9,15 @@ from .stu_delete_proof import _FALSE, _TRUE, _index, _label, _require, _scalar, 
 
 
 def valid_name(name):
-    """Mirror StuReferencedRename.VariableRenameName, a .NET UTF-16 regex.
-
-    A supplementary letter is a pair of surrogates to that regex, so Python's
-    Unicode-aware isidentifier() would be too permissive here.
-    """
-    if not isinstance(name, str) or not 1 <= len(name) <= 64:
+    """Match the native 512-byte name budget without truncating Unicode."""
+    if not isinstance(name, str) or not name:
         return False
     for i, char in enumerate(name):
         group = category(char)
-        if ord(char) > 0xffff or not (char == "_" or group.startswith("L")
-                                     or i and (group.startswith("M") or group == "Nd")):
+        if not (char == "_" or group.startswith("L") or group == "Nl"
+                or i and group.startswith(("M", "N"))):
             return False
-    return True
+    return len(name.encode("utf-16-le")) <= 512
 
 
 def _envelope(receipt, op):
@@ -36,11 +32,13 @@ def _envelope(receipt, op):
              f"Stu {op} 缺少原请求或会话核验证据，禁止重放")
 
 
-def validate_detach(response, device, channels, indices, before):
+def validate_detach(response, device, channels, indices, before, *, retained=(), vectors=None):
     """Verify the exact old channel set. Channel-only receipts omit scalar counts."""
     _require(isinstance(indices, dict) and before is not None, "缺少原生设备目录或通道索引")
-    variables = [dict(name=name, native_id=ident) for _, name, ident, _, _ in channels]
-    _, _, paths, positions = _targets(variables, channels, device, before, indices)
+    variables = [dict(name=name, native_id=ident) for ident, name in
+                 dict((row[2], row[1]) for row in channels).items()]
+    _, _, paths, positions = _targets(variables, channels, device, before, indices,
+                                      retained=retained, vectors=vectors)
     r = response
     _envelope(r, "device-channel-delete")
     _require(r.get("status") == "deleted_unsaved" and r.get("operation_phase") == "complete"

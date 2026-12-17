@@ -83,16 +83,12 @@ def _pro_processes():
 
 
 def _connection_file(value):
-    if (not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts
-            or value.replace("/", "\\").startswith("\\\\") or ":" in os.path.splitdrive(value)[1]):
-        raise ValueError("连接回执必须是本地 JSON 文件绝对路径")
-    path = Path(value)
+    if not isinstance(value, str) or not Path(value).is_absolute() or ":" in os.path.splitdrive(value)[1]:
+        raise ValueError("连接回执必须是 JSON 文件绝对路径")
+    path = Path(value).resolve()
     if path.suffix.lower() != ".json":
         raise ValueError("连接回执必须是 JSON 文件")
-    for part in (*reversed(path.parents), path):
-        info = part.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError("连接回执路径不能包含链接")
+    info = path.stat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("连接回执不是常规文件")
     return path
@@ -219,7 +215,7 @@ def _ready_route(binding, project, previous, running, connection):
     if not trace or not trace.fast or not previous:
         return None
     if (previous.configured != bool(connection) or connection and previous.connection != connection
-            or previous.roster != frozenset(running.items()) or running.get(previous.pid) != previous.created
+            or running.get(previous.pid) != previous.created
             or _peer_has_handle(project, set(running) - {previous.pid})):
         return None
     path = _connection_file(str(previous.connection))
@@ -310,7 +306,7 @@ def verify_stu_reuse(binding: BindingConfig, work_root, expected_connection_sha2
             raise ValueError("Stu 连接回执或工程身份变化，请重新扫描")
         running = _stu_processes()
         if (running.get(pid) != created or not confirmed.configured and (
-                frozenset(running.items()) != confirmed.roster or _peer_has_handle(project, set(running) - {pid}))):
+                _peer_has_handle(project, set(running) - {pid}))):
             raise ValueError("Stu 编辑器进程身份变化或存在其他实例，请重新扫描")
     return binding
 
@@ -362,8 +358,10 @@ def _verify_pro(binding, project, *, expected=None, devices=False):
     # ProBridge verifies the live actual_project, the saved SHA and scope
     # on every read. Only the device picker lacks a selected device/CPU.
     bridge = ProBridge.from_binding(route)
-    if devices:
-        result = bridge.device_catalog()
+    if devices or not binding.hmi_device or binding.hmi_options.get("device_row"):
+        result = bridge.device_catalog() if devices else route
+        if not devices:
+            bridge.device_catalog()
     else:
         bridge.catalog()
         result = route
@@ -372,6 +370,8 @@ def _verify_pro(binding, project, *, expected=None, devices=False):
             or expected and (editor.get("process_id"), editor.get("creation_filetime")) != expected):
         raise ValueError("Pro 连接的 PID 或创建时间已变化")
     if bridge.project != project or ("project_path" in editor and local_project_path(editor["project_path"]) != project):
+        if expected:
+            return None
         raise ValueError("McgsPro 当前打开的工程路径与所选工程不一致")
     if opts.get("connection") and _connection_file(str(connection)).read_bytes() != raw:
         raise ValueError("核验期间 McgsPro 连接回执已变化")
@@ -409,16 +409,22 @@ def _online_pro(binding, project, work, *, devices=False):
                 connection = _prepare_pro(work, pid, created)
                 candidate = replace(binding, hmi_options=dict(binding.hmi_options, connection=str(connection)))
                 result = _verify_pro(candidate, project, expected=(pid, created), devices=devices)
-                matches.append(result)
+                if result is not None:
+                    matches.append((pid, created, result))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                if "PRO_OTHER_PROJECT" in str(exc):
+                    continue
                 failures.append(f"PID {pid}，{_pro_reason(exc)}")
         if len(matches) > 1:
             raise _AmbiguousProject("多个 McgsPro 实例打开了同一工程，请指定唯一连接或先关闭重复实例")
         if not matches:
+            if not failures:
+                return None
             raise ValueError("已检测到 McgsPro，但无法核实所选工程。" + "；".join(failures))
-        if _pro_processes() != running:
+        pid, created, result = matches[0]
+        if _pro_processes().get(pid) != created:
             raise ValueError("McgsPro 进程已变化，请重新连接")
-        return matches[0]
+        return result
 
 
 def resolve_route(binding: BindingConfig, work_root) -> BindingConfig:

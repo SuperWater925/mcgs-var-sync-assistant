@@ -14,10 +14,19 @@ public partial class BindingWindow
     private void InitializeCpuInspection()
     {
         InspectCpuButton.IsEnabled = _api != null;
-        PlcPath.TextChanged += (_, _) => ResetCpuInspection(sourceChanged: true);
+        PlcPath.TextChanged += (_, _) =>
+        {
+            ResetCpuInspection(sourceChanged: true);
+            SourceHint.Text = PlatformOptions.PathHint(_plc, PlcPath.Text);
+        };
+        IfaAddress.TextChanged += (_, _) => ResetCpuInspection();
+        IfaTool.TextChanged += (_, _) => ResetCpuInspection();
+        UseOpenApi.Checked += (_, _) => ResetCpuInspection();
+        UseOpenApi.Unchecked += (_, _) => ResetCpuInspection();
         GvlNames.TextChanged += (_, _) => ResetCpuInspection();
         Prefixes.TextChanged += (_, _) => ResetCpuInspection();
-        Vendor.SelectionChanged += (_, _) => ResetCpuInspection();
+        Vendor.AddHandler(System.Windows.Controls.TextBox.TextChangedEvent,
+            new System.Windows.Controls.TextChangedEventHandler((_, _) => ResetCpuInspection()));
         Closed += (_, _) => CancelRequest(ref _cpuRequest);
 
         PlcCpu.TextChanged += (_, _) =>
@@ -77,8 +86,11 @@ public partial class BindingWindow
         }
         ClearCpuChoices();
         if (sourceChanged) AllowHeadlessOpen.IsChecked = false;
-        if (sourceChanged || _cpuFilled) PlcCpu.Clear();
-        _cpuFilled = false;
+        if (sourceChanged)
+        {
+            PlcCpu.Clear();
+            _cpuFilled = false;
+        }
         CpuNote("");
     }
 
@@ -90,12 +102,13 @@ public partial class BindingWindow
         if (issue != null)
         {
             CpuNote(issue.Message, "Danger");
-            PlcPath.Focus();
+            if (issue.Field == nameof(PlatformOptions.IfaAddress)) IfaAddress.Focus();
+            else PlcPath.Focus();
             return;
         }
 
         bool headless = _plc == PlatformOptions.Tia && AllowHeadlessOpen.IsChecked == true;
-        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(headless ? 120 : 30));
+        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(headless ? 240 : 120));
         _cpuRequest = request;
         UpdateCpuControls();
         CpuNote(headless ? "正在后台打开博图工程并查找 CPU，约需 20 至 60 秒…" : "正在查找 CPU…");

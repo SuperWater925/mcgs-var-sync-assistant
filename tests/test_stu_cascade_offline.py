@@ -9,6 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 from tests.external_samples import native_enabled, sample
 
 from engine.adapters.hmi.mcgs_stu_cleanup import (
@@ -81,11 +82,14 @@ class CascadeGuardTests(unittest.TestCase):
         self.assertEqual(self.prepare(_orphan(shared), device_channels=paths)["mode"], ORPHAN)
         with self.assertRaises(ValueError):
             self.prepare(_orphan(shared))
+        rename = replace(self.change, variable=shared)
+        self.assertEqual(self.prepare(rename, device_channels=paths)["mode"], CASCADE)
         with self.assertRaises(ValueError):
-            self.prepare(replace(self.change, variable=shared), device_channels=paths)
+            self.prepare(rename, device_channels=paths[:1])
 
-    def test_protected_sibling_or_opaque_window_blocks_the_entire_operation(self):
-        archive = SimpleNamespace(driver="siemens-s7plus", protected_ids={14}, names={})
+    def test_protected_ids_block_removal_and_all_window_envelopes_are_checked(self):
+        archive = SimpleNamespace(driver="siemens-s7plus", protected_ids={14}, peer_ids={14}, names={},
+                                  ids={14: self.var}, variable=lambda obj: obj)
         operation = dict(mode=ORPHAN, variable=self.var, channel=None)
         with self.assertRaisesRegex(ValueError, "受保护"):
             _Archive.project(archive, [operation], None)
@@ -94,17 +98,28 @@ class CascadeGuardTests(unittest.TestCase):
                       object_count=0, input_sha256="same")
         archive.native = SimpleNamespace(audit=lambda export: report)
         archive.channels, archive.objects, archive.peer = [], [], b""
-        with self.assertRaisesRegex(ValueError, "未知设备"):
-            _Archive.audit(archive, SimpleNamespace(index={"sha256": "same"}), "1")
+        export = SimpleNamespace(index={"sha256": "same"}, rows=[("WndDevice", "1")],
+                                 fp={"fingerprints": {"WndDevice": {"1": {}, "2": {}}}},
+                                 blob=Mock(return_value=b"opaque"))
+        with self.assertRaisesRegex(ValueError, "设备行清单"):
+            _Archive.audit(archive, export, "1")
+        export.rows.append(("WndDevice", "2"))
+        archive.ft, archive.other_windows, archive._protect_peers = Mock(), {}, Mock()
+        self.assertEqual(_Archive.audit(archive, export, "1"), report)
+        export.blob.assert_called_once_with("WndDevice", "2", "lbObjects")
+        archive.ft.StuWindow.parse.assert_called_once_with(b"opaque")
+        archive._protect_peers.assert_called_once_with(archive.other_windows["2"])
 
     def test_independent_join_checks_protected_windows_and_numeric_ids(self):
-        status = SimpleNamespace(hmi_name=SimpleNamespace(value=""))
+        status = SimpleNamespace(hmi_name=SimpleNamespace(value=""), obj_id=0, bound_flag=0)
         obj = SimpleNamespace(id=14, name=SimpleNamespace(value="旧变量"), kind=1)
         channel = SimpleNamespace(plc_tag=SimpleNamespace(value="PLCTag"), hmi_name=obj.name,
                                   obj_id=14, obj_kind=1, bound_flag=-1)
-        peer = SimpleNamespace(status=status, channels=[channel], name="设备1")
-        doc = SimpleNamespace(status=status, channels=[], ids={14: obj}, names={"旧变量": obj},
-                              other_windows={"2": peer}, name="设备0")
+        peer, doc = object.__new__(_Archive), object.__new__(_Archive)
+        peer.__dict__.update(status=status, channels=[channel], name="设备1")
+        doc.__dict__.update(status=status, channels=[], ids={14: obj}, names={"旧变量": obj},
+                            window=SimpleNamespace(leaves=[]), leaf=None,
+                            other_windows={"2": peer}, name="设备0")
         proof = dict(removed_var_ids=[], removed_var_names=[], renamed_variables=[])
         self.assertTrue(_Archive.verify_links(doc, proof)["zero_dangling_channels"])
         channel.obj_id = 15
@@ -173,7 +188,7 @@ class IsolatedStuCascadeTests(unittest.TestCase):
             "all_written_values_reread_equal", "zero_dangling_channels")))
         self.assertEqual(result["dangling_channel_count"], 0)
         self.assertEqual(result["checked_device_rows"], ["1"])
-        self.assertEqual(result["table_count"], 12)
+        self.assertEqual(result["table_count"], inventory.receipt["table_count"])
         self.assertEqual({(c["table"], c["field"]) for c in result["changes"]},
                          {("System", "lbContext"), ("WndDevice", "lbObjects")})
         self.assertFalse(result["simulated"] or result["native_compile_verified"])

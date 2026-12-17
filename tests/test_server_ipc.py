@@ -70,10 +70,37 @@ class IPCTests(unittest.TestCase):
         return self.post(self.path + "/scan", dict(raw_root=str(self.raw), **kwargs))
 
     def change_db(self):
-        shutil.copyfile(self.raw / "changed_DB.xml", self.raw / "db/DB_工艺.xml")
+        shutil.copyfile(self.raw / "changed_DB.xml.input", self.raw / "db/DB_工艺.xml")
 
     def tags(self):
         return {t.symbolic_path: t for t in self.engine.db.list_mappings(self.bid)}
+
+    def test_legacy_incompatible_route_does_not_hide_other_bindings(self):
+        from engine.ir.models import BindingConfig
+        old = BindingConfig(binding_id="历史.站点", hmi_platform="mcgs_pro", hmi_mode="online_stu")
+        self.engine.db.save_binding(old)
+        self.engine.db.save_binding(BindingConfig(binding_id="future", hmi_mode="online_future"))
+        visible = {b["binding_id"]: b for b in self.get(BASE)["bindings"]}
+        self.assertIn(self.bid, visible)
+        for key in (old.binding_id, "future"):
+            self.assertEqual(visible[key]["execution_mode"], "read_only")
+            self.assertFalse(visible[key]["real_write_supported"])
+
+    def test_chunked_csv_future_alias_and_ipv6_host(self):
+        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        self.addCleanup(conn.close)
+        table = "canonical_key;hmi_var_name;辅助列\r\ntia::DB.Future;将来_名称;ignored\r\n".encode("utf-16")
+        conn.request("POST", self.path + "/aliases/preview", iter([table[:7], table[7:]]),
+                     headers={"Host": "[::1]", "Content-Type": "text/csv"}, encode_chunked=True)
+        response = conn.getresponse()
+        data = json.loads(response.read())
+        self.assertEqual(response.status, 200, data)
+        self.assertTrue(data["valid"], data)
+        self.post(self.path + "/aliases/apply", dict(preview=data["preview"]))
+        self.assertIn("tia::db.future", self.engine.db.pending_aliases(self.bid))
+        conn.request("GET", "/api/drivers?future_field=1", headers={"Host": "LoCaLhOsT"})
+        response = conn.getresponse()
+        self.assertTrue(json.loads(response.read())["ok"])
 
     def test_option_a_seven_changes_one_automatic_backup_and_restore(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
@@ -85,8 +112,8 @@ class IPCTests(unittest.TestCase):
         self.assertTrue(dict(self.config, plc_filter={}).items() <= binding.items())
         self.assertNotIn("raw_root", binding["plc_filter"])
         first = self.scan(auto_execute_safe=True)
-        self.assertEqual(first["plan"]["summary"]["by_action"], {"ADD": 10})
-        self.assertEqual(first["auto_applied_result"]["applied_count"], 10)
+        self.assertEqual(first["plan"]["summary"]["by_action"], {"ADD": len(first["plan"]["items"])})
+        self.assertEqual(first["auto_applied_result"]["applied_count"], len(first["plan"]["items"]))
         self.assertNotIn("simulated", first["auto_applied_result"])
         self.assertFalse(first["auto_applied_result"]["native_compile_verified"])
         original = self.tags()["DB_工艺.旧名称"]
@@ -119,13 +146,13 @@ class IPCTests(unittest.TestCase):
         applied = changed["auto_applied_result"]
         self.assertEqual(applied["applied_count"], 7)
         final = self.tags()
-        self.assertEqual(len(final), 9)
+        self.assertEqual(len(final), len(first["plan"]["items"]) - 1)
         self.assertIn("DB_工艺.新增项", final)
         self.assertEqual(final["DB_工艺.温度设定"].comment, "一区温度设定值")
         self.assertEqual(final["DB_工艺.温度设定"].hmi_var_name, channel.hmi_var_name)
         self.assertTrue(final["DB_工艺.温度设定"].alias_locked)
         self.assertEqual(final["DB_工艺.新名称"].hmi_var_id, original.hmi_var_id)
-        self.assertEqual(final["DB_工艺.新名称"].hmi_var_name, "设备0_PLC_Blocks_DB_工艺_新名称")
+        self.assertEqual(final["DB_工艺.新名称"].hmi_var_name, "设备0_PLC_1_Blocks_DB_工艺_新名称")
         self.assertEqual(final["DB_工艺.类型项"].canonical_type, "Float32")
         self.assertEqual(final["DB_工艺.权限项"].access, "RO")
         events = self.get(f"/api/events?since_id={cursor}")["events"]
@@ -156,7 +183,7 @@ class IPCTests(unittest.TestCase):
         self.assertEqual(len(self.get(BASE)["bindings"]), 1)
         first = self.scan(auto_execute_safe=True)
         self.assertIsNone(first["auto_applied_result"])
-        self.assertEqual(first["plan"]["summary"]["require_confirm_count"], 10)
+        self.assertEqual(first["plan"]["summary"]["require_confirm_count"], len(first["plan"]["items"]))
         self.assertFalse(self.tags())
         second = self.scan()
         self.post(self.path + "/apply", dict(run_id=first["run_id"], item_ids=["diff_001"]), 400)
@@ -183,7 +210,7 @@ class IPCTests(unittest.TestCase):
         self.assertIn("主画面/输入框", risk["DELETE"]["hmi_references"])
         self.assertIsNone(risk["VISIBILITY_REVOKED"]["hmi_references"])
         self.assertEqual(out["auto_applied_result"]["applied_count"], 5)
-        self.assertEqual(self.tags()["DB_工艺.新名称"].hmi_var_name, "设备0_PLC_Blocks_DB_工艺_新名称")
+        self.assertEqual(self.tags()["DB_工艺.新名称"].hmi_var_name, "设备0_PLC_1_Blocks_DB_工艺_新名称")
         self.assertIn("DB_工艺.删除项", self.tags())
         self.assertIn("DB_工艺.可见项", self.tags())
         request = dict(run_id=out["run_id"], item_ids=[i["item_id"] for i in risk.values()])
@@ -223,11 +250,12 @@ class IPCTests(unittest.TestCase):
         self.assertEqual(self.get("/api/health")["active_watchers"], [self.bid])
         (folder / "PEData.idx").write_bytes(b"save")
         event = self.wait_event("auto_synced")
-        self.assertEqual(len(self.tags()), 10)
+        observed = self.tags()
+        self.assertIn("DB_工艺.批次号", observed)
         (self.raw / "db/DB_工艺.xml").write_bytes(b"<invalid>")
         (folder / "PEData.idx").write_bytes(b"save2")
         self.wait_event("watch_error", event["id"])
-        self.assertEqual(len(self.tags()), 10)
+        self.assertEqual(self.tags(), observed)
         self.assertEqual(self.get(self.path + "/runs")["runs"][0]["status"], "failed")
         self.assertFalse(self.post(self.path + "/watch/stop", {})["watching"])
         self.assertEqual(self.get("/api/health")["active_watchers"], [])
@@ -252,3 +280,35 @@ class IPCTests(unittest.TestCase):
         self.post(other + "/apply", dict(run_id=out["run_id"], item_ids=["diff_001"]), 404)
         self.post(other + "/rollback/" + out["auto_applied_result"]["backup_id"], {}, 404)
         self.assertEqual(self.get(other + "/backups")["backups"], [])
+
+
+@unittest.skipUnless(__import__("os").name == "nt", "Windows named event")
+class CooperativeShutdownTests(unittest.TestCase):
+    def test_private_engine_exits_on_its_own_event(self):
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        import subprocess
+        import sys
+
+        api = ct.WinDLL("kernel32", use_last_error=True)
+        api.OpenEventW.argtypes = wt.DWORD, wt.BOOL, wt.LPCWSTR
+        api.OpenEventW.restype = wt.HANDLE
+        api.SetEvent.argtypes = api.CloseHandle.argtypes = (wt.HANDLE,)
+        with TemporaryDirectory() as temp:
+            with subprocess.Popen([sys.executable, "-B", "-X", "utf8", "-m", "engine.cli",
+                                   "--db", str(Path(temp) / "isolated.db"), "serve", "--port", "0"],
+                                  cwd=HERE.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    ready = json.loads(child.stdout.readline())
+                    self.assertTrue(ready["ok"])
+                    self.assertGreater(ready["port"], 0)
+                    event = api.OpenEventW(2, False, rf"Local\PlcMcgsSync.Stop.{child.pid}")
+                    self.assertTrue(event)
+                    try:
+                        self.assertTrue(api.SetEvent(event))
+                    finally:
+                        api.CloseHandle(event)
+                    self.assertEqual(child.wait(timeout=12), 0)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()

@@ -90,6 +90,7 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <TextBlock Text="全局变量表" Style="{StaticResource Field}"/>
                             <TextBox x:Name="GvlNames" Grid.Column="1" AutomationProperties.Name="全局变量表"
@@ -98,9 +99,16 @@
                             <DockPanel Grid.Row="1" Grid.Column="1" Margin="0,12,0,0">
                                 <CheckBox x:Name="UseOpenApi" Content="从 iFA 在线读取" DockPanel.Dock="Right"
                                           VerticalAlignment="Center" VerticalContentAlignment="Center" Margin="18,0,0,0"
-                                          ToolTip="默认读取工程文件。在线读取需在本机启用 iFA OpenApi，与触摸屏的写入方式无关。"/>
+                                          ToolTip="默认读取工程文件。在线读取需启用 iFA OpenApi，与触摸屏的写入方式无关。"/>
                                 <TextBox x:Name="IfaAddress" AutomationProperties.Name="iFA 在线读取地址"
                                          ToolTip="仅在线读取时使用，默认地址为 http://127.0.0.1:9000。"/>
+                            </DockPanel>
+                            <TextBlock Grid.Row="2" Text="接口工具" Style="{StaticResource Field}" Margin="0,12,0,0"/>
+                            <DockPanel Grid.Row="2" Grid.Column="1" Margin="0,12,0,0">
+                                <Button x:Name="IfaToolButton" DockPanel.Dock="Right" Click="BrowseIfaTool"
+                                        Content="选择工具" Margin="10,0,0,0" Padding="12,4"/>
+                                <TextBox x:Name="IfaTool" AutomationProperties.Name="iFA 接口工具"
+                                         ToolTip="填写接口工具的完整路径或命令名，留空自动查找。"/>
                             </DockPanel>
                         </Grid>
                         <Grid x:Name="FileFields" Margin="0,12,0,0">
@@ -111,7 +119,7 @@
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="厂商（可选）" Style="{StaticResource Field}"/>
-                            <ComboBox x:Name="Vendor" Grid.Column="1" SelectedValuePath="Tag" AutomationProperties.Name="厂商">
+                            <ComboBox x:Name="Vendor" IsEditable="True" IsTextSearchEnabled="False" Grid.Column="1" SelectedValuePath="Tag" AutomationProperties.Name="厂商">
                                 <ComboBoxItem Content="不限厂商" Tag=""/>
                                 <ComboBoxItem Content="西门子 S7" Tag="siemens"/>
                                 <ComboBoxItem Content="三菱" Tag="mitsubishi"/>
@@ -128,7 +136,7 @@
                             <Button x:Name="InspectCpuButton" DockPanel.Dock="Right" Content="查找 CPU" Click="InspectCpus"
                                     Style="{StaticResource InspectButtonStyle}" ToolTip="查找 PLC 工程中的 CPU，不修改工程。"/>
                             <TextBox x:Name="PlcCpu" AutomationProperties.Name="CPU 名称"
-                                     ToolTip="只有一台 CPU 时可留空。多台时请填写名称，或查找后选择。"/>
+                                     ToolTip="可留空。多台同名 CPU 请按站点名/CPU 名选择。"/>
                         </DockPanel>
                         <StackPanel Margin="104,0,0,0">
                             <WrapPanel>
@@ -183,7 +191,7 @@
                             <Button x:Name="InspectButton" DockPanel.Dock="Right" Content="查找设备" Click="InspectDevices"
                                     Style="{StaticResource InspectButtonStyle}" ToolTip="从触摸屏工程中读取设备、驱动和通道，不启动组态软件，也不修改工程。"/>
                             <TextBox x:Name="HmiDevice" AutomationProperties.Name="设备名称"
-                                     ToolTip="请填写触摸屏工程“设备窗口”里的设备名称。"/>
+                                     ToolTip="填写设备名称，留空时自动匹配唯一设备。"/>
                         </DockPanel>
                         <DockPanel>
                             <TextBlock x:Name="DeviceLabel" Text="选择设备" Style="{StaticResource Field}"

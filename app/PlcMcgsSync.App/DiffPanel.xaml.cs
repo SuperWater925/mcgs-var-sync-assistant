@@ -40,11 +40,11 @@ public partial class DiffPanel : UserControl
     }
 
     internal static bool ReadOnlyComparison(SyncPlan plan, BindingInfo? context) =>
-        (context != null && !ExecutionBadge.CanWrite(context)) || ExecutionBadge.IsReadOnly(plan);
+        (context != null && !ExecutionBadge.CanWrite(context, plan)) || ExecutionBadge.IsReadOnly(plan);
 
     internal void Present(SyncPlan? plan, string name = "", bool canApply = true, BindingInfo? context = null)
     {
-        if (plan != null) plan = ReviewRow.ForDevice(plan, context?.HmiDevice);
+        if (plan != null) plan = ReviewRow.ForDevice(plan, context?.HmiDevice, DriverSelection.PathOf(context));
         bool readOnly = plan != null && ReadOnlyComparison(plan, context);
         bool changed = canApply && !readOnly && plan != null && context != null &&
             !ExecutionBadge.AcceptsMode(context, plan);
@@ -73,7 +73,7 @@ public partial class DiffPanel : UserControl
             : !canApply ? "这条同步记录仅供查看。"
             : changed ? "写入方式已变化，请刷新工程列表后重新对比。"
             : Rows.Any(r => r.NamingConflict) ? "部分变量名重复或不符合要求，请选中对应行查看原因。"
-            : "点击复选框或按空格键选择变量。筛选后会取消隐藏行的勾选。";
+            : "点击复选框或按空格键选择变量。保留隐藏行的勾选，仅提交当前可见项。";
         Receipt.Foreground = (Brush)FindResource("Muted");
         ActionFilter.ItemsSource = new[] { new KeyValuePair<string, string>("", "全部修改内容") }
             .Concat(Rows.DistinctBy(x => x.Item.Action).Select(x => new KeyValuePair<string, string>(x.Item.Action, x.ShortAction)));
@@ -111,6 +111,8 @@ public partial class DiffPanel : UserControl
         DryButton.IsEnabled = ApplyButton.IsEnabled = CanSubmit && counts.Selected > 0;
         Counts.Text = $"已选 {counts.Selected} / {visible} 项" +
             (counts.Blocked == 0 ? "" : $"    ·    已拦截 {counts.Blocked} 项");
+        int hidden = _selection.HiddenSelected;
+        if (hidden > 0) Counts.Text += $"    ·    另有 {hidden} 项已隐藏，本次不提交";
         ForceWarning.Visibility = counts.Forced > 0 ? Visibility.Visible : Visibility.Collapsed;
         ForceWarning.Text = $"画面或脚本用到其中 {counts.Forced} 项，将强制同步";
         Empty.Text = Plan == null ? "选择工程，点击「仅对比查看」了解变量变化。"
@@ -156,7 +158,7 @@ public partial class DiffPanel : UserControl
     internal void ShowResult(ApplyResult result)
     {
         if (Plan != null && Plan.RunId != result.RunId) return;
-        if (Plan != null && result.Status != "dry_run") Plan = ExecutionBadge.WithEvidence(Plan, result);
+        if (Plan != null && !ExecutionBadge.Preview(result.Status)) Plan = ExecutionBadge.WithEvidence(Plan, result);
         PlanMode.Content = ExecutionBadge.From(result);
         PlanMode.Visibility = Visibility.Visible;
     }
@@ -202,7 +204,7 @@ public partial class DiffPanel : UserControl
         var picker = new SaveFileDialog
         {
             Title = "导出对比结果", FileName = $"变量对比结果_{DateTime.Now:yyyyMMdd_HHmmss}",
-            Filter = "Excel 表格（CSV）|*.csv|对比报告（Markdown）|*.md",
+            Filter = "Excel 表格（CSV）|*.csv|对比报告（Markdown）|*.md|所有文件 (*.*)|*.*",
             AddExtension = true, OverwritePrompt = true, CheckPathExists = true
         };
         if (picker.ShowDialog(Window.GetWindow(this)) != true) return;

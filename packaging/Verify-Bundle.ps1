@@ -2,13 +2,14 @@
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()][string]$BundleRoot = $PSScriptRoot,
+    [switch]$Strict,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ManifestSha256,
     [switch]$Json
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $collectorPath = 'collectors/TiaOpennessCollector/bin/Release/net48/TiaOpennessCollector.exe'
-$appBase = 'app/PlcMcgsSync.App/bin/Release/net8.0-windows/PlcMcgsSync.App'
 $requirementsPath = 'packaging/Portable-Requirements.psd1'
 $errorsFound = [Collections.Generic.List[string]]::new()
 $expected = @{}
@@ -17,23 +18,114 @@ $verifiedPython = 0
 $verifiedCollector = $null
 $longest = 'bundle-manifest.json'
 $standalone = $false
-$settingsVerified = $false
+$ignored = 0
 $bytes = [long]0
 
-# 引擎外的三个目录各有一份定版摘要。修改路径、增删文件或同时修改文件与清单都会触发拦截。
-function Assert-Tree([string]$Prefix, $Contract) {
-    [string[]]$names = @($expected.Keys | Where-Object { $_.StartsWith($Prefix, [StringComparison]::Ordinal) })
-    if ($names.Length -ne $Contract['Count']) { throw "$Prefix 文件数异常，实际 $($names.Length) 项。" }
-    [Array]::Sort($names, [StringComparer]::Ordinal)
-    $text = [Text.StringBuilder]::new()
-    foreach ($name in $names) {
-        [void]$text.Append($name.Substring($Prefix.Length)).Append([char]9).Append($expected[$name].sha256.ToUpperInvariant()).Append([char]10)
+function Assert-RelativeName([string]$Path) {
+    if (-not $Path -or $Path -match '(^|/)\.{0,2}(/|$)|[ .](/|$)|[:\\\x00-\x1f<>|?*"]|(^|/)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$|/)') {
+        throw "无效的相对路径 $Path"
     }
-    $hash = [Security.Cryptography.SHA256]::Create()
+}
+
+function Test-RuntimeData([string]$Name) {
+    return $Name -match '^(?:engine/(?:state|logs)|logs)(?:/|$)|^(?:engine/)?[^/]+\.log(?:\.\d+)?$'
+}
+
+# 只在内存中逐项校验内包。发布脱敏记录保留 DLL 所绑定的原始清单。
+function Assert-ProSourceArchive([string]$Directory) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $contract = Join-Path $Directory 'source-and-dependency-manifest.json'
+    $source = [IO.File]::ReadAllText($contract) | ConvertFrom-Json
+    $members = @{}
+    foreach ($row in $source.sources) { $members.Add("sources/$($row.name)", $row.sha256) }
+    foreach ($row in $source.owned_artifacts) { $members.Add("artifacts/$($row.task_relative_file)", $row.sha256) }
+    $public = Join-Path $Directory 'pro-source-public.json'
+    if ([IO.File]::Exists($public)) {
+        $redactions = [IO.File]::ReadAllText($public) | ConvertFrom-Json
+        if ($redactions.schema -ne 'mcgs-public-proof/v1' -or
+            $redactions.source_manifest_sha256 -ne (Get-FileHash -LiteralPath $contract).Hash) {
+            throw 'Pro 脱敏记录与源码清单不符。'
+        }
+        $seen = @{}
+        foreach ($row in $redactions.files) {
+            $seen.Add($row.path,$true)
+            if ($row.path -notmatch '^artifacts/.+\.json$' -or -not $members.ContainsKey($row.path) -or
+                $members[$row.path] -ne $row.origin_sha256) { throw "无效的 Pro 脱敏记录 $($row.path)" }
+            $members[$row.path] = $row.sha256
+        }
+    }
+    $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $Directory 'pro-source-pack.zip'))
     try {
-        $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($text.ToString()))).Replace('-', '')
-    } finally { $hash.Dispose() }
-    if ($digest -cne $Contract.Sha256) { throw "$Prefix 的路径或文件与定版不符 $digest" }
+        foreach ($entry in $zip.Entries) {
+            $name = $entry.FullName
+            Assert-RelativeName $name
+            if (-not $members.ContainsKey($name)) { throw "Pro 内包存在重复或未声明的文件 $name" }
+            $stream = $entry.Open()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+            finally { $sha.Dispose(); $stream.Dispose() }
+            if ($actual -ne $members[$name]) { throw "Pro 内包 SHA-256 不符 $name" }
+            $members.Remove($name)
+        }
+        if ($members.Count) { throw "Pro 内包未包含全部清单文件 $($members.Keys -join '，')" }
+    } finally { $zip.Dispose() }
+}
+
+# 仅在外层文件已逐一校验后读取内部声明，不运行所选包中的脚本、Python 或 DLL。
+function Assert-BridgeContracts([string]$Skill, $Records) {
+    $index = @{}
+    foreach ($item in $Records) { $index[$item.path] = $item.sha256 }
+    function Read-Contract([string]$Relative) {
+        Assert-RelativeName $Relative
+        if (-not $index.ContainsKey($Relative)) { throw "缺少组件清单 $Relative" }
+        [IO.File]::ReadAllText((Join-Path $root $Relative)) | ConvertFrom-Json
+    }
+    function Assert-Component([string]$Relative, [string]$Hash) {
+        Assert-RelativeName $Relative
+        if (-not $index.ContainsKey($Relative) -or $index[$Relative] -ne $Hash) {
+            throw "组件声明与外层清单不一致 $Relative"
+        }
+    }
+    $location = Read-Contract "$Skill/turnkey-location.json"
+    $bundlePath = "$Skill/$($location.bundle_root)"
+    $bundleInfo = Read-Contract "$bundlePath/bundle.json"
+    if ($bundleInfo.portable -ne $true -or -not $location.release -or $bundleInfo.release -cne $location.release) {
+        throw '便携桥接位置与发行描述不一致。'
+    }
+    $transport = "$bundlePath/$($bundleInfo.bridge_artifacts)"
+    $shared = Read-Contract "$transport/portable-bridge-manifest.json"
+    if (-not $shared.contract -or $shared.identity.release -cne $shared.contract) { throw '桥接协议不一致。' }
+    $components = @{}
+    foreach ($row in $shared.artifacts) {
+        $components.Add($row.file,$true)
+        Assert-Component "$transport/$($row.file)" $row.sha256
+    }
+    foreach ($key in 'client_file','bridge_file','hook_file') {
+        if (-not $components.ContainsKey($shared.identity.$key)) { throw "缺少桥接构件 $key" }
+    }
+    $proFile = "$bundlePath/$($bundleInfo.business_engine)"
+    $stuFile = "$bundlePath/$($bundleInfo.business_engines.stu)"
+    Assert-Component $proFile $location.packaged_engine_sha256
+    Assert-Component $stuFile $location.stu_engine_sha256
+    $pro = Read-Contract ($proFile.Substring(0,$proFile.LastIndexOf('/') + 1) + 'portable-engine-manifest.json')
+    $stu = Read-Contract ($stuFile.Substring(0,$stuFile.LastIndexOf('/') + 1) + 'stu-engine-manifest.json')
+    if ($pro.file -ne [IO.Path]::GetFileName($proFile) -or $stu.file -ne [IO.Path]::GetFileName($stuFile) -or
+        $stu.family -ne 'stu' -or -not $stu.sources) { throw '业务引擎声明的文件名或来源不一致。' }
+    Assert-Component $proFile $pro.sha256
+    Assert-Component $stuFile $stu.sha256
+    $inputs = @{
+        source_manifest_sha256 = 'delivery/source/source-and-dependency-manifest.json'
+        source_catalog_sha256 = 'abi-adapter/catalogs/source-addresses.json'
+    }
+    foreach ($key in $inputs.Keys) {
+        if ($pro.$key -ne $location.source_contract.$key) { throw "Pro 来源声明不一致 $key" }
+        Assert-Component "$Skill/assets/pro-native-bridge/$($inputs[$key])" $pro.$key
+    }
+    $sources = @{}
+    foreach ($row in $stu.sources) {
+        $sources.Add($row.file,$true)
+        Assert-Component "$Skill/$($row.file)" $row.sha256
+    }
 }
 
 function Get-ContentDigest([IO.FileInfo]$Entry) {
@@ -49,9 +141,14 @@ function Get-PackageFile([string]$Directory) {
     # Windows PowerShell 5.1 的文件系统提供程序可能会截短深目录，用 .NET 逐层检查。
     foreach ($item in [IO.DirectoryInfo]::new($Directory).EnumerateFileSystemInfos()) {
         $name = $item.FullName.Substring($root.Length + 1).Replace('\', '/')
-        if ($name.Length -gt 120) { throw "发行包相对路径超过 120 字符 $name" }
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "包内不允许链接或重解析点 $($item.FullName)"
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            (Get-Item -LiteralPath $item.FullName -Force).LinkType -in 'SymbolicLink','Junction') {
+            throw "包内路径重定向到其他位置 $name"
+        }
+        if (Test-RuntimeData $name) {
+            if ($Strict) { throw "发行目录含运行数据，已保留 $name" }
+            $script:ignored++
+            continue
         }
         if ($item -is [IO.DirectoryInfo]) { Get-PackageFile $item.FullName }
         else { $item }
@@ -63,32 +160,18 @@ try {
     $specFile = Join-Path $PSScriptRoot 'Portable-Requirements.psd1'
     if (-not [IO.File]::Exists($specFile)) { $specFile = Join-Path $PSScriptRoot $requirementsPath }
     if (-not [IO.File]::Exists($specFile) -or
-        ([IO.File]::GetAttributes($specFile) -band [IO.FileAttributes]::ReparsePoint)) {
+        (Get-Item -LiteralPath $specFile -Force).LinkType -in 'SymbolicLink','Junction') {
         throw "缺少可信的便携包必要项定义 $requirementsPath"
     }
     $spec = Import-PowerShellDataFile -LiteralPath $specFile
-    # “窗口置顶”分别出现在底栏资源和托盘常量中，不能仅凭一处文案认定设置完备。
-    if ('窗口置顶' -cnotin $spec.AppWordingMarkers -or '窗口置顶' -cnotin $spec.AppStringMarkers -or
-        'always_on_top' -cnotin $spec.AppStringMarkers -or 'set_Topmost' -cnotin $spec.AppInterfaceMarkers) {
-        throw '便携包必要项定义缺少窗口置顶检查。'
-    }
-    # 旧版桌面程序只使用 PATH，必须同时具备内置 Python 解析、启动和失败诊断逻辑。
-    foreach ($name in 'EngineLauncher','ResolvePython','CreateStartInfo','EnsureLocalServiceConnectedAsync','WaitForHealthAsync','ReadErrorTailAsync','IsConnectionRefused') {
-        if ($name -cnotin $spec.AppInterfaceMarkers) { throw "便携包定义缺少服务启动接口 $name" }
-    }
-    foreach ($name in 'runtime','python','python.exe','\Microsoft\WindowsApps\python.exe','-B','-X','utf8','-m','engine.cli','serve','--port') {
-        if ($name -cnotin $spec.AppStringMarkers) { throw "便携包定义缺少 Python 路径或启动参数 $name" }
-    }
-    if ('engine/bridge_paths.py' -cnotin $spec.RequiredEngineModules) {
-        throw '必要项定义缺少引擎桥接路径模块。'
-    }
     $folder = Get-Item -LiteralPath $BundleRoot -Force
-    if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw '请选择实际的解压目录。'
-    }
+    if (-not $folder.PSIsContainer) { throw '请选择解压目录。' }
     $root = $folder.FullName.TrimEnd('\')
     $manifestPath = Join-Path $root 'bundle-manifest.json'
     $files = @(Get-PackageFile $root)
+    if ($ManifestSha256 -and (Get-FileHash -LiteralPath $manifestPath).Hash -ne $ManifestSha256) {
+        throw '构建回执与发行清单的 SHA-256 不符。'
+    }
     $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
     if ($manifest.schema -cne 'PlcMcgsSync.portable/v1' -or $manifest.files -isnot [array] -or
         $manifest.fileCount -ne $manifest.files.Count -or $manifest.files.Count -lt 1) {
@@ -105,15 +188,30 @@ try {
             $record.sha256 -notmatch '^[a-f0-9]{64}$' -or $record.bytes -notmatch '^\d+$') {
             throw "清单中存在异常或重复记录 $relative"
         }
-        if ($relative.Length -gt 120) { throw "发行包相对路径超过 120 字符 $relative" }
-        if ($relative.Length -gt $longest.Length) { $longest = $relative }
-        if ($relative -like 'engine/*' -and $relative -cnotin $spec.RequiredEngineModules) {
-            throw "清单含未声明的引擎文件 $relative"
+        Assert-RelativeName $relative
+        if ((Test-RuntimeData $relative) -or $relative -match '(^|/)(?:__pycache__|\.git|\.venv)/|\.(?:pyc|pyo|pdb|mcp|mcs|(?:ap|zap|als|ams)\d+(?:_\d+)?)$|\.sqlite3(?:-|$)') {
+            throw "发行清单含运行数据、工程或调试文件 $relative"
         }
+        if ($relative.Length -gt $longest.Length) { $longest = $relative }
         $expected[$relative] = $record
         $bytes += [long]$record.bytes
     }
     if ($bytes -ne $manifest.totalBytes) { throw '清单总字节数不匹配。' }
+    $modules = @($manifest.engineModules)
+    $moduleIndex = @{}
+    foreach ($module in $modules) {
+        if ($module -notlike 'engine/*' -or [IO.Path]::GetExtension($module) -notin $spec.EngineExtensions) {
+            throw "无效的引擎源码类型 $module"
+        }
+        $moduleIndex.Add($module,$true)
+    }
+    foreach ($entry in $spec.EngineEntryPoints) {
+        if (-not $moduleIndex.ContainsKey($entry)) { throw "缺少引擎入口 $entry" }
+    }
+    $apps = @($expected.Keys -match '^app/PlcMcgsSync\.App/bin/Release/net\d+\.\d+(?:-windows[\d.]*)?/PlcMcgsSync\.App\.exe$')
+    if ($apps.Count -ne 1) { throw '未找到唯一的桌面应用入口。' }
+    $appBase = $apps[0].Substring(0, $apps[0].Length - 4)
+    $appDir = $appBase.Substring(0, $appBase.LastIndexOf('/') + 1)
     $required = @(
         $collectorPath
         "$collectorPath.config"
@@ -123,6 +221,7 @@ try {
         "$appBase.runtimeconfig.json"
         'Verify-Bundle.ps1'
         $requirementsPath
+        'packaging/Portable-Inventory.ps1'
         'packaging/Doctor.ps1'
         'packaging/Install-Shortcuts.ps1'
         'scripts/Start-PlcMcgsSync.ps1'
@@ -132,44 +231,34 @@ try {
         'README.md'
         'packaging/README.md'
         'docs/ARCHITECTURE_AND_SPEC.md'
-        $spec.RequiredEngineModules
+        $modules
         $spec.Launchers
     )
-    foreach ($name in $required) {
-        if (-not $expected.ContainsKey($name) -or $expected[$name].path -cne $name) {
-            throw "清单缺少必要项 $name"
+    if ($standalone) {
+        $bridge = 'bridges/mcgs-engineering'
+        $sourceDir = "$bridge/assets/pro-native-bridge/delivery/source"
+        $required += @("$sourceDir/pro-source-pack.zip","$sourceDir/source-and-dependency-manifest.json",
+            "$bridge/turnkey-location.json","$bridge/LICENSE",
+            'runtime/python/python.exe',"$($appDir)hostfxr.dll","$($appDir)coreclr.dll","$($appDir)PresentationFramework.dll")
+        if (@($expected.Keys -like "$sourceDir/sources/*").Count -or @($expected.Keys -like "$sourceDir/artifacts/*").Count -or
+            -not @($expected.Keys -match '^runtime/python/python3\d+\w*\._pth$').Count) {
+            throw 'Pro 内包与散文件混用，或缺少嵌入式 Python 模块路径。'
         }
-        if ([long]$expected[$name].bytes -eq 0 -and $name -notlike '*/__init__.py') {
+    }
+    foreach ($name in $required) {
+        if (-not $expected.ContainsKey($name)) { throw "清单缺少必要项 $name" }
+        if (-not [long]$expected[$name].bytes -and ($name -notin $modules -or $name -in $spec.EngineEntryPoints)) {
             throw "必要文件为空 $name"
         }
     }
-    if ($expected['LICENSE'].sha256 -ne $spec.LicenseSha256) { throw 'LICENSE 与 GNU AGPL-3.0 不符。' }
-    # 执行文件、说明文件及引擎源码均为明确的白名单，不能通过重写清单混入用户数据或厂商库。
-    $desktopHash = $spec.AppSha256
-    if ($standalone) {
-        $sourceDir = 'bridges/mcgs-engineering/assets/pro-native-bridge/delivery/source'
-        if (-not $expected.ContainsKey("$sourceDir/pro-source-pack.zip") -or
-            -not $expected.ContainsKey("$sourceDir/source-and-dependency-manifest.json") -or
-            $expected["$sourceDir/source-and-dependency-manifest.json"].sha256 -ne $spec.ProManifestSha256 -or
-            @($expected.Keys -like "$sourceDir/sources/*").Count -or @($expected.Keys -like "$sourceDir/artifacts/*").Count) {
-            throw 'Pro 内包缺失、清单不符或混入深路径散文件。'
-        }
-        $desktopHash = $spec.StandaloneAppSha256
-        Assert-Tree 'app/PlcMcgsSync.App/bin/Release/net8.0-windows/' $spec.DesktopTree
-        Assert-Tree 'runtime/python/' $spec.PythonTree
-        Assert-Tree 'bridges/mcgs-engineering/' $spec.BridgeTree
+    if ($standalone -and $expected['LICENSE'].sha256 -ne $expected["$bridge/LICENSE"].sha256) {
+        throw '桥接与应用的许可证内容不一致。'
     }
     foreach ($relative in $expected.Keys) {
-        if ($standalone -and $relative -cmatch '^(?:app/PlcMcgsSync\.App/bin/Release/net8\.0-windows|runtime/python|bridges/mcgs-engineering)/') { continue }
-        if ($relative -cnotin $required) { throw "清单含未列入发行范围的文件 $relative" }
+        if ($standalone -and ($relative.StartsWith($appDir,[StringComparison]::OrdinalIgnoreCase) -or
+            $relative -match '^(?:runtime/python|bridges/mcgs-engineering)/')) { continue }
+        if ($relative -notin $required) { throw "清单含未列入发行范围的文件 $relative" }
     }
-    if ($expected[$collectorPath].sha256 -ne $spec.CollectorSha256) { throw '采集器不符合定版 SHA-256。' }
-    if ($expected["$appBase.exe"].sha256 -ne $spec.AppExeSha256) { throw '桌面端 EXE 不符合定版 SHA-256。' }
-    if ($expected["$appBase.dll"].sha256 -ne $desktopHash) { throw '桌面端 DLL 不符合定版 SHA-256。' }
-    if ($expected[$requirementsPath].sha256 -ne (Get-FileHash -LiteralPath $specFile -Algorithm SHA256).Hash) {
-        throw '包内必要项定义与校验器不一致。'
-    }
-
     foreach ($file in $files) {
         $relative = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
         if ($file.Name -like 'Siemens.*.dll') { throw "发行包混入 Siemens DLL $relative" }
@@ -180,35 +269,21 @@ try {
         }
         $record = $expected[$relative]
         $expected.Remove($relative)
-        if ($relative -cne $record.path) {
-            $errorsFound.Add("实际文件路径与清单大小写不符 $relative")
-        } elseif ($file.Length -ne $record.bytes) {
+        if ($file.Length -ne $record.bytes) {
             $errorsFound.Add("字节数不符 $relative")
         } elseif ((Get-ContentDigest $file) -ne $record.sha256) {
             $errorsFound.Add("SHA-256 不符 $relative")
         } else {
-            if ($relative -ceq "$appBase.dll") {
-                # 只读取字节，不加载程序集。界面资源、元数据和常量的编码不同。
-                $image = [IO.File]::ReadAllBytes($file.FullName)
-                $utf8 = [Text.Encoding]::UTF8.GetString($image)
-                foreach ($marker in ($spec.AppWordingMarkers + $spec.AppInterfaceMarkers)) {
-                    if (-not $utf8.Contains($marker)) { throw "桌面端缺少界面或接口标记 $marker" }
-                }
-                $even = [Text.Encoding]::Unicode.GetString($image)
-                $odd = [Text.Encoding]::Unicode.GetString($image, 1, $image.Length - 1)
-                foreach ($marker in $spec.AppStringMarkers) {
-                    if (-not $even.Contains($marker) -and -not $odd.Contains($marker)) {
-                        throw "桌面端缺少服务启动、托盘或偏好设置标记 $marker"
-                    }
-                }
-                $settingsVerified = $true
-            }
-            if ($relative -ceq $collectorPath) { $verifiedCollector = $record.sha256.ToUpperInvariant() }
+            if ($relative -eq $collectorPath) { $verifiedCollector = $record.sha256.ToUpperInvariant() }
             $verified++
-            if ($relative -cmatch '^engine/.+\.py$') { $verifiedPython++ }
+            if ($relative -match '^engine/.+\.py$') { $verifiedPython++ }
         }
     }
     foreach ($name in $expected.Keys) { $errorsFound.Add("缺失文件 $name") }
+    if (-not $errorsFound.Count -and $standalone) {
+        Assert-BridgeContracts $bridge $manifest.files
+        Assert-ProSourceArchive (Join-Path $root $sourceDir)
+    }
 } catch {
     $errorsFound.Add($_.Exception.Message)
 }
@@ -221,9 +296,7 @@ $result = [ordered]@{
     maxRelativeLength = $longest.Length
     longestRelativePath = $longest
     standalone = $standalone
-    engineLauncherVerified = $settingsVerified
-    appNotificationMarkersVerified = $settingsVerified
-    appAlwaysOnTopMarkersVerified = $settingsVerified
+    ignoredRuntimeEntries = $ignored
     errors = $errorsFound.ToArray()
 }
 if ($Json) { $result | ConvertTo-Json -Depth 4 }

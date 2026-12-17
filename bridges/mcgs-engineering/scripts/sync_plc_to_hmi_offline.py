@@ -42,10 +42,10 @@ def resolve_pwsh() -> str:
     env_pwsh = os.environ.get("MCGS_PWSH")
     if env_pwsh and Path(env_pwsh).is_file():
         return env_pwsh
-    found = shutil.which("pwsh")
+    found = shutil.which("pwsh") or shutil.which("powershell")
     if found:
         return found
-    raise FileNotFoundError("pwsh (PowerShell 7) not found; run via run.ps1 or install PowerShell 7.")
+    raise FileNotFoundError("PowerShell 5.1 or pwsh was not found.")
 
 
 def run_json(cmd: list[str], step: str) -> tuple[dict[str, Any], float]:
@@ -95,7 +95,7 @@ def validate_source(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     if not args.out and not args.dry_run:
         parser.error("--out is required for a Siemens commit")
     if (
-        args.gvl or args.reuse_existing_obj or args.no_inoapp or args.device_id is not None
+        args.gvl or args.no_inoapp or args.device_id is not None
         or args.ifa_tool is not None or args.xml_mode is not None or args.bind_mode is not None
         or args.rw_mode is not None
     ):
@@ -104,11 +104,12 @@ def validate_source(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         parser.error("--import-all cannot be combined with a tag selection or filter")
     if args.native_timeout is not None and args.native_timeout <= 0:
         parser.error("--native-timeout must be positive")
-    if not args.device_row.isascii() or not args.device_row.isdecimal() or int(args.device_row) <= 0:
-        parser.error("--device-row must identify a positive WndDevice row")
+    if not args.device_row.isascii() or not args.device_row.isdecimal():
+        parser.error("--device-row must identify a nonnegative WndDevice row")
     args.device_row = str(int(args.device_row))
-    if args.tia_project and Path(args.tia_project).suffix.casefold() not in {".ap20", ".ap21", ".zap21"}:
-        parser.error("--tia-project requires a saved isolated .ap20, .ap21 or .zap21 project")
+    from native.s7plus_aglink import TIA_PROJECT
+    if args.tia_project and not TIA_PROJECT.fullmatch(Path(args.tia_project).suffix):
+        parser.error("--tia-project requires a TIA project, archive or local session")
 
 
 def siemens_baseline(base: dict[str, Any], source: Path, output: Path | None) -> tuple[str, str]:
@@ -151,7 +152,7 @@ def siemens_source(args: argparse.Namespace, work_dir: Path) -> tuple[list[str],
         command += ["--tia-project", str(source)]
         receipt = {"mode": "isolated_tia_project", "source_path": str(source)}
     if args.tia_plc:
-        command += ["--tia-plc", args.tia_plc]
+        command += (["--tia-plc=" + args.tia_plc] if args.tia_plc.startswith("-") else ["--tia-plc", args.tia_plc])
     for option, value in (
         ("--aglink-cache", args.aglink_cache),
         ("--cache-receipt", args.cache_receipt),
@@ -208,11 +209,12 @@ def verify_pro_plan(plan: dict[str, Any]) -> None:
                    for item in (before, after))):
         raise RuntimeError("Pro Siemens target identity or typed candidate proof is inconsistent")
     added = plan["added_channel_count"]
-    if (plan["allocated_object_count"] != added
-            or before["channel_count"] + added != after["channel_count"]
-            or before["bound_objects_checked"] + added != after["bound_objects_checked"]
+    removed = len(plan.get("retired_channels", ()))
+    if (plan["allocated_object_count"] + plan.get("reused_object_count", 0) != added
+            or before["channel_count"] - removed + added != after["channel_count"]
+            or before["bound_objects_checked"] - plan.get("retired_bound_count", 0) + added != after["bound_objects_checked"]
             or before["status_binding_checked"] != after["status_binding_checked"]
-            or plan["before_obj_count"] + added != plan["after_obj_count"]):
+            or plan["before_obj_count"] + plan["allocated_object_count"] != plan["after_obj_count"]):
         raise RuntimeError("Pro Siemens channel, binding or object totals differ from the plan")
 
 
@@ -240,10 +242,15 @@ def verify_siemens_commit(
     output_sha256: str,
     plan: dict[str, Any] | None = None,
 ) -> None:
-    hits = [
-        item for item in audit.get("s7plus_devices_checked") or []
-        if str(item.get("row_key")) == device_row
-    ]
+    hits = [item for item in audit.get("s7plus_devices_checked") or []
+            if str(item.get("row_key")) == device_row]
+    if hits and plan is not None and plan.get("project_family") == "Stu" and plan.get("device_indices") is not None:
+        hits = [item for item in hits if item.get("device_indices") == plan["device_indices"]]
+    if hits and plan is not None and plan.get("project_family") == "Pro":
+        hits = [item for item in hits if all(item.get(k) == plan["after_stats"].get(k)
+                for k in ("device_path", "device_indices", "device_uid"))]
+        if not hits:
+            raise RuntimeError("Pro S7Plus device identity differs from the typed plan")
     if len(hits) != 1 or hits[0].get("roundtrip_equal") is not True:
         raise RuntimeError(f"S7Plus WndDevice row {device_row} did not independently round-trip")
     if plan is not None:
@@ -286,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--inoapp", help="直接指定 .inoapp 文件（纯离线）")
     src.add_argument("--ifa-addr", help="运行中的 iFA OpenApi gRPC 地址（例如 http://localhost:9000）")
     src.add_argument("--xml", help="直接使用已有的标准 <Symbolconfiguration> XML 文件")
-    src.add_argument("--tia-project", help="隔离的 TIA .ap20、.ap21 或 .zap21 工程副本")
+    src.add_argument("--tia-project", help="隔离的 TIA 工程、归档或本地会话")
     src.add_argument("--tia-tags-manifest", help="独立导出的 Siemens mcgs-plc-tags/v1 JSON 清单")
 
     parser.add_argument("--driver", choices=[INOVANCE, SIEMENS], default=INOVANCE)
@@ -304,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hmi", required=True, help="只读输入 McgsStu .MCS 或 Siemens McgsPro .MCP")
     parser.add_argument("--out", help="同家族新副本路径（Siemens 预检时可省略）")
     parser.add_argument("--work-dir", help="可选中间工作目录（默认在系统临时目录创建并在成功后保留或指定输出）")
+    parser.add_argument("--device-name", help="目标设备名称或完整父子路径")
     parser.add_argument("--device-row", default="1", help="WndDevice 主键 iWndDevID（默认 1）")
     parser.add_argument("--gvl", action="append", default=[], help="按 GVL 名筛选（可重复）")
     parser.add_argument("--tag-prefix", action="append", default=[], help="按 PLC/HMI 前缀筛选（可重复）")
@@ -316,6 +324,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--s7plus-direction-policy", choices=["tia", "native"],
                         help="按 TIA 权限规划（默认）或沿用原生驱动方向，Pro 通道无独立方向字段")
     parser.add_argument("--reuse-existing-obj", action="store_true")
+    parser.add_argument("--var-prefix", default="")
+    parser.add_argument("--overwrite", "--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="仅预检并生成 manifest，不写入输出工程")
     args = parser.parse_args(argv)
     validate_source(parser, args)
@@ -323,12 +333,14 @@ def main(argv: list[str] | None = None) -> int:
 
     t_total = time.perf_counter()
     hmi_src = Path(args.hmi).resolve(strict=True)
-    hmi_out = Path(args.out).resolve() if args.out else None
-    if hmi_out is not None and hmi_out.exists():
+    # Publish to the requested directory entry, never follow an existing output link.
+    hmi_out = Path(args.out).parent.resolve() / Path(args.out).name if args.out else None
+    if hmi_out is not None and hmi_out.exists() and not args.overwrite:
         raise FileExistsError(f"输出工程已存在，拒绝覆盖: {hmi_out}")
-    if hmi_out == hmi_src:
+    if hmi_out == hmi_src or (hmi_out and hmi_out.exists() and hmi_out.samefile(hmi_src)):
         raise ValueError("输出路径不可与输入源工程相同")
 
+    replacing = bool(args.overwrite and hmi_out and hmi_out.exists())
     pwsh = resolve_pwsh()
     py = sys.executable
     src_sha_before = sha256_file(hmi_src)
@@ -351,7 +363,9 @@ def main(argv: list[str] | None = None) -> int:
                 "preflight_not_written.MCP", "04_candidate.json",
             )
             occupied = [name for name in stage_paths if (work_dir / name).exists()]
-            if occupied:
+            if occupied and args.overwrite:
+                work_dir = Path(tempfile.mkdtemp(prefix="run-", dir=work_dir))
+            elif occupied:
                 raise FileExistsError(f"Siemens work directory already has stage data: {', '.join(occupied)}")
         report: dict[str, Any] = {
             "ok": False,
@@ -435,8 +449,12 @@ def main(argv: list[str] | None = None) -> int:
         if not siemens:
             patch_cmd += ["--xml", str(xml_path)]
         patch_cmd += ["--out", str(patch_dir), "--device-row", str(args.device_row)]
+        if args.device_name:
+            patch_cmd += (["--device-name=" + args.device_name] if args.device_name.startswith("-") else ["--device-name", args.device_name])
         if siemens:
             patch_cmd += ["--driver", SIEMENS, *siemens_args]
+            if args.var_prefix:
+                patch_cmd.append("--var-prefix=" + args.var_prefix)
         else:
             patch_cmd += ["--xml-mode", args.xml_mode, "--bind-mode", args.bind_mode, "--rw-mode", args.rw_mode]
         for g in args.gvl:
@@ -487,12 +505,12 @@ def main(argv: list[str] | None = None) -> int:
         # Stage 4: Bounded ACE transaction commit (or preflight)
         after_export_dir = work_dir / "04_after_export"
         target = hmi_out if hmi_out is not None else work_dir / f"preflight_not_written{extension}"
-        if siemens and family == "Pro" and not args.dry_run:
+        if (replacing or (siemens and family == "Pro")) and not args.dry_run:
             # Keep an unverified or failed ACE result away from the requested
             # output name. Retain its location for independent diagnosis.
             hmi_out.parent.mkdir(parents=True, exist_ok=True)
             pending = Path(tempfile.mkdtemp(prefix=".mcgs-check-", dir=hmi_out.parent))
-            target = pending / "candidate.MCP"
+            target = pending / ("candidate" + hmi_out.suffix)
             write_receipt(work_dir / "04_candidate.json", {"candidate": str(target), "requested": str(hmi_out)})
         apply_cmd = [
             pwsh, "-NoProfile", "-File", str(RUN_PS1), "apply",
@@ -545,10 +563,17 @@ def main(argv: list[str] | None = None) -> int:
                     compare=cmp_res, input_sha256=src_sha_before, output_sha256=report["output_sha256"],
                     plan=patch_res,
                 )
-                if family == "Pro":
+            if replacing or (siemens and family == "Pro"):
+                if replacing:
+                    if sha256_file(target) != report["output_sha256"]:
+                        raise RuntimeError("Candidate changed before publication")
+                    target.replace(hmi_out)
+                    if sha256_file(hmi_out) != report["output_sha256"]:
+                        raise RuntimeError("Published file differs from candidate")
+                else:
                     publish_pro_candidate(target, hmi_out, report["output_sha256"])
-                    if not any(pending.iterdir()):
-                        pending.rmdir()
+                if not any(pending.iterdir()):
+                    pending.rmdir()
         elif siemens and sha256_file(hmi_src) != src_sha_before:
             raise RuntimeError("Source HMI file SHA-256 changed unexpectedly")
 

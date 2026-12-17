@@ -1,8 +1,8 @@
 """Detached S7Plus cache for a verified, saved TIA export.
 
-Only the AP metadata and its two storage components are staged. The vendor
-helper never sees the live project directory. Generated options are runtime
-evidence, not a change to the user's persistent binding.
+Only the project marker and present storage components are staged. The
+vendor helper never sees the live project directory. Generated options
+are runtime evidence, not changes to the user's persistent binding.
 """
 from __future__ import annotations
 
@@ -13,12 +13,13 @@ from time import perf_counter
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
-import stat
+import re
 import subprocess
 import logging
 import tempfile
+import zipfile
 from threading import Lock
 
 try:
@@ -28,21 +29,15 @@ except ImportError:  # Python 3.11-3.13 keep the isolated subprocess path.
 
 from engine.bridge_paths import driver_directory
 from engine.adapters.plc.simaticml import _skill
-from engine.adapters.plc.tia_portal import TIA_VERSIONS, check_tia_version
+from engine.adapters.plc.tia_portal import TIA_VERSIONS, check_tia_version, tia_version_key
 from engine.ir.models import BindingConfig
-from .g2_daemon import G2Daemon
+from .g2_daemon import G2Daemon, g2_timeout
 from .mcgs_stu_bridge import _check, _manifest, _sha, _skill_root
 
 
 _COMPONENTS = ("System/PEData.plf", "System/PEData.idx")
 _AGLINK = b"AGLINK\0\0"
-_G2 = {
-    "AGLink40.dll": "9cb1baeea8f19410e0349969634ee8e0c710257ccc047249312f30fa6463c569",
-    "libcrypto-3.dll": "70225afe81bca783451d97fa2067aa2bffcf61555be68b6bba5c0c60237b4e95",
-    "libssl-3.dll": "007cd7714068529e3b890dba7950460bb8d985a4a427ee72ddb0d77f9b3403eb",
-    "Siemens_S7plus_1200_1500_Tag.ui": "3dd2a66a7c3fac73ad6789fd5b2486574adc78d23c21050ce179240b7489bea0",
-    "siemens_s7plus_1200_1500_tag.dll": "b24db2961fd034d0c1f871e7aa3a2f05d58ac02b3724eb606f48afa66399a394",
-}
+_ROLE_SOURCES = ("StuS7PlusRoleBinding.cs", "StuS7PlusCompanion.cs")
 _LOCK = Lock()
 _MEMORY_LOCK = Lock()
 _PROJECT_DIGESTS = OrderedDict()
@@ -52,44 +47,191 @@ _SNAPSHOTS = OrderedDict()
 
 
 def _local(path: Path, *, folder=False) -> Path:
-    """Reject links at each existing component, including Windows junctions."""
-    _check(not str(path).startswith(("\\\\", "//")) and ".." not in path.parts
-           and ":" not in str(path)[len(path.drive):], "S7Plus 仅允许本机普通文件路径")
-    path = path.absolute()
-    for part in (*reversed(path.parents), path):
-        try:
-            info = part.lstat()
-        except FileNotFoundError:
-            if folder:
-                break
-            raise
-        _check(not stat.S_ISLNK(info.st_mode) and not (getattr(info, "st_file_attributes", 0)
-               & stat.FILE_ATTRIBUTE_REPARSE_POINT), f"S7Plus 禁止链接或重解析点 {part}")
-        if part == path:
-            _check(stat.S_ISDIR(info.st_mode) if folder else stat.S_ISREG(info.st_mode),
-                   f"S7Plus 路径类型不符 {path}")
+    """Follow filesystem aliases, then validate the resolved object type."""
+    path = Path(path).expanduser().resolve(strict=not folder)
+    _check(":" not in str(path)[len(path.drive):], "S7Plus 不支持备用数据流")
+    _check((not path.exists() or path.is_dir()) if folder else path.is_file(), f"S7Plus 路径类型不符 {path}")
     return path
 
 
-def _vendor(platform):
-    """Resolve an approved installation, never a DLL path from an API request."""
-    root = _local(driver_directory(platform), folder=True)
-    for subdir in ("用户定制设备", "PLC/西门子"):
-        folder = _local(root / subdir, folder=True)
-        if not folder.is_dir():
+def _private(root, name, *, folder=False):
+    path = _local(root / name, folder=folder)
+    _check(path.is_relative_to(root) and path != root, "S7Plus 缓存路径超出工作目录")
+    return path
+
+
+def _registry_roots(product, editor):
+    if os.name != "nt":
+        return
+    import winreg
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            base = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+            try:
+                with winreg.OpenKey(hive, base + "\\App Paths\\" + editor, 0, winreg.KEY_READ | view) as key:
+                    path = winreg.QueryValueEx(key, "")[0]
+                    yield Path(os.path.expandvars(path.strip('"'))).parent
+            except OSError:
+                pass
+            try:
+                with winreg.OpenKey(hive, base + r"\Uninstall", 0, winreg.KEY_READ | view) as root:
+                    for i in range(winreg.QueryInfoKey(root)[0]):
+                        try:
+                            with winreg.OpenKey(root, winreg.EnumKey(root, i)) as key:
+                                name = str(winreg.QueryValueEx(key, "DisplayName")[0]).replace(" ", "").casefold()
+                                if product.casefold() not in name:
+                                    continue
+                                value = winreg.QueryValueEx(key, "InstallLocation")[0]
+                                if value:
+                                    yield Path(os.path.expandvars(value.strip('"')))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+
+def _editor_roots(editor):
+    """Use process image paths only. No editor attachment or project reads."""
+    if os.name != "nt":
+        return
+    from engine.core.orchestrator import _editor_processes
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                              ctypes.POINTER(wintypes.DWORD))
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    try:
+        processes = _editor_processes(editor)
+    except (OSError, RuntimeError, ValueError):
+        return
+    for pid in processes:
+        handle = api.OpenProcess(0x1000, False, pid)
+        if not handle:
             continue
-        for child in sorted(folder.iterdir()):
-            if "s7plus" not in child.name.casefold() or "8.1.0.27" not in child.name:
+        try:
+            path = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(path))
+            if api.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+                exe = Path(path.value)
+                if exe.name.casefold() == editor.casefold():
+                    yield exe.parent
+        finally:
+            api.CloseHandle(handle)
+
+
+def _install_roots(product, editor):
+    yield from _registry_roots(product, editor)
+    yield from _editor_roots(editor)
+    if os.name != "nt":
+        return
+    import ctypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+    drives = api.GetLogicalDrives()
+    for i in range(26):
+        drive = f"{chr(65+i)}:\\"
+        if drives & (1 << i) and api.GetDriveTypeW(drive) == 3:
+            for base in ("", "Program Files", "Program Files (x86)"):
+                yield Path(drive) / base / product
+
+
+def _driver_roots(platform):
+    if path := os.environ.get("MCGS_S7PLUS_DRIVER_DIR"):
+        yield Path(path)
+        return
+    for family in dict.fromkeys((platform, "mcgs_stu", "mcgs_pro")):
+        default = driver_directory(family)
+        yield default
+        product, editor = ("McgsPro", "McgsSetPro.exe") if family == "mcgs_pro" else ("McgsStu", "McgsSetStu.exe")
+        for base in _install_roots(product, editor):
+            if not base.is_absolute():
                 continue
-            _local(child, folder=True)
-            if all((child / name).is_file() and _sha(_local(child / name)) == digest
-                   for name, digest in _G2.items()):
-                return child
-    raise ValueError("未找到可验证的西门子 S7Plus G2 驱动 (8.1.0.27)，无法自动生成符号缓存")
+            yield base / "Drivers"
+            yield base / "Program" / "Drivers"
+
+
+def _driver_files(directory):
+    files = [p for p in directory.iterdir() if p.is_file() and p.suffix.casefold() in (".dll", ".ui")]
+    uis = [p for p in files if p.suffix.casefold() == ".ui"]
+    matches = [p for p in uis if "s7plus" in re.sub(r"[\W_]", "", p.stem.casefold().replace("+", "plus"))]
+    choices = matches or uis
+    if len(choices) != 1 or not any(p.name.casefold() == "aglink40.dll" for p in files):
+        raise ValueError(f"S7Plus 驱动组件缺失或不唯一 {directory}")
+    return [choices[0], *sorted(p for p in files if p.suffix.casefold() == ".dll")]
+
+
+def _driver_hashes(vendor):
+    return {p.name: _sha(_local(p)) for p in _driver_files(vendor)}
+
+
+def _driver_identity(platform):
+    folder = _vendor(platform)
+    return folder, _driver_hashes(folder)
+
+
+def _vendor(platform):
+    """Discover by driver layout, leaving ABI confirmation to the x86 worker."""
+    seen = set()
+    for location in _driver_roots(platform):
+        pending = [location]
+        while pending:
+            try:
+                root = pending.pop().resolve(strict=True)
+                if root in seen or not root.is_dir():
+                    continue
+                seen.add(root)
+                if (root / "AGLink40.dll").is_file():
+                    try:
+                        _driver_files(root)
+                        return root
+                    except ValueError:
+                        continue
+                pending.extend(sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: [
+                    (0, int(token)) if token.isdigit() else (1, token)
+                    for token in re.split(r"(\d+)", p.name.casefold())]))
+            except (OSError, RuntimeError):
+                continue
+    raise ValueError("未找到可用的 S7Plus 驱动，可通过 MCGS_S7PLUS_DRIVER_DIR 指定驱动目录。")
+
+
+def _snapshot_names(project):
+    if project.suffix.casefold().startswith(".zap"):
+        return (project.name,)
+    system = project.parent / "System"
+    components = sorted("System/" + p.name for p in system.glob("PEData*")
+                        if p.is_file() and p.suffix.casefold() in (".idx", ".plf"))
+    return (project.name, *components)
+
+
+def _archive_project(archive, tracked):
+    """Stage only the one project marker and sibling storage files from a ZIP-based ZAP."""
+    with zipfile.ZipFile(archive) as package:
+        files = [(PurePosixPath(item.filename.replace("\\", "/")), item)
+                 for item in package.infolist() if not item.is_dir()]
+        projects = [(path, item) for path, item in files if path.suffix in TIA_VERSIONS
+                    and not path.suffix.casefold().startswith(".zap")]
+        _check(len(projects) == 1, "归档内未找到唯一的博图工程，请选择已还原的工程。")
+        marker, metadata = projects[0]
+        staged = archive.with_suffix(marker.suffix.casefold())
+        selected = [(metadata, staged)]
+        for path, item in files:
+            if (path.parent.parent == marker.parent and path.parent.name.casefold() == "system"
+                    and re.fullmatch(r"PEData[\w.-]*\.(?:idx|plf)", path.name, re.I)):
+                selected.append((item, archive.parent / "System" / path.name))
+        # No member's path or link target controls the extraction directory.
+        for item, target in selected:
+            with package.open(item) as source, target.open("xb") as out:
+                shutil.copyfileobj(source, out)
+            tracked[target] = _sha(target)
+    return staged
 
 
 def _fingerprints(project):
-    return {key: _sha(_local(project.parent / key)) for key in (project.name, *_COMPONENTS)}
+    return {key: _sha(_local(project.parent / key)) for key in _snapshot_names(project)}
 
 
 def _remember(cache, key, value, capacity):
@@ -127,19 +269,19 @@ def _change_stamp(path):
 
 
 def _scan_fingerprints(project, revision):
-    """Only a read-only scan may reuse digests. Apply rehashes all three files."""
-    names = (project.name, *_COMPONENTS)
+    """Only a read-only scan may reuse digests. Apply rehashes every input."""
+    names = _snapshot_names(project)
     files = [_local(project.parent / key) for key in names]
     before = tuple(map(_change_stamp, files))
     if None in before:
         return _fingerprints(project)
-    key = (project, revision, before)
+    key = (project, revision, names, before)
     with _MEMORY_LOCK:
         found = _PROJECT_DIGESTS.get(key)
     if found is not None:
         return dict(found)
     result = _fingerprints(project)
-    _check(before == tuple(map(_change_stamp, files)), "计算指纹期间博图工程已变化，请重新扫描")
+    _check(names == _snapshot_names(project) and before == tuple(map(_change_stamp, files)), "计算指纹期间博图工程已变化，请重新扫描")
     _remember(_PROJECT_DIGESTS, key, dict(result), 16)
     return result
 
@@ -153,29 +295,27 @@ def _manifest_key(raw, capture, collections):
     # and empty folders. Only walk the private SimaticML export, never TIA.
     files = {}
     for collection in collections:
-        folder = _local(raw / collection, folder=True)
+        folder = raw / collection
         files[collection + "/"] = folder.is_dir()
-        if not folder.is_dir():
-            continue
-        for path in folder.rglob("*"):
-            if path.suffix.lower() == ".xml" and path.is_file():
-                files[path.relative_to(raw).as_posix()] = _sha(_local(path))
+    for path in raw.rglob("*"):
+        if path.suffix.casefold() == ".xml" and path.is_file():
+            files[path.relative_to(raw).as_posix()] = _sha(_local(path))
     for name in ("tag_attributes.json", "technology/typed_inventory.json"):
         if os.path.lexists(raw / name):
             files[name] = _sha(_local(raw / name))
     for rel, entry in capture["cache_index"].items():
         rel = rel.replace("\\", "/")
-        if rel.partition("/")[0] in collections:
+        if rel.casefold().endswith(".xml"):
             _check(files.get(rel) == entry["sha256"].lower(), "采集回执与 XML 指纹不一致，请重新扫描")
     semantic = {k: capture[k] for k in ("cpu_name", "project", "capture", "cache_index")}
     return str(raw), sha256(_encoded([semantic, files])).digest()
 
 
-def scan_manifest(raw, capture):
+def scan_manifest(raw, capture, *, allow_unsaved=False):
     """Memoize the normalized skill manifest without trusting stale receipts."""
     from engine.adapters.plc.tia_portal import _validate
 
-    _validate(capture, "export")
+    _validate(capture, "export", allow_unsaved=allow_unsaved)
     model, rules = _skill()
     raw = _local(Path(raw), folder=True)
     key = _manifest_key(raw, capture, model.COLLECTIONS)
@@ -203,7 +343,7 @@ def _process(command, work, *, compile_only=False):
     args = [str(part) for part in command]
     try:
         result = subprocess.run(args, cwd=work, capture_output=True, encoding="utf-8", errors="replace",
-                                timeout=25 if compile_only else 15,
+                                timeout=g2_timeout(),
                                 env={**os.environ, "TEMP": str(work), "TMP": str(work)},
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as exc:
@@ -215,6 +355,8 @@ def _process(command, work, *, compile_only=False):
                       result.stdout, result.stderr)
         if compile_only:
             raise RuntimeError("S7Plus x86 探针编译失败，请检查 .NET Framework 或引擎日志。")
+        if "noninteractive_desktop_unavailable" in result.stderr:
+            raise RuntimeError("无法创建独立的 Windows 桌面，已停止符号生成。请检查当前会话权限。")
         if "companion_" in result.stderr:
             raise RuntimeError("AGLink 原厂驱动初始化未通过，请检查 G2 驱动版本与授权。")
         if "project_load_" in result.stderr or "empty_symbols" in result.stderr:
@@ -224,43 +366,43 @@ def _process(command, work, *, compile_only=False):
     return result.stdout
 
 
-def _build_probe(work, source, pins, name):
+def _build_probe(work, sources, pins, name):
     csc = _local(Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework/v4.0.30319/csc.exe")
-    code, constants = work / (name + ".cs"), work / "G2Pins.cs"
-    code.write_bytes(source)
-    constants.write_bytes(pins)
-    _process([csc, "/nologo", "/noconfig", "/reference:System.dll", "/reference:System.Web.Extensions.dll", "/utf8output",
-              "/platform:x86", "/optimize+", "/target:exe",
-              f"/out:{name}.exe", code, constants], work, compile_only=True)
+    for file, content in sources.items():
+        (work / file).write_bytes(content)
+    (work / "G2Pins.cs").write_bytes(pins)
+    _process([csc, "/nologo", "/noconfig", "/reference:System.dll", "/reference:System.Core.dll",
+              "/reference:System.Web.Extensions.dll", "/utf8output", "/codepage:65001", "/platform:x86",
+              "/optimize+", "/target:exe", f"/out:{name}.exe", *sources, "G2Pins.cs"], work, compile_only=True)
 
 
-def _probe(root, *, tree=False):
-    if tree:
-        path = _skill_root() / "scripts/native/s7plus_probes/NativeTreeProbe.cs"
-    else:
-        path = _PROBE_SOURCE
-    source = _local(path).read_bytes()
+def _probe(root, *, tree=False, components=None):
+    bridge = _skill_root()
+    path = bridge / "scripts/native/s7plus_probes/NativeTreeProbe.cs" if tree else _PROBE_SOURCE
+    files = [path, *(bridge / "assets/stu-native/src" / name for name in _ROLE_SOURCES)]
+    sources = {p.name: _local(p).read_bytes() for p in files}
     pins = ("using System.Collections.Generic;\ninternal static class G2Pins {\n"
-            "internal static readonly Dictionary<string,string> Files = new Dictionary<string,string> {\n"
-            + "".join('{"%s","%s"},\n' % pair for pair in sorted(_G2.items())) + "};}\n").encode()
-    key = sha256(source + b"\0x86\0" + pins).hexdigest()
+            "internal static readonly Dictionary<string,string> Files = new Dictionary<string,string>(System.StringComparer.OrdinalIgnoreCase) {\n"
+            + "".join("{%s,%s},\n" % (json.dumps(file), json.dumps(digest))
+                      for file, digest in sorted((components or {}).items())) + "};}\n").encode()
+    key = sha256(_encoded({n: sha256(src).hexdigest() for n, src in sources.items()}) + b"\0x86\0" + pins).hexdigest()
     root = _local(Path(root), folder=True)
     root.mkdir(parents=True, exist_ok=True)
-    directory = _local(root / key, folder=True)
+    directory = _private(root, key, folder=True)
     exe = directory / (path.stem + ".exe")
     with _BUILD_LOCK:
         if not directory.exists():
             with tempfile.TemporaryDirectory(dir=root, prefix="build-") as temp:
                 work = Path(temp)
-                _build_probe(work, source, pins, path.stem)
+                _build_probe(work, sources, pins, path.stem)
                 digest = _sha(_local(work / exe.name))
                 (work / "build.json").write_text(json.dumps(dict(key=key, sha256=digest)), encoding="utf-8")
                 try:
                     work.rename(directory)
                 except FileExistsError:
                     pass  # Another engine process published the identical build key.
-        receipt = json.loads(_local(directory / "build.json").read_bytes())
-        _check(receipt.get("key") == key and receipt.get("sha256") == _sha(_local(exe)),
+        receipt = json.loads(_private(directory, "build.json").read_bytes())
+        _check(receipt.get("key") == key and receipt.get("sha256") == _sha(_private(directory, exe.name)),
                "S7Plus 探针缓存摘要不一致，拒绝执行，请核对引擎缓存。")
     return exe, receipt["sha256"]
 
@@ -276,6 +418,8 @@ def _invoke(exe, digest, vendor, staged, target, work):
     _check(isinstance(report, dict) and report.get("module_verified") is True
            and type(report.get("activation")) is int and report["activation"] >= 0,
            "AGLink 原厂初始化或模块身份未通过，请检查 G2 驱动和授权。")
+    for warning in report.get("warnings", ()):
+        logging.warning("G2: %s", warning)
     return report
 
 
@@ -290,9 +434,10 @@ def close_g2():
 
 
 def warm_g2(work_root):
-    """Start only the pinned detached worker. Never inspect TIA or a live editor."""
-    exe, digest = _probe(Path(work_root) / "s7plus/probes")
-    _G2_WORKER.request(exe, digest, _vendor("mcgs_stu"))
+    """Start the detached worker with the preferred or alternate installed family."""
+    vendor = _vendor("mcgs_stu")
+    exe, digest = _probe(Path(work_root) / "s7plus/probes", components=_driver_hashes(vendor))
+    _G2_WORKER.request(exe, digest, vendor)
     _skill()
     if interpreters is not None:
         with _CODEC_LOCK:
@@ -300,19 +445,27 @@ def warm_g2(work_root):
     return _G2_WORKER.pid
 
 
-def _generate(project, fingerprints, platform, output, *, probe_root=None, job=None):
+def _outside_source(project, folder):
+    # A ZAP is a single file. Its containing folder can be a shared download
+    # or temporary directory which also holds independent cache subfolders.
+    return project.suffix.casefold().startswith(".zap") or not folder.is_relative_to(project.parent)
+
+
+def _generate(project, fingerprints, platform, output, *, probe_root=None, job=None, driver=None):
     """Use only the approved companion. Never call the uninitialized AGL loader."""
     project = _local(Path(project))
-    output = Path(output).absolute()
+    output = Path(output)
+    _check(not os.path.lexists(output), "S7Plus 缓存输出文件已存在。")
+    output = output.resolve()
     parent = _local(output.parent, folder=True)
     probe_root = _local(Path(probe_root or parent / "probes"), folder=True)
     suffix = project.suffix.lower()
     _check(suffix in TIA_VERSIONS and output.suffix == ".aglink" and not os.path.lexists(output)
-           and not parent.is_relative_to(project.parent) and not probe_root.is_relative_to(project.parent),
+           and _outside_source(project, parent) and _outside_source(project, probe_root),
            "S7Plus 需要独立的符号缓存目录和有效的博图工程。")
     _check(fingerprints == _fingerprints(project), "生成符号缓存前博图工程已变化，请重新扫描。")
-    vendor = _vendor(platform)
-    exe, digest = _probe(probe_root)
+    vendor, components = driver or _driver_identity(platform)
+    exe, digest = _probe(probe_root, components=components)
 
     def invoke(source):
         if job is None:
@@ -330,23 +483,25 @@ def _generate(project, fingerprints, platform, output, *, probe_root=None, job=N
             shutil.copyfile(_local(project.parent / key), copied)
             _check(_sha(copied) == expected, f"博图工程复制期间文件发生变化 {key}")
             tracked[copied] = expected
+        if suffix.startswith(".zap") and zipfile.is_zipfile(staged):
+            staged = _archive_project(staged, tracked)
+            suffix = staged.suffix
         cache = work / "symbols.aglink"
         mode = "direct_" + suffix[1:]
-        # A successful isolated fallback proves that this exact G2 build
-        # rejects this unchanged AP21 envelope. A new PEData still requires
-        # a new conversion and all three pre/post snapshot comparisons.
-        alias_key = project, fingerprints[project.name], vendor, digest
+        # Reuse the fallback only for identical metadata and the same driver build.
+        supports_alias = int(re.search(r"[0-9]+", suffix).group()) >= 21
+        alias_key = project, tracked[staged], vendor, digest
         with _MEMORY_LOCK:
-            use_alias = suffix == ".ap21" and alias_key in _AP20_ALIASES
+            use_alias = supports_alias and alias_key in _AP20_ALIASES
         try:
             if not use_alias:
                 report = invoke(staged)
-                use_alias = (suffix == ".ap21" and report.get("load") == "0xFFFA0075"
+                use_alias = (supports_alias and report.get("load") == "0xFFFA0075"
                              and not os.path.lexists(cache))
             if use_alias:
                 alias = staged.with_suffix(".ap20")
                 shutil.copyfile(_local(staged), alias)
-                tracked[alias] = fingerprints[project.name]
+                tracked[alias] = tracked[staged]
                 _check(all(_sha(_local(p)) == v for p, v in tracked.items()), "隔离 AP20 别名与工程快照不符")
                 report = invoke(alias)
                 mode = "alias_ap20"
@@ -374,9 +529,9 @@ def _generate(project, fingerprints, platform, output, *, probe_root=None, job=N
 
 def _tree_payload(cache, digest, vendor, work, probe_root):
     work.mkdir()
-    for name, expected in _G2.items():
+    for name, expected in _driver_hashes(vendor).items():
         shutil.copyfile(_local(vendor / name), work / name)
-        _check(_sha(work / name) == expected, f"不受支持的 S7Plus G2 组件 {name}")
+        _check(_sha(work / name) == expected == _sha(vendor / name), f"S7Plus 驱动组件复制期间发生变化 {name}")
     data = _local(cache).read_bytes()
     _check(data.startswith(_AGLINK) and sha256(data).hexdigest() == digest, "首次导入的 AGLink 缓存已改变")
     source, result = work / "source.aglink", work / "inner.bin"
@@ -391,11 +546,14 @@ def _tree_payload(cache, digest, vendor, work, probe_root):
 
 def _decode_tree(s7, payload, cpu):
     inner = s7.TlvContainer.parse(payload)
-    s7.check_tlv_ids(inner, (1, 2, 3, 4, 5, 6, 7))
-    tree = s7.SymbolTree.parse(inner.get(3).payload)
-    _check(cpu and [m.type_name for m in tree.by_name()[tree.root].members] == [cpu]
-           and tree.encode() == inner.get(3).payload,
-           "AGLink 符号树为空、CPU 不匹配或导入回环不符")
+    # Unknown entries are owned by the driver. Only the tree TLV is required.
+    _check(sum(entry.entry_id == 3 for entry in inner.entries) == 1, "AGLink 符号树条目缺失或重复")
+    original = inner.get(3).payload
+    tree = s7.SymbolTree.parse(original)
+    _check(tree.encode() == original, "AGLink 符号树导入回环不符")
+    # Keep the complete round-trippable tree. The mapper filters to this
+    # root later, whereas a first import also needs every sibling project.
+    s7.select_root(tree, cpu)
     return tree
 
 
@@ -510,21 +668,26 @@ def match_catalog(binding, paths, manifest):
 
 
 def snapshot_key(project):
-    # The bridge reserves snapshot_files_sha256 for its AP20/21 receipt
-    # format. Older projects use a standalone AGLink cache pinned by SHA;
-    # the engine keeps and rechecks all three real filenames and digests.
-    return ("snapshot_files_sha256" if project.suffix.casefold() in (".ap20", ".ap21")
-            else "tia_snapshot_files_sha256")
+    # Legacy AP snapshot evidence requires the PEData pair. A marker-only
+    # input keeps its own fingerprints without inventing missing components.
+    if project.suffix.casefold().startswith(".ap") and not all(
+            (project.parent / name).is_file() for name in _COMPONENTS):
+        return "tia_snapshot_files_sha256"
+    return "snapshot_files_sha256"
 
 
-def _attest(current, fingerprints, cache, mode):
+def _attest(current, fingerprints, cache, mode, components=None):
+    if components is None:
+        _, components = _driver_identity("mcgs_stu")
     _, rules = _skill()
     with _local(cache).open("rb") as stream:
         _check(stream.read(len(_AGLINK)) == _AGLINK and stream.read(1), "AGLink 缓存格式无效")
     project = Path(current["project"]["path"]).resolve(strict=True)
-    _check(fingerprints.keys() == {project.name, *_COMPONENTS}, "S7Plus 工程快照文件不完整")
+    _check(fingerprints.keys() == set(_snapshot_names(project)), "S7Plus 工程快照文件不完整")
     provenance = dict(current["provenance"], scan_manifest_sha256=current["manifest_sha256"],
-                      aglink_cache_sha256=_sha(cache), aglink_dll_sha256=_G2["AGLink40.dll"], aglink_mode=mode)
+                      aglink_cache_sha256=_sha(cache), aglink_dll_sha256=next(
+                          digest for name, digest in components.items() if name.casefold() == "aglink40.dll"),
+                      driver_files_sha256=components, aglink_mode=mode)
     provenance[snapshot_key(project)] = fingerprints
     result = dict(current, provenance=provenance)
     result.pop("manifest_sha256")
@@ -561,7 +724,7 @@ def _cached_paths(platform, manifest, cache, *, reuse_only=False, tree=None):
     _check(_sha(_local(cache)) == digest, "原生路径所用 AGLink 缓存指纹已变化")
     key = dict(manifest_sha256=manifest["manifest_sha256"], aglink_cache_sha256=digest,
                hmi_platform=platform)
-    folder = _local(cache.parent / sha256(_encoded(key)).hexdigest(), folder=True)
+    folder = _private(cache.parent.resolve(), sha256(_encoded(key)).hexdigest(), folder=True)
     target = folder / "native_paths.json"
     if not folder.exists():
         _check(not reuse_only, "S7Plus 原生路径缓存已缺失，请重新扫描")
@@ -579,7 +742,7 @@ def _cached_paths(platform, manifest, cache, *, reuse_only=False, tree=None):
             except FileExistsError:
                 pass  # Another engine finished the same key. Verify its bytes.
     try:
-        receipt = json.loads(_local(target).read_text(encoding="utf-8"))
+        receipt = json.loads(_private(folder, target.name).read_text(encoding="utf-8"))
     except (ValueError, FileNotFoundError) as exc:
         raise ValueError("S7Plus 原生路径缓存损坏，拒绝使用，请核对引擎缓存") from exc
     stored_hash = receipt.pop("sha256", None) if isinstance(receipt, dict) else None
@@ -600,18 +763,20 @@ class _Prefetch:
     tree: bytes
     mode: str
     timings_ms: dict
+    components: dict
 
 
 def prefetch_s7(binding, work_root, fingerprints):
-    """Branch B builds only from the saved three-file revision, never the XML export."""
+    """Build from the actual saved project components, never the XML export."""
     if (binding.plc_platform != "tia_portal" or binding.hmi_driver not in ("auto", "siemens_s7plus")
             or any(binding.hmi_options.get(k) for k in ("tia_tags_manifest", "cache_receipt", "aglink_cache"))):
         return None
     start = perf_counter()
     project = _local(Path(binding.plc_project_path)).resolve(strict=True)
-    root = _local(Path(work_root) / "s7plus", folder=True)
-    _check(not root.is_relative_to(project.parent), "S7Plus 私有缓存不能位于工程目录")
-    key = (root, project, binding.hmi_platform, tuple(sorted(fingerprints.items())), tuple(_G2.items()))
+    root = _private(_local(Path(work_root), folder=True), "s7plus", folder=True)
+    _check(_outside_source(project, root), "S7Plus 私有缓存不能位于工程目录")
+    driver = _driver_identity(binding.hmi_platform)
+    key = (root, project, binding.hmi_platform, tuple(sorted(fingerprints.items())), tuple(sorted(driver[1].items())))
     with _MEMORY_LOCK:
         previous = _SNAPSHOTS.get(key)
     if previous is not None:
@@ -622,13 +787,13 @@ def prefetch_s7(binding, work_root, fingerprints):
     with tempfile.TemporaryDirectory(dir=root, prefix="prefetch-") as temp:
         output = Path(temp) / "symbols.aglink"
         job = {}
-        mode = _generate(project, fingerprints, binding.hmi_platform, output, probe_root=root / "probes", job=job)
+        mode = _generate(project, fingerprints, binding.hmi_platform, output, probe_root=root / "probes", job=job, driver=driver)
         report = job["report"]
         data = _local(output).read_bytes()
         _check(sha256(data).hexdigest() == report["cache_sha256"], "预取 AGLink 缓存指纹已变化")
     timings = dict(g2_symbols_ms=round(report["symbols_ms"], 2), g2_tree_ms=round(report["tree_ms"], 2),
                    g2_total_ms=round((perf_counter() - start)*1000, 2))
-    result = _Prefetch(project, binding.hmi_platform, dict(fingerprints), data, job["tree"], mode, timings)
+    result = _Prefetch(project, binding.hmi_platform, dict(fingerprints), data, job["tree"], mode, timings, dict(driver[1]))
     if len(data) + len(job["tree"]) <= 16 * 1024 * 1024:
         _remember(_SNAPSHOTS, key, replace(result, fingerprints=dict(fingerprints)), 2)
     return result
@@ -644,25 +809,26 @@ def prepare_s7(binding: BindingConfig, raw_root, work_root, *, reuse_only=False,
     _check(not any(opts.get(k) for k in ("tia_tags_manifest", "cache_receipt", "aglink_cache")),
            "S7Plus 手工证据不完整，请清空后自动生成或提供同源清单与缓存")
     project = _local(Path(binding.plc_project_path)).resolve(strict=True)
-    _check(project.suffix.lower() in TIA_VERSIONS, "S7Plus 自动缓存需要 V14 SP1 至 V21 博图工程")
+    _check(tia_version_key(project.suffix), "S7Plus 自动缓存需要有效的博图工程或会话文件")
     raw = _local(Path(raw_root), folder=True)
     _local(raw / "collector_receipt.json")
     current = _manifest(binding, raw)
     origin = current["project"]
     check_tia_version(project, origin, require_major=True)
-    _check(Path(origin["path"]).absolute() == project and origin.get("saved_last_modified_utc"),
-           "TIA 清单与绑定工程、版本或保存时间不符，请重新扫描")
+    _check(_local(Path(origin["path"])) == project, "TIA 清单与绑定工程不符，请重新扫描")
     fingerprints = (_fingerprints(project) if reuse_only else
                     _scan_fingerprints(project, current["manifest_sha256"]))
+    driver = _driver_identity(binding.hmi_platform)
     if prefetched is not None:
+        _check(prefetched.components == driver[1], "预取后 S7Plus 驱动已变化，请重新扫描")
         _check(not reuse_only and prefetched.project == project and prefetched.platform == binding.hmi_platform
                and prefetched.fingerprints == fingerprints, "预取与导出期间博图工程已变化，请重新扫描")
-    key = sha256(json.dumps([str(project), current["manifest_sha256"], fingerprints, _G2],
+    key = sha256(json.dumps([str(project), current["manifest_sha256"], fingerprints, driver[1]],
                             sort_keys=True).encode()).hexdigest()
-    root = _local(Path(work_root) / "s7plus", folder=True)
-    _check(not root.is_relative_to(project.parent) and not root.is_relative_to(raw),
+    root = _private(_local(Path(work_root), folder=True), "s7plus", folder=True)
+    _check(_outside_source(project, root) and not root.is_relative_to(raw),
            "S7Plus 私有缓存必须位于工程和导出目录之外")
-    directory = _local(root / key, folder=True)
+    directory = _private(root, key, folder=True)
     manifest, cache = directory / "tia_tags_manifest.json", directory / "symbols.aglink"
     _, rules = _skill()
     tree = None
@@ -674,19 +840,21 @@ def prepare_s7(binding: BindingConfig, raw_root, work_root, *, reuse_only=False,
                 staging = Path(folder)
                 output = staging / cache.name
                 if prefetched is None:
-                    mode = _generate(project, fingerprints, binding.hmi_platform, output, probe_root=root / "probes")
+                    mode = _generate(project, fingerprints, binding.hmi_platform, output, probe_root=root / "probes", driver=driver)
                 else:
                     mode, tree = prefetched.mode, prefetched.tree
                     with output.open("xb") as dst:
                         dst.write(prefetched.cache)
                     _check(_sha(output) == sha256(prefetched.cache).hexdigest(), "预取 AGLink 暂存摘要不一致")
-                data = _attest(current, fingerprints, output, mode)
+                data = _attest(current, fingerprints, output, mode, driver[1])
                 rules.write_manifest(staging / manifest.name, data)
                 _check(_fingerprints(project) == fingerprints, "生成 AGLink 期间博图工程已变化，请重新扫描")
                 staging.rename(directory)
         else:
-            data = rules.load_manifest(_local(manifest), tia_plc=current["plc"]["name"])
-            expected = _attest(current, fingerprints, cache, data["provenance"].get("aglink_mode"))
+            manifest = _private(directory, manifest.name)
+            cache = _private(directory, cache.name)
+            data = rules.load_manifest(manifest, tia_plc=current["plc"]["name"])
+            expected = _attest(current, fingerprints, cache, data["provenance"].get("aglink_mode"), driver[1])
             _check(data["manifest_sha256"] == expected["manifest_sha256"],
                    "本地 AGLink 缓存或清单与采集指纹不符，禁止写入")
         paths, path_file = _cached_paths(binding.hmi_platform, data, cache, reuse_only=reuse_only, tree=tree)

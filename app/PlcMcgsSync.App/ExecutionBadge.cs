@@ -13,7 +13,9 @@ public sealed record ExecutionBadge(string Label, string Background, string Fore
     public static string NormalizeMode(string? mode) => mode?.Trim().ToLowerInvariant() switch
     {
         null or "" or "simulation" => "auto",
-        var value => value
+        "auto" or "online" or "offline" or "online_stu" or "offline_mcs" or "online_pro" or "offline_mcp"
+            => mode.Trim().ToLowerInvariant(),
+        _ => mode.Trim() // A future engine may use a case-sensitive mode ID.
     };
 
     public static string ForPlatform(string? mode, string hmiPlatform) =>
@@ -26,26 +28,51 @@ public sealed record ExecutionBadge(string Label, string Background, string Fore
             _ => NormalizeMode(mode)
         };
 
-    private static DriverCompatibility Compatibility(BindingInfo binding) =>
-        DriverCatalog.Check(binding.PlcPlatform, binding.HmiPlatform, binding.HmiDriver, NormalizeMode(binding.HmiMode));
+    internal static DriverCompatibility Compatibility(BindingInfo binding)
+    {
+        var hint = DriverCatalog.Check(binding.PlcPlatform, binding.HmiPlatform,
+            string.IsNullOrWhiteSpace(binding.ResolvedDriver) ? binding.HmiDriver : binding.ResolvedDriver, binding.HmiMode);
+        return Capability(binding) is bool real ? hint with
+        {
+            RealWriteSupported = real, Severity = real ? "ok" : "warning",
+            Reason = real ? "服务确认此配置支持写入。" : "服务确认此配置仅支持对比和导出。"
+        } : hint;
+    }
 
-    public static bool CanWrite(BindingInfo binding) => binding.RealWriteSupported != false &&
-        Compatibility(binding) is { Compatible: true, RealWriteSupported: true };
+    private static bool ReadOnlyMode(string? mode) =>
+        Clean(mode) is "read_only" or "compare_only" or "readonly" or "simulation" or "dry_run";
 
-    public static bool IsReadOnly(SyncPlan plan) => plan.RealWriteSupported == false ||
-        plan.Receipt?.RealWriteSupported == false || ModeOf(plan) is "read_only" or "compare_only" or "readonly";
+    // Distinguish an old response with no capability field from an explicit denial.
+    internal static bool? Capability(ExecutionEvidence? source)
+    {
+        if (source == null) return null;
+        if (source.RealWriteSupported == false || ReadOnlyMode(source.ExecutionMode) ||
+            ReadOnlyMode(source is BindingInfo ? NormalizeMode(source.HmiMode) : source.HmiMode)) return false;
+        var receipt = Capability(source.Receipt);
+        return receipt == false ? false : source.RealWriteSupported ?? receipt;
+    }
+
+    public static bool CanWrite(BindingInfo binding, ExecutionEvidence? operation = null)
+    {
+        var configured = Capability(binding);
+        var reported = Capability(operation);
+        if (configured == false || reported == false) return false;
+        return configured ?? reported ?? Compatibility(binding).RealWriteSupported;
+    }
+
+    public static bool IsReadOnly(SyncPlan plan) => Capability(plan) == false;
 
     public static ExecutionBadge ForBinding(BindingInfo binding)
     {
         var check = Compatibility(binding);
         if (!check.Compatible) return new("驱动不匹配", "#FEE9EB", "#A72532", Display.Friendly(check.Reason));
-        if (!check.RealWriteSupported || binding.RealWriteSupported == false) return ReadOnly;
+        if (!CanWrite(binding)) return ReadOnly;
         return NormalizeMode(binding.HmiMode) switch
         {
             "auto" => Neutral("自动模式", "触摸屏工程已打开时，直接在组态软件中同步并编译检查。未打开时，备份后写入工程文件。"),
             "online_stu" or "online_pro" => Neutral("在线同步", "请先在组态软件中打开触摸屏工程。同步后可在同步记录中查看编译检查结果。"),
             "offline_mcs" or "offline_mcp" => Neutral("离线写入", "请先关闭触摸屏工程。写入前会自动备份，写入后请打开组态软件编译检查。"),
-            _ => Neutral("请确认写入方式", "请在“修改设置”中重新选择写入方式。")
+            var mode => Neutral(mode, "服务提供的写入方式，请核对本次执行结果。")
         };
     }
 
@@ -71,35 +98,45 @@ public sealed record ExecutionBadge(string Label, string Background, string Fore
         _ => mode
     };
 
+    private static bool Known(string? mode) =>
+        mode is "online_stu" or "online_pro" or "offline_mcs" or "offline_mcp";
+
     public static bool AcceptsMode(BindingInfo binding, ExecutionEvidence evidence)
     {
-        if (!CanWrite(binding) || evidence.RealWriteSupported == false || evidence.Receipt?.RealWriteSupported == false)
-            return false;
-        string requested = NormalizeMode(binding.HmiMode);
+        if (!CanWrite(binding, evidence)) return false;
+        var requested = Route(Clean(NormalizeMode(binding.HmiMode)));
         string? route = null;
         foreach (var value in new[] { evidence.HmiMode, evidence.ExecutionMode, evidence.Receipt?.HmiMode,
                      evidence.Receipt?.ExecutionMode })
         {
             var current = Route(Clean(value));
-            if (current is null or "auto") continue;
-            if (current is not ("online_stu" or "online_pro" or "offline_mcs" or "offline_mcp") ||
-                ForPlatform(current, binding.HmiPlatform) != current ||
-                (requested != "auto" && requested != current) || (route != null && route != current))
+            // A new transport may resolve to a familiar native route or vice versa.
+            // Only known contradictory routes prove the target or explicit mode changed.
+            if (!Known(current)) continue;
+            if (ForPlatform(current, binding.HmiPlatform) != current ||
+                (Known(requested) && requested != current) || (route != null && route != current))
                 return false;
             route = current;
         }
         return true;
     }
 
-    private static bool Unverified(ExecutionEvidence source) =>
-        source is ApplyResult { Status: "dry_run" or "failed" } or RunInfo { Status: "dry_run" or "failed" };
+    internal static bool Failed(string? status) =>
+        Clean(status) is "failed" or "error" or "rejected" or "cancelled" or "canceled";
+
+    internal static bool Preview(string? status) => ReadOnlyMode(status) || Clean(status) == "preview";
+
+    private static bool Unverified(ExecutionEvidence source)
+    {
+        var status = source switch { ApplyResult a => a.Status, RunInfo r => r.Status, _ => null };
+        return Failed(status) || Preview(status);
+    }
 
     public static ExecutionBadge From(ExecutionEvidence? source, ExecutionEvidence? context = null)
     {
         if (source is BindingInfo binding) return ForBinding(binding);
         string? actual = ModeOf(source);
-        if (source?.RealWriteSupported == false || source?.Receipt?.RealWriteSupported == false ||
-            actual is "read_only" or "compare_only" or "readonly" || context is BindingInfo b && !CanWrite(b))
+        if (Capability(source) == false || context is BindingInfo b && !CanWrite(b, source))
             return ReadOnly;
         string? mode = actual ?? ModeOf(context);
         if (mode == "auto") return Neutral("自动模式", "本次采用的写入方式将在同步后显示。");
@@ -129,7 +166,7 @@ public sealed record ExecutionBadge(string Label, string Background, string Fore
         {
             ExecutionMode = actual,
             HmiMode = response.HmiMode ?? plan.HmiMode,
-            RealWriteSupported = response.RealWriteSupported ?? plan.RealWriteSupported,
+            RealWriteSupported = Capability(plan) == false ? false : Capability(response) ?? plan.RealWriteSupported,
             NativeCompileVerified = Unverified(response) ? false :
                 response.NativeCompileVerified ?? response.Receipt?.NativeCompileVerified ??
                 (fresh ? null : plan.NativeCompileVerified),

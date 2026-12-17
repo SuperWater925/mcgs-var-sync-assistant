@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.IO;
+using Microsoft.Win32;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,6 +19,49 @@ public partial class MainWindow
         await RefreshBindings(saved.BindingId);
         Note($"已保存工程设置 · {saved.Name}");
     }, "正在设置同步工程…");
+
+    private async void ExportNamesClicked(object sender, RoutedEventArgs e)
+    {
+        if (Current is not { } row) return;
+        var dialog = new SaveFileDialog
+        {
+            Title = "导出变量名称表", FileName = "变量名称表.json",
+            Filter = "名称表 (*.json)|*.json|所有文件 (*.*)|*.*", OverwritePrompt = true
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        await Run(async () =>
+        {
+            var names = await _api.ReadAliasesAsync(row.Id, Token);
+            var file = dialog.FileName;
+            await Task.Run(() => PlanReportExporter.ExportNames(file, names));
+            Note($"已导出 {names.Count} 项变量名称。");
+        }, "正在读取名称表…");
+    }
+
+    private async void ImportNamesClicked(object sender, RoutedEventArgs e)
+    {
+        if (Current is not { } row) return;
+        var dialog = new OpenFileDialog
+        {
+            Title = "导入变量名称表", Filter = "名称表|*.csv;*.tsv;*.json;*.txt|所有文件 (*.*)|*.*"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        await Run(async () =>
+        {
+            var data = await File.ReadAllBytesAsync(dialog.FileName, Token);
+            var preview = await _api.PreviewAliasesAsync(row.Id, data, Token);
+            var updates = preview["updates"]!.AsArray();
+            if (updates.Count == 0) { Note("名称表无需更新。"); return; }
+            var sample = string.Join("\n", updates.Take(5).Select(item =>
+                $"{item?["canonical_key"]} → {item?["hmi_var_name"]}"));
+            if (!_prompts.Confirm(this, "核对变量名称",
+                $"将更新「{row.Binding.Name}」的 {updates.Count} 项名称设置。请核对以下示例。\n{sample}\n导入后需重新对比。"))
+            { Note("已取消导入。"); return; }
+            var count = await _api.ApplyAliasesAsync(row.Id, preview, Token);
+            ClearData();
+            Note($"已更新 {count} 项名称设置，请重新对比。");
+        }, "正在核对名称表…");
+    }
 
     private async void RemoveProject(object sender, RoutedEventArgs e)
     {
@@ -82,9 +127,14 @@ public partial class MainWindow
 
     private async Task LoadHistory(BindingRow row, bool loadPending)
     {
-        var records = await _api.GetRunsAsync(row.Id, Token);
+        var (records, warning) = await _api.GetHistoryRunsAsync(row.Id, Token);
         if (Current?.Id != row.Id) return;
-        if (loadPending)
+        if (warning != null)
+        {
+            RecordDiagnostic(warning);
+            if (loadPending && Pages.SelectedIndex == 1) throw new InvalidOperationException(warning);
+        }
+        if (loadPending && warning == null)
         {
             string? requested = _notice?.Binding == row.Id ? _notice.Value.Run : null;
             var pending = records.FirstOrDefault(r => Display.Pending(r) && r.Plan != null &&
@@ -99,7 +149,8 @@ public partial class MainWindow
         Backups.ItemsSource = backups.Select(b => new SnapshotRow(b)).ToArray();
         Runs.SelectedIndex = records.Length == 0 ? -1 : 0;
         Backups.SelectedIndex = -1;
-        RunTitle.Text = $"同步记录   ·   {row.Binding.Name}   ({records.Length})";
+        RunTitle.Text = warning == null ? $"同步记录   ·   {row.Binding.Name}   ({records.Length})"
+            : "暂时无法读取同步记录，仍可查看和恢复备份";
         BackupTitle.Text = $"自动备份   ({backups.Length})";
     }
 
@@ -109,7 +160,7 @@ public partial class MainWindow
         await Run(async () =>
         {
             await LoadHistory(row, false);
-            Note("同步记录和自动备份已更新。");
+            Note("已刷新，请查看同步记录和自动备份。");
         }, "正在刷新同步记录…");
     }
 
@@ -121,9 +172,13 @@ public partial class MainWindow
             RecordDiagnostic($"记录号 {row.Run.RunId}    {row.Run.ErrorMessage}");
     }
 
-    private void SnapshotSelected(object sender, SelectionChangedEventArgs e) =>
-        Restore.IsEnabled = _connected && Current is { } row && ExecutionBadge.CanWrite(row.Binding)
-            && Backups.SelectedItem is SnapshotRow;
+    private void SnapshotSelected(object sender, SelectionChangedEventArgs e)
+    {
+        ForceRestore.IsChecked = false;
+        Restore.IsEnabled = !_busy && _connected && Current is { } row &&
+            Backups.SelectedItem is SnapshotRow snapshot && snapshot.Backup.BindingId == row.Id;
+
+    }
 
     private void ShowRun(object sender, RoutedEventArgs e)
     {
@@ -136,19 +191,28 @@ public partial class MainWindow
     private async void Rollback(object sender, RoutedEventArgs e)
     {
         if (Current is not { } row || Backups.SelectedItem is not SnapshotRow { Backup: var backup }) return;
-        if (backup.BindingId != row.Id || !ExecutionBadge.CanWrite(row.Binding)) return;
+        if (backup.BindingId != row.Id || !_connected) return;
         await Run(async () =>
         {
-            if (!_prompts.Confirm(this, "恢复到此备份",
+            bool force = ForceRestore.IsChecked == true;
+            ForceRestore.IsChecked = false;
+            if (!_prompts.Confirm(this, force ? "强制恢复并覆盖当前修改" : "恢复到此备份",
                 $"要把「{row.Binding.Name}」恢复到 {Display.Time(backup.CreatedAt)} 的备份吗？\n以下工程文件将被覆盖，备份之后的修改会丢失。\n{backup.SourcePath}"))
             { Note("已取消恢复。"); return; }
-            var result = await _api.RollbackAsync(row.Id, backup.BackupId, Token);
+            var result = await _api.RollbackAsync(row.Id, backup.BackupId, force, Token);
             ClearNotice(row.Id);
             Review.Present(null);
-            await LoadHistory(row, false);
-            if (!string.Equals(result.Sha256, backup.SourceSha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("恢复后的文件校验码与备份不一致，请立即检查工程文件。");
-            Note($"{ExecutionBadge.From(result).Label}   ·   恢复完成，文件校验码一致   ·   {result.RestoredPath}");
+            EngineApiClient.VerifyRestore(backup, result);
+            var message = $"恢复完成，文件校验码一致   ·   {result.RestoredPath}";
+            Backups.ItemsSource = null;
+            try { await LoadHistory(row, false); }
+            catch (Exception ex) when (!Token.IsCancellationRequested &&
+                ex is JsonException or InvalidOperationException or System.Net.Http.HttpRequestException or OperationCanceledException)
+            {
+                RecordDiagnostic(ex.Message);
+                message += "   ·   备份列表暂时无法刷新";
+            }
+            Note(message);
         }, "正在恢复备份并核对文件校验码…");
     }
 
@@ -169,13 +233,11 @@ public partial class MainWindow
 
     private async Task ApplySelection(SyncPlan plan, ApplyRequest request)
     {
-        var binding = (await _api.GetBindingsAsync(Token)).Single(b => b.BindingId == plan.BindingId);
-        if (!ExecutionBadge.CanWrite(binding))
-            throw new InvalidOperationException("当前通信驱动只能对比变量和导出表格，无法写入工程。");
+        var binding = (await _api.GetBindingsWithCapabilitiesAsync(Token)).Single(b => b.BindingId == plan.BindingId);
         var run = (await _api.GetRunsAsync(plan.BindingId, Token)).SingleOrDefault(r => r.RunId == request.RunId);
         if (run == null || !Display.Pending(run) || Display.Remaining(run) is not { } latest)
             throw new InvalidOperationException("对比结果已变化，请从「同步记录与恢复」打开最新记录。");
-        latest = ReviewRow.ForDevice(latest, binding.HmiDevice);
+        latest = ReviewRow.ForDevice(latest, binding.HmiDevice, DriverSelection.PathOf(binding));
         if (DiffPanel.ReadOnlyComparison(plan, binding) || DiffPanel.ReadOnlyComparison(latest, binding))
             throw new InvalidOperationException("这次只能查看对比结果和导出表格，无法写入工程。");
         if (!ExecutionBadge.AcceptsMode(binding, plan) || !ExecutionBadge.AcceptsMode(binding, latest))
@@ -189,7 +251,7 @@ public partial class MainWindow
         }
         Review.Report(request.DryRun ? "正在做写入前检查…" : "正在等待同步结果…");
         var result = await _api.ApplyAsync(plan.BindingId, request, Token);
-        var action = request.DryRun ? "写入前检查通过" : "已同步";
+        var action = request.DryRun ? "写入前检查通过" : result.AppliedCount == 0 ? "本次写入" : "已同步";
         var badge = ExecutionBadge.From(result);
         var description = $"{badge.Label}   ·   {action} {result.AppliedCount} 项，跳过 {result.SkippedCount} 项";
         if (result.SkippedCount > 0 && result.Details != null)

@@ -11,7 +11,7 @@ from pro_s7plus_bridge import CLIENT, ProBridge, digest
 from pro_s7plus_catalog import Catalog, channels, data_records, integer, require, target_device
 from pro_s7plus_persistence import ROOT85, check_project, reopen_project, save_project
 from sync_plc_to_hmi_online import (
-    export_verified_cache, read_json, s7plus_options, s7plus_plan_rows, tia_source_hashes, verify_cache_output,
+    export_verified_cache, read_json, narrow_plan, root_for_tag, tia_major, s7plus_options, s7plus_plan_rows, tia_source_hashes, verify_cache_output,
 )
 
 if str(CLIENT) not in sys.path:
@@ -23,26 +23,27 @@ def selector(kind, **target):
     return {"action_id": kind, "kind": kind, "target": target}
 
 
-def catalog(bridge, phase, device, identity, *, ready=False):
-    clean = phase != "memory"
+def catalog(bridge, phase, device, identity, *, ready=False, root85=True):
+    clean = phase not in ("catalog", "memory") and not (phase == "baseline" and not ready)
     actions = [selector("device-catalog", module_id=1), selector("data-catalog", module_id=2)]
     if clean:
         # Inspect the data-flush preimage only. data-catalog does not expose dirty state.
         actions.append(selector("data-flush", module_id=2))
-    if ready:
+    if ready and root85:
         actions.append(selector(ROOT85, whole_project=True))
     devices, data, *checks = bridge.inspect(phase, actions, clean=clean)
     if clean:
         dirty = (devices["native_device_document_dirty_int32"], checks[0]["module_dirty"])
         require(all(type(flag) is int and flag == 0 for flag in dirty), "Unsaved Pro device or data changes")
         require(checks[0]["records"] == data["records"], "Data preimage changed during inspection")
-    if ready:
+    if ready and root85:
         f4 = checks[-1]
         require(f4.get("ready_if_finally_saved") is True
                 and f4.get("original_worker_ready_with_existing_window") is True
                 and f4.get("calls_full_project_check_in_read") is False,
                 "Original Root85 worker is unavailable")
     row, target, peers = target_device(devices, device, identity)
+    device = target["path"][-1]
     variables = data_records(data)
     typed = row
     if "channels" not in row:
@@ -52,6 +53,20 @@ def catalog(bridge, phase, device, identity, *, ready=False):
         verify_plan(typed, probe["target"])
         require(typed.get("uid") == target["uid"] and typed.get("storage_sha256") == bridge.expected_sha,
                 "S7Plus channel probe reported another device or MCP")
+    # This binding belongs to the device's status slot, independent of its label.
+    status_name = typed.get("status_variable_name")
+    status_id = typed.get("status_variable_id")
+    if status_name:
+        status = variables.get(status_name.casefold())
+        require(status is not None and integer(status_id, high=0xfffffffe)
+                and status["native_id"] == status_id,
+                "Pro status binding differs from the variable catalog")
+        status["is_system"] = True
+    elif integer(status_id, high=0xfffffffe):
+        for variable in variables.values():
+            if variable["native_id"] == status_id:
+                variable["is_system"] = True
+                break
     return Catalog(target, peers, row["native_fields"], channels(row, typed, variables), variables)
 
 
@@ -64,16 +79,20 @@ def verify_source(plan, options, source, cache_out):
     require(hashes == source["sha256"], "S7Plus source changed during planning")
     if is_tia:
         key = plan.get("live_project_key")
-        require(isinstance(key, str) and key and plan.get("root_aliases") == {key: "PLC"},
-                "Expected a single native PLC root")
+        roots = plan.get("root_aliases")
+        selected = plan.get("selected_project_keys") or ([key] if key else [])
+        require(isinstance(roots, dict) and isinstance(selected, list)
+                and (selected or not plan["channels"])
+                and all(isinstance(k, str) and k.strip() and isinstance(roots.get(k), str)
+                        and roots[k].strip() for k in selected), "Missing selected PLC root alias")
     else:
         require(plan["cache_sha256"] == hashes[path.name], "Different AGLink cache in native plan")
     if is_tia:
         require(type(plan.get("tia_project_alias_used")) is bool, "Missing TIA project alias evidence")
     if plan.get("tia_project_alias_used") is True:
-        require(is_tia and path.suffix.casefold() == ".ap21" and "cache_out" in options
-                and integer(plan.get("native_parser_records"), low=1)
-                and all(row["tag"].startswith("PLC.") for row in plan["channels"]),
+        require(is_tia and tia_major(path) >= 21 and "cache_out" in options
+                and integer(plan.get("native_parser_records"), low=int(bool(plan["channels"])))
+                and all(root_for_tag(row["tag"], roots) in selected for row in plan["channels"]),
                 "Incomplete native AP21 alias evidence")
     if "cache_out" in options:
         verify_cache_output(plan, Path(options["cache_out"]), plan["cache_sha256"])
@@ -104,7 +123,8 @@ def check_saved(memory, saved, save):
     count = projection.get("checked_channels")
     require(projection.get("native_cache_verified") is True and integer(count, low=1)
             and count == len(memory.channels) == len(old.indices) == len(new.indices)
-            and len(old.project_list) == 1 and old.project_list[0].name == projection.get("cpu")
+            and old.project_list == new.project_list and bool(projection.get("cpu"))
+            and old.select_cpu(projection["cpu"]).cpu == new.select_cpu(projection["cpu"]).cpu
             and projection.get("configuration_before") == configuration_hash(memory)
             and projection.get("configuration_after") == configuration_hash(saved)
             and projection.get("cache_before") == hashlib.sha256(old.cache).hexdigest()
@@ -187,6 +207,9 @@ def run(args, project, work, report):
     isolated_copy = getattr(args, "prepare_empty_g2", None)
     require(isolated_copy is None or not args.dry_run, "--prepare-empty-g2 cannot run during --dry-run")
     options, importing, source = s7plus_options(args, work)
+    if source.get("empty_selection"):
+        report["write_attempted"] = False
+        return "no_changes"
     if args.s7plus_direction_policy == "native":
         if "tags" in options:
             report["requested_directions"] = [
@@ -200,7 +223,8 @@ def run(args, project, work, report):
     bridge = ProBridge(args, project, work, report)
     bridge.capabilities(args.dry_run)
     if isolated_copy is None:
-        before = catalog(bridge, "baseline", args.device, identity, ready=not args.dry_run)
+        before = catalog(bridge, "baseline", args.device, identity,
+                         ready=not (args.dry_run or args.allow_dirty), root85=not args.no_compile)
     else:
         from pro_s7plus_prepare import prepare_empty_g2
         before = prepare_empty_g2(bridge, isolated_copy=isolated_copy, device=args.device,
@@ -208,8 +232,14 @@ def run(args, project, work, report):
     stages["baseline"] = {"target": before.target, "channel_count": len(before.channels),
                           "variable_count": len(before.variables)}
     target = {"module_id": 1, **before.target}
+    args.device = report["device"] = options["device"] = importing["device"] = target["path"][-1]
     plan_action = s7plus_action(PLAN, options, target=target)
     [plan] = bridge.inspect("plan", [plan_action])
+    if narrow_plan(plan, args, source, options, importing, before.variables):
+        prior_digest = plan["cache_sha256"]
+        plan_action = s7plus_action(PLAN, options, target=target)
+        [plan] = bridge.inspect("selected_plan", [plan_action])
+        require(plan["cache_sha256"] == prior_digest, "S7Plus cache changed during selection")
     # A cold-opened G2 can hold a frontend with an otherwise valid, read-only
     # zero-channel plan. Report that block explicitly without attempting STORE.
     preview = (args.dry_run and not before.channels
@@ -229,9 +259,9 @@ def run(args, project, work, report):
             "Unexpected Pro rebindings or inconsistent plan delta")
     require(all(integer(row["rw_dir"], high=2) and integer(row["data_type"]) for row in expected.values()),
             "Invalid Pro channel direction or data type")
-    aliases = [r["var_name"].casefold() for r in expected.values() if r["var_name"] and not r["existing_channel"]]
-    require(len(aliases) == len(set(aliases)), "Multiple selected channels claim the same Pro variable")
     cache = verify_source(plan, options, source, importing.pop("cache_out", None))
+    if source.get("replace_cache"):
+        export_verified_cache(cache, Path(source["replace_cache"]), plan["cache_sha256"], overwrite=True)
     require(digest(project) == bridge.expected_sha, "MCP changed during read-only planning")
     stages["plan"] = {key: plan[key] for key in (
         "cache_sha256", "selected_count", "planned_channels_added", "planned_variables_created",
@@ -257,11 +287,17 @@ def run(args, project, work, report):
             "S7Plus published configuration differs from the independent memory catalog")
     stages["memory"] = before.check(memory, expected)
     require(digest(project) == bridge.expected_sha, "Unexpected persistence before explicit Pro save")
+    if args.no_save:
+        report.update(saved=False, native_compile_verified=False)
+        return "imported_unsaved"
     populated = {**memory.target, "configuration_sha256": configuration_hash(memory)} if memory.channels else None
     stages["save"] = save_project(bridge.execute, project, populated=populated)
     bridge.expected_sha = stages["save"]["project_sha256"]
-    stages["root85"] = check_project(bridge.execute, project, bridge.expected_sha)
-    bridge.expected_sha = stages["root85"]["project_sha256"]
+    if not args.no_compile:
+        stages["root85"] = check_project(bridge.execute, project, bridge.expected_sha)
+        bridge.expected_sha = stages["root85"]["project_sha256"]
+    else:
+        report["native_compile_verified"] = False
     saved = catalog(bridge, "saved", args.device, before.target)
     stages["saved"] = check_saved(memory, saved, stages["save"])
     require(digest(project) == bridge.expected_sha, "MCP changed during post-F4 inspection")
@@ -284,6 +320,9 @@ def cmd_pro_sync(args):
     output = None
     try:
         work.mkdir(parents=True, exist_ok=True)
+        if any(work.iterdir()) and args.overwrite:
+            import tempfile
+            work = Path(tempfile.mkdtemp(prefix="run-", dir=work))
         require(not any(work.iterdir()), "Use an empty --out-dir to preserve previous request evidence")
         output = work / "online_sync_report.json"
         report["status"] = run(args, project, work, report)

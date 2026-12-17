@@ -10,6 +10,7 @@ namespace TiaOpennessCollector
         private readonly string root, staging;
         private readonly List<string> changes = new List<string>();
         private bool retain;
+        private readonly HashSet<string> recover = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         internal OutputBatch(string root)
         {
@@ -26,18 +27,31 @@ namespace TiaOpennessCollector
             return path;
         }
 
-        internal void Remove(string relative) => changes.Add(relative);
+        internal void Discard(string relative)
+        {
+            string partial = Path.Combine(staging, relative);
+            if (File.Exists(partial)) File.Delete(partial);
+            changes.Remove(relative);
+        }
+
+        internal void Remove(string relative, bool preserve = false)
+        {
+            changes.Add(relative);
+            if (preserve) recover.Add(relative);
+        }
 
         internal void Commit()
         {
             var undo = new Stack<Action>();
+            string recovery = Path.Combine(root, ".recovered-" + Guid.NewGuid().ToString("N"));
             try
             {
                 foreach (string relative in changes)
                 {
                     string target = Path.Combine(root, relative);
                     string staged = Path.Combine(staging, relative);
-                    string previous = staged + ".previous";
+                    Isolation.RequireChild(root, target);
+                    string previous = recover.Contains(relative) ? Path.Combine(recovery, relative + ".old") : staged + ".previous";
                     if (File.Exists(target))
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(previous));

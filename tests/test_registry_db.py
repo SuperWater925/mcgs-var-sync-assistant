@@ -107,10 +107,12 @@ class RegistryTests(unittest.TestCase):
         self.db.save_mappings("b1", [renamed])
         self.assertEqual(len(self.db.list_mappings("b1")), 2)
         plan = self._planned()
-        for invalid in ("", " ", "pOwEr"):
+        for invalid in ("", " "):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.db.set_alias("b1", self.tag.canonical_key, invalid)
         self.db.assert_current("b1", plan.run_id)
+        self.db.set_alias("b1", self.tag.canonical_key, "pOwEr")
+        self.assertIn("pOwEr", {t.hmi_var_name for t in self.db.list_mappings("b1")})
         self.db.set_alias("b1", self.tag.canonical_key, "自定义温度" * 10)
         with self.assertRaises(ValueError):
             self.db.assert_current("b1", plan.run_id)

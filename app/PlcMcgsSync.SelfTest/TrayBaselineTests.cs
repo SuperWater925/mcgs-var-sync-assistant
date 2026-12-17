@@ -136,7 +136,7 @@ internal static class TrayBaselineTests
         foreach (var item in new[]
         {
             orphan with { IsSystem = true },
-            orphan with { Reason = "关联设备通道不可编辑" }
+            orphan with { Blocked = true, Reason = "关联设备通道不可编辑" }
         })
         {
             var blocked = new ReviewRow(item, true, false) { Selected = true };

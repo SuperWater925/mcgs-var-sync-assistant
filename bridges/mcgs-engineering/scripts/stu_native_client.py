@@ -24,7 +24,6 @@ DEVICE_FREETAG_IMPORT_COMMAND = 'device-freetag-import'
 DEVICE_S7PLUS_PLAN_COMMAND = 'device-s7plus-plan'
 DEVICE_S7PLUS_IMPORT_COMMAND = 'device-s7plus-import'
 DEVICE_S7PLUS_COMMANDS = (DEVICE_S7PLUS_PLAN_COMMAND, DEVICE_S7PLUS_IMPORT_COMMAND)
-MAX_S7PLUS_SELECTION = 65536
 PROJECT_SAVE_COMMAND = 'project-save'
 DEVICE_CHANNEL_DELETE_COMMAND = 'device-channel-delete'
 DATA_DELETE_BATCH_COMMAND = 'data-delete-batch'
@@ -70,7 +69,7 @@ CONTROL_REFERENCE_COMMANDS = (CONTROL_REFERENCE_READ_COMMAND, CONTROL_RENAME_COM
 SERIAL_READ_COMMAND = 'device-serial-config-read'
 SERIAL_EDIT_COMMAND = 'device-serial-config-edit'
 SERIAL_COMMANDS = (SERIAL_READ_COMMAND, SERIAL_EDIT_COMMAND)
-SERIAL_PARENT_DRIVER_KEYS = ('通用父设备_串口', '通用串口父设备')
+SERIAL_FIELDS = frozenset(('port_number', 'baud_rate', 'data_bits', 'stop_bits', 'parity'))
 VISIBILITY_READ_COMMAND = 'control-visible-read'
 VISIBILITY_EDIT_COMMAND = 'control-visible-mode-edit'
 VISIBILITY_COMMANDS = (VISIBILITY_READ_COMMAND, VISIBILITY_EDIT_COMMAND)
@@ -162,13 +161,11 @@ def validate_delete_spec(operation, text):
     for item in targets:
         if operation == DEVICE_CHANNEL_DELETE_COMMAND:
             name = _delete_label(item)
-            if name == '通讯状态':
-                raise DeleteSpecError('protected_channel')
         else:
             if not isinstance(item, dict) or item.keys() - {'name', 'native_id'} or 'name' not in item:
                 raise DeleteSpecError('bad_fields')
             name = _delete_label(item['name'])
-            if name in ('inputstime', 'inputetime', 'inputuser1', 'inputuser2'):
+            if name.startswith('$'):
                 raise DeleteSpecError('system_variable')
             if 'native_id' in item:
                 native_id = item['native_id']
@@ -400,7 +397,9 @@ def reference_specification(path, operation):
     fields = {'page_id', 'page'} if page else DATA_IDENTITY_FIELDS
     if editing:
         fields = fields | {'expected_reference', 'after'}
-        if 'expected_consumer' in options:
+        if 'expected_consumers' in options:
+            fields |= {'expected_consumers'}
+        elif 'expected_consumer' in options:
             fields |= {'expected_consumer'}
     if (options.keys() != fields or
             (page and (not nonnegative_int32(options['page_id']) or not valid_page_name(options['page'])))
@@ -409,17 +408,23 @@ def reference_specification(path, operation):
         raise ValueError('Use the exact Stu page or variable selector from the current native catalog')
     if editing:
         reference = options['expected_reference']
+        selectors = options.get('expected_consumers', [options['expected_consumer']] if 'expected_consumer' in options else [])
         if (not reference_state_matches(reference) or not valid_page_name(options['after'])
-                or reference['status'] != int('expected_consumer' in options)):
-            raise ValueError('Use the complete Stu reference and an exact Prog consumer when one is registered')
-        if 'expected_consumer' in options:
-            consumer = options['expected_consumer']
+                or not isinstance(selectors, list) or bool(reference['status']) != bool(selectors)
+                or reference['status'] == 2 and len(selectors) < 2):
+            raise ValueError('Use the complete Stu reference and all corresponding Prog consumers')
+        seen = set()
+        for consumer in selectors:
             if (not isinstance(consumer, dict) or
                     consumer.keys() != {'block_id', 'block_name', 'row_index', 'source_sha256_utf16le'} or
                     not nonnegative_int32(consumer['block_id']) or not valid_page_name(consumer['block_name']) or
                     not nonnegative_int32(consumer['row_index'])):
                 raise ValueError('Use the current Stu Prog consumer ID, name and row')
             required_sha(consumer['source_sha256_utf16le'], 'Stu consumer source SHA-256')
+            identity = consumer['block_id'], consumer['row_index']
+            if identity in seen:
+                raise ValueError('Duplicate Stu strategy row')
+            seen.add(identity)
     return options
 
 
@@ -487,16 +492,57 @@ def control_reference_specification(path, editing):
     return options
 
 
+def serial_value(field, value):
+    # The bridge owns its numeric enum layout. Validate public values without
+    # mapping a baud rate or parity to a particular release's internal index.
+    if field in ('port_number', 'baud_rate'):
+        return nonnegative_int32(value) and value > 0
+    if field == 'data_bits':
+        return type(value) is int and 5 <= value <= 8
+    if field == 'stop_bits':
+        return str(value) in ('1', '1.0', '1.5', '2', '2.0')
+    if field == 'parity':
+        return isinstance(value, str) and value.casefold() in ('none', 'odd', 'even', 'mark', 'space')
+    return False
+
+
+def serial_parameter(field, value):
+    """Normalize JSON values to the spelling used by the native receipt."""
+    if field == 'port_number' and isinstance(value, str):
+        match = re.fullmatch(r'COM([0-9]+)', value.strip(), re.I)
+        if match:
+            value = int(match[1])
+    if field == 'parity' and isinstance(value, str):
+        text = value.strip().casefold().removesuffix('校验')
+        value = {'n': 'none', 'o': 'odd', 'e': 'even', 'm': 'mark', 's': 'space',
+                 '无': 'none', '奇': 'odd', '偶': 'even', '标记': 'mark', '空格': 'space'}.get(text, text)
+    if not serial_value(field, value):
+        raise ValueError('Invalid Stu serial parameter')
+    if field == 'stop_bits':
+        return {'1.0': '1', '2.0': '2'}.get(str(value), str(value))
+    if field == 'parity':
+        return value.casefold()
+    return value
+
+
 def serial_specification(path, editing):
     options = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     keys = {'path', 'native_id', 'field', 'before', 'after'} if editing else {'path'}
-    if not isinstance(options, dict) or options.keys() != keys or not valid_serial_path(options['path']):
-        raise ValueError('Stu serial configuration requires the exact single parent device path')
-    if editing and (not nonnegative_int32(options['native_id']) or options['field'] != 'baud_rate'
-                    or (options['before'], options['after']) not in ((9600, 19200), (19200, 9600))
-                    or any(type(options[key]) is not int for key in ('before', 'after'))):
-        raise ValueError('Stu serial edit requires the current native ID and a change between 9600 and 19200 baud')
-    return options
+    if not isinstance(options, dict) or not keys.issubset(options) or not valid_serial_path(options['path']):
+        raise ValueError('Stu serial configuration requires an explicit parent device path')
+    if 'native_id' in options:
+        if not nonnegative_int32(options['native_id']):
+            raise ValueError('Invalid serial device ID')
+        keys.add('native_id')
+    if editing:
+        field = options['field']
+        if not isinstance(field, str) or field not in SERIAL_FIELDS:
+            raise ValueError('Invalid serial device field')
+        for key in ('before', 'after'):
+            options[key] = serial_parameter(field, options[key])
+        if options['before'] == options['after']:
+            raise ValueError('Stu serial parameter must change')
+    return {key: options[key] for key in keys}
 
 
 def s7plus_specification(path, *, importing):
@@ -519,7 +565,7 @@ def s7plus_plan_counts_match(receipt, *, require_available=True):
     rows = receipt.get('channels')
     fields = ('selected_count', 'planned_channels_added', 'planned_variables_created',
               'channels_before_count', 'existing_channels_preserved', 'selected_existing_bindings_preserved')
-    if (not isinstance(rows, list) or not rows
+    if (not isinstance(rows, list)
             or not all(nonnegative_int32(receipt.get(field)) for field in fields)
             or any(not isinstance(row, dict) or type(row.get('existing_channel')) is not bool
                    or type(row.get('create_variable')) is not bool for row in rows)):
@@ -544,10 +590,21 @@ def valid_s7plus_text(value, maximum):
         return False
 
 
-def validate_device_s7plus_options(options, *, importing):
+def _s7plus_target_matches(requested, receipt):
+    leaf = receipt.get('device')
+    if not valid_s7plus_text(leaf, 32767):
+        return False
+    if not requested or requested.casefold() == leaf.casefold():
+        return True
+    path = receipt.get('full_path')
+    return (isinstance(path, list) and path and all(valid_s7plus_text(x, 32767) for x in path)
+            and path[-1].casefold() == leaf.casefold()
+            and '/'.join(path).casefold() == requested.casefold())
+
+
+def validate_device_s7plus_options(options, *, importing, family='stu'):
     """Validate and normalize the Siemens driver options for the Stu wire request."""
     defaults = {
-        'device': '设备0',
         'import_all': True,
         'include_udts': False,
         'skip_existing_channels': True,
@@ -555,15 +612,32 @@ def validate_device_s7plus_options(options, *, importing):
         'bind_variables': True,
     }
     paths = ('project_file', 'cache_file', 'cache_out')
-    allowed = defaults.keys() | set(paths) | {'path_prefixes', 'tags'}
+    allowed = defaults.keys() | set(paths) | {'device', 'path_prefixes', 'tags'}
     if importing:
         defaults.update(batch_size=2000, save=False)
         allowed.update(('batch_size', 'save'))
+    if family == 'stu':
+        allowed.update(('cpu', 'var_prefix', 'root_aliases', 'allow_dirty', 'reuse_existing_obj'))
+        if importing:
+            allowed.add('compile')
     if not isinstance(options, dict) or options.keys() - allowed:
         raise ValueError('Unsupported option in Stu S7Plus specification')
+    for flag in ('compile', 'allow_dirty', 'reuse_existing_obj'):
+        if flag in options and type(options[flag]) is not bool:
+            raise ValueError(f'Stu S7Plus {flag} must be boolean')
+    for key in ('cpu', 'var_prefix'):
+        if key in options and not (key == 'var_prefix' and options[key] == '') and not valid_s7plus_text(options[key], 32767):
+            raise ValueError(f'Stu S7Plus {key} must be text')
+    aliases = options.get('root_aliases', {})
+    if (not isinstance(aliases, dict) or any(not valid_s7plus_text(x, 32767)
+            for pair in aliases.items() for x in pair)
+            or len({key.casefold() for key in aliases}) != len(aliases)
+            or len({v.casefold() for v in aliases.values()}) != len(aliases)):
+        raise ValueError('Stu S7Plus root_aliases must be unambiguous')
     normalized = {**defaults, **options}
-    device = normalized['device']
-    if not valid_s7plus_text(device, 256):
+    if normalized.get('device') == '':
+        normalized.pop('device')
+    if 'device' in normalized and not valid_s7plus_text(normalized['device'], 32767):
         raise ValueError('Stu S7Plus device must be non-empty text')
     for key, default in defaults.items():
         if type(default) is bool and type(normalized[key]) is not bool:
@@ -574,8 +648,8 @@ def validate_device_s7plus_options(options, *, importing):
                 raise ValueError(f'Stu S7Plus {key} must be a text path')
             path = absolute_path(options[key], f'Stu S7Plus {key}')
             suffix = path.suffix.casefold()
-            if key == 'project_file' and not re.fullmatch(r'\.ap[0-9]+', suffix):
-                raise ValueError('Stu S7Plus project_file must be an .apNN file; restore TIA archives first')
+            if key == 'project_file' and not re.fullmatch(r'\.(?:ap|als|ams|zap)\d+(?:_\d+)?', suffix):
+                raise ValueError('Stu S7Plus project_file must identify a TIA project, archive or local session')
             if key != 'project_file' and suffix != '.aglink':
                 raise ValueError(f'Stu S7Plus {key} must use the .aglink extension')
             normalized[key] = str(path)
@@ -604,7 +678,7 @@ def validate_device_s7plus_options(options, *, importing):
         raise ValueError('Stu S7Plus sources require import_all, path_prefixes or tags')
     if 'path_prefixes' in options:
         prefixes = options['path_prefixes']
-        if (not isinstance(prefixes, list) or not 1 <= len(prefixes) <= MAX_S7PLUS_SELECTION
+        if (not isinstance(prefixes, list) or not prefixes
                 or any(not valid_s7plus_text(prefix, 32767) for prefix in prefixes)):
             raise ValueError('Stu S7Plus path_prefixes must be a non-empty list of valid strings')
         canonical = {prefix.rstrip('.') for prefix in prefixes}
@@ -612,14 +686,17 @@ def validate_device_s7plus_options(options, *, importing):
             raise ValueError('Stu S7Plus path_prefixes must be non-empty and unique after terminal dots')
     if 'tags' in options:
         rows = options['tags']
-        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_S7PLUS_SELECTION:
-            raise ValueError('Stu S7Plus tags must be a non-empty list within the catalog limit')
-        tags, variable_names = set(), set()
+        if not isinstance(rows, list):
+            raise ValueError('Stu S7Plus tags must be a list')
+        if not rows:
+            # An explicit empty selection must never expand to an import of all tags.
+            normalized['import_all'] = False
+        tags = set()
         for row in rows:
             if not isinstance(row, dict) or row.keys() - {'tag', 'var_name', 'rw_dir'}:
                 raise ValueError('Each Stu S7Plus tag must be an object with tag and optional var_name and rw_dir')
-            if 'rw_dir' in row and (type(row['rw_dir']) is not int or row['rw_dir'] not in (0, 2)):
-                raise ValueError('Stu S7Plus rw_dir must be 0 (read) or 2 (read/write)')
+            if 'rw_dir' in row and (type(row['rw_dir']) is not int or row['rw_dir'] not in (0, 1, 2)):
+                raise ValueError('Stu S7Plus rw_dir must be 0 (read), 1 (write) or 2 (read/write)')
             tag = row.get('tag')
             if not valid_s7plus_text(tag, 32767) or tag in tags:
                 raise ValueError('Each Stu S7Plus tag must be non-empty text and unique')
@@ -628,18 +705,17 @@ def validate_device_s7plus_options(options, *, importing):
                 name = row['var_name']
                 if not normalized['bind_variables']:
                     raise ValueError('Stu S7Plus var_name requires bind_variables')
-                if not valid_s7plus_text(name, 256) or name.casefold() in variable_names:
-                    raise ValueError('Each Stu S7Plus var_name must be non-empty text and unique ignoring case')
-                variable_names.add(name.casefold())
+                if not valid_s7plus_text(name, 256) or name.startswith('$'):
+                    raise ValueError('Each Stu S7Plus var_name must be a user variable name')
     if importing:
         batch_size = normalized['batch_size']
-        if type(batch_size) is not int or not 1 <= batch_size <= 4500:
-            raise ValueError('Stu S7Plus batch_size must be an integer from 1 to 4500')
+        if type(batch_size) is not int or not 1 <= batch_size <= 0x7fffffff:
+            raise ValueError('Stu S7Plus batch_size must be a positive Int32')
     return normalized
 
 
 def valid_serial_path(path):
-    return isinstance(path, list) and len(path) == 1 and valid_page_name(path[0])
+    return isinstance(path, list) and bool(path) and all(valid_text(s) and s.strip() for s in path)
 
 
 def recipe_consumer_records(consumers):
@@ -742,7 +818,9 @@ def data_specification(path, operation):
         return options
     editing = operation == DATA_EDIT_COMMAND
     fields = DATA_IDENTITY_FIELDS | {'before', 'after'} if editing else DATA_IDENTITY_FIELDS
-    if (options.keys() != fields or not valid_page_name(options['name'])
+    flags = {'save', 'allow_dirty'} if editing else set()
+    if (options.keys() - flags != fields or any(type(options[k]) is not bool for k in options.keys() & flags)
+            or not valid_page_name(options['name'])
             or not signed_int32(options['native_id']) or not signed_int32(options['native_type'])):
         raise ValueError('Use the data catalog’s exact variable name, native ID and native type')
     if editing:
@@ -946,10 +1024,13 @@ def device_freetag_import_specification(path):
         'auto_create_variables', 'bind_variables', 'preserve_existing_bindings',
         'skip_existing_channels', 'save', 'compile', 'allow_dirty',
     }
-    if not isinstance(options, dict) or options.keys() - allowed:
-        raise ValueError('Unsupported option in Stu device-freetag-import specification')
-    if not valid_page_name(options.get('device')) or not valid_page_name(options.get('xml_path')):
-        raise ValueError('Stu device-freetag-import requires device and xml_path')
+    if not isinstance(options, dict):
+        raise ValueError('Expected an object for Stu device-freetag-import')
+    options = {key: value for key, value in options.items() if key in allowed}
+    if options.get('device') == '':
+        options.pop('device')
+    if ('device' in options and not valid_page_name(options['device'])) or not valid_page_name(options.get('xml_path')):
+        raise ValueError('Stu device-freetag-import requires xml_path and a valid device if supplied')
     if not Path(options['xml_path']).is_absolute():
         raise ValueError('Stu device-freetag-import xml_path must be an absolute path')
     for flag in ('import_all', 'auto_create_variables', 'bind_variables', 'preserve_existing_bindings',
@@ -962,14 +1043,16 @@ def device_freetag_import_specification(path):
         tags = options['tags']
         if not isinstance(tags, list):
             raise ValueError('Stu device-freetag-import tags must be a list')
-        for row in tags:
+        for index, row in enumerate(tags):
             if isinstance(row, str):
                 if not valid_page_name(row):
                     raise ValueError('Each string tag entry must be non-empty text')
             elif isinstance(row, dict):
-                if (row.keys() - {'tag', 'var_name', 'native_type', 'comment', 'unit'}
-                        or not valid_page_name(row.get('tag'))):
+                if not valid_page_name(row.get('tag')):
                     raise ValueError('Each tag object requires tag and optional var_name/native_type/comment/unit')
+                tags[index] = {k: v for k, v in row.items() if k in ('tag', 'var_name', 'native_type', 'comment', 'unit')}
+                if isinstance(row.get('var_name'), str) and row['var_name'].startswith('$'):
+                    raise ValueError('Cannot bind a FreeTag channel to a system variable')
                 if 'native_type' in row and (type(row['native_type']) is not int or row['native_type'] not in (1, 2, 3)):
                     raise ValueError('Tag native_type must be 1, 2 or 3')
                 for tfield in ('var_name', 'comment', 'unit'):
@@ -1185,9 +1268,11 @@ def reference_receipt_matches(receipt, operation, expected=None):
             return True
         name = expected['page' if page else 'name']
         return before['target_linker'] == name or before['target_linker'].endswith('.' + name)
-    expected_incoming = [] if before['status'] == 0 else [
-        {'source': before['first_reference_linker'], 'target': before['target_linker']}]
-    if incoming != expected_incoming or receipt.get('complete_registered_graph_preserved') is not True:
+    sources = {edge['source'] for edge in incoming}
+    if (bool(before['status']) != bool(incoming)
+            or sources and before['first_reference_linker'] not in sources
+            or any(edge['target'] != before['target_linker'] for edge in incoming)
+            or receipt.get('complete_registered_graph_preserved') is not True):
         return False
     old_name, new_name = receipt.get('old_name'), receipt.get('new_name')
     current, old = receipt.get('after_reference'), receipt.get('old_reference_after')
@@ -1198,21 +1283,34 @@ def reference_receipt_matches(receipt, operation, expected=None):
             or old != {'target_linker': before['target_linker'], 'status': 0, 'first_reference_linker': ''}
             or (current['status'], current['first_reference_linker']) != (before['status'], before['first_reference_linker'])):
         return False
-    consumer = receipt.get('strategy_consumer')
-    if before['status'] == 1:
+    single = receipt.get('strategy_consumer')
+    batch = 'strategy_consumers' in receipt
+    consumers = receipt.get('strategy_consumers', [] if single is None else [single])
+    if (not isinstance(consumers, list) or bool(sources) != bool(consumers)
+            or batch and single is not None or before['status'] == 2 and len(consumers) < 2):
+        return False
+    rows, covered = {}, set()
+    for consumer in consumers:
         if (not isinstance(consumer, dict) or not nonnegative_int32(consumer.get('block_id'))
                 or not valid_page_name(consumer.get('block_name')) or not nonnegative_int32(consumer.get('row_index'))):
             return False
-        hashes = (consumer.get('source_before_sha256_utf16le'), consumer.get('source_after_sha256_utf16le'))
-        if hashes[0] == hashes[1] or not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) for value in hashes):
+        source = consumer.get('source_linker', None if batch else before['first_reference_linker'])
+        if not valid_page_name(source) or source not in sources:
             return False
-        if expected is not None:
-            selected = expected.get('expected_consumer')
-            if not selected or (any(consumer[key] != selected[key] for key in ('block_id', 'block_name', 'row_index'))
-                                or hashes[0] != selected['source_sha256_utf16le']):
-                return False
-    elif before['status'] != 0 or consumer is not None:
+        covered.add(source)
+        hashes = (consumer.get('source_before_sha256_utf16le'), consumer.get('source_after_sha256_utf16le'))
+        identity = consumer['block_id'], consumer['block_name'], consumer['row_index']
+        if identity in rows or hashes[0] == hashes[1] or not all(sha256_text(value) for value in hashes):
+            return False
+        rows[identity] = hashes[0]
+    if covered != sources:
         return False
+    if expected is not None:
+        selectors = expected.get('expected_consumers', [expected['expected_consumer']] if 'expected_consumer' in expected else [])
+        if len(rows) != len(selectors) or rows != {
+                (item['block_id'], item['block_name'], item['row_index']): item['source_sha256_utf16le']
+                for item in selectors}:
+            return False
     return expected is None or (
         before == expected['expected_reference'] and (old_name, new_name) == (expected['page' if page else 'name'], expected['after'])
     )
@@ -1292,46 +1390,86 @@ def same_consumer_identities(before, after):
                 {k: v for k, v in new.items() if k != digest} for old, new in zip(before, after)))
 
 
-def serial_record_matches(record):
+def serial_record_matches(record, choices=None):
     if (not isinstance(record, dict) or not valid_serial_path(record.get('path'))
-            or record.get('name') != record['path'][0] or record.get('driver_key') not in SERIAL_PARENT_DRIVER_KEYS
-            or record.get('native_class') != 'CDevHalComm' or not nonnegative_int32(record.get('native_id'))
-            or record.get('stop_bits') != '1' or record.get('parity') != 'none'):
+            or record.get('name') != record['path'][-1] or not nonnegative_int32(record.get('native_id'))
+            or not nonnegative_int32(record.get('child_driver_count'))):
         return False
-    fields = {'port_number': 1, 'data_bits': 8, 'child_driver_count': 0}
-    baud, codes = record.get('baud_rate'), record.get('native_codes')
-    return (all(type(record.get(key)) is int and record[key] == value for key, value in fields.items())
-            and type(baud) is int and baud in (9600, 19200) and isinstance(codes, dict)
-            and codes == {'port_number': 1, 'baud_rate': 6 if baud == 9600 else 8,
-                          'data_bits': 1, 'stop_bits': 0, 'parity': 0}
-            and all(type(item) is int for item in codes.values()))
+    native = record.get('native_class')
+    if not isinstance(native, str) or not any(token in native.casefold() for token in ('comm', 'serial')):
+        return False
+    codes = record.get('native_codes')
+    unresolved = record.get('unresolved_fields', [])
+    if (not isinstance(codes, dict) or not isinstance(unresolved, list)
+            or not all(isinstance(k, str) and k in SERIAL_FIELDS for k in unresolved)
+            or not nonnegative_int32(record.get('binding_count', 0))):
+        return False
+    for field in SERIAL_FIELDS:
+        code = codes.get(field)
+        if field not in record or type(code) is not int or not signed_int32(code):
+            return False
+        value = record[field]
+        if (field in unresolved) != (value is None):
+            return False
+        if value is not None and not serial_value(field, value):
+            return False
+        if choices is not None:
+            if not isinstance(choices, dict):
+                return False
+            if field == 'port_number':
+                if value != (code if code > 0 else None):
+                    return False
+            else:
+                mapping = choices.get(field)
+                if not isinstance(mapping, dict):
+                    return False
+                label = mapping.get(str(code))
+                if type(label) is not type(value) or label != value or (value is None and str(code) in mapping):
+                    return False
+    return True
 
 
 def serial_receipt_matches(receipt, operation, expected=None):
+    if (not isinstance(receipt, dict) or receipt.get('ok', True) is not True
+            or receipt.get('op', operation) != operation or receipt.get('automatic_retry', False) is not False
+            or receipt.get('operation_phase', 'complete') != 'complete'
+            or ('serial_options' in receipt and not isinstance(receipt['serial_options'], dict))):
+        return False
     record = receipt.get('record')
     calls = receipt.get('explicit_driver_runtime_calls')
-    if (not serial_record_matches(record) or type(calls) is not int or calls != 0
+    choices = receipt.get('serial_options')
+    if (not serial_record_matches(record, choices) or type(calls) is not int or calls != 0
             or receipt.get('native_result_may_be_partial') is not False
-            or expected is not None and record['path'] != expected['path']):
+            or expected is not None and (
+                not isinstance(expected, dict) or not valid_serial_path(expected.get('path')) or
+                ('native_id' in expected and (not nonnegative_int32(expected['native_id'])
+                                              or expected['native_id'] != record['native_id'])) or
+                [s.casefold() for s in record['path']] != [s.casefold() for s in expected['path']])):
         return False
     if operation == SERIAL_READ_COMMAND:
         return (receipt.get('status') == 'serial_config_read' and receipt.get('read_only') is True
                 and receipt.get('write_attempted') is False)
     before = receipt.get('previous_record')
-    if not serial_record_matches(before) or before['baud_rate'] == record['baud_rate']:
+    field = receipt.get('modified_field')
+    if (operation != SERIAL_EDIT_COMMAND or not serial_record_matches(before, choices)
+            or not isinstance(field, str) or field not in SERIAL_FIELDS
+            or before[field] is None or record[field] is None or before[field] == record[field]
+            or before['native_codes'][field] == record['native_codes'][field]):
         return False
     check = receipt.get('original_check')
     if (not isinstance(check, dict) or check.get('ok') is not True or check.get('native_compile_executed') is not True
             or check.get('native_compile_verified') is not True or check.get('compile_result') != 0
             or check.get('compile_valid') != 1 or check.get('errors') != 0 or not nonnegative_int32(check.get('warnings'))):
         return False
-    codes = dict(before['native_codes'], baud_rate=record['native_codes']['baud_rate'])
-    return (record == dict(before, baud_rate=record['baud_rate'], native_codes=codes)
-            and receipt.get('status') == 'serial_config_saved' and receipt.get('modified_field') == 'baud_rate'
+    codes = {**before['native_codes'], field: record['native_codes'][field]}
+    return (record == {**before, field: record[field], 'native_codes': codes}
+            and receipt.get('status') == 'serial_config_saved'
+            and receipt.get('project_dirty', False) is False and receipt.get('device_document_dirty', False) is False
             and receipt.get('read_only') is False and all(receipt.get(flag) is True for flag in (
                 'write_attempted','device_document_saved','project_saved'))
-            and (expected is None or (record['native_id'],before['baud_rate'],record['baud_rate']) == (
-                expected['native_id'],expected['before'],expected['after'])))
+            and (expected is None or ('native_id' in expected and expected.get('field') == field
+                 and serial_value(field, expected.get('before')) and serial_value(field, expected.get('after'))
+                 and (before[field], record[field]) == (expected['before'], expected['after']))))
 
 
 def recipe_reference_matches(receipt, operation, expected=None):
@@ -1466,7 +1604,8 @@ def data_receipt_matches(receipt, operation, expected):
     if operation == DATA_READ_COMMAND:
         return True
     changed = {key for key, value in expected['after'].items() if value != expected['before'][key]}
-    return (modified_data_fields(receipt) == changed
+    expected_status = ('applied_and_saved' if expected.get('save', True) else 'applied_unsaved') if changed else 'no_changes'
+    return (receipt.get('status') == expected_status and modified_data_fields(receipt) == changed
             and all(record[key] == value for key, value in expected['after'].items()))
 
 
@@ -1866,7 +2005,7 @@ class Connection:
         mismatches = [key for key, value in expected.items()
                       if type(result.get(key)) is not type(value) or result.get(key) != value]
         requested = request['op'] if request is not None else None
-        if requested in DEVICE_S7PLUS_COMMANDS and result.get('device') != request['options']['device']:
+        if requested in DEVICE_S7PLUS_COMMANDS and not _s7plus_target_matches(request['options'].get('device'), result):
             mismatches.append('device')
         if requested in DEVICE_S7PLUS_COMMANDS and result.get('status') in (
                 'planned', 'imported_and_saved', 'imported_unsaved'):
@@ -1974,6 +2113,34 @@ def bind(connection):
     return layout, edit_batch_client
 
 
+def select_tag_device(catalog, operation):
+    """Choose one compatible device from a verified, complete read-only catalog."""
+    rows = catalog.get('devices')
+    if (catalog.get('ok') is not True or catalog.get('op') != DEVICE_CATALOG_COMMAND
+            or catalog.get('read_only') is not True or catalog.get('write_attempted')
+            or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+            or len(rows) != catalog.get('device_count')
+            or len(rows) != catalog.get('total_device_count', len(rows))):
+        raise ValueError('Cannot resolve the target without a complete Stu device catalog')
+    names = []
+    for row in rows:
+        if not row.get('is_tag_device'):
+            continue
+        path = row.get('ui_module') or row.get('ui_path') or ''
+        module = str(path).replace('\\', '/').rsplit('/', 1)[-1].casefold()
+        if operation == DEVICE_FREETAG_IMPORT_COMMAND:
+            matches = 'freetag' in re.sub(r'[\s_.-]', '', module)
+        else:
+            # Match the Pro selector on the leaf only, excluding backups such as .ui.bak.
+            matches = re.search(r's7[ _.-]*(?:plus|\+).*\.ui\Z', module) is not None
+        if matches:
+            names.append(row.get('name'))
+    if (len(names) != 1 or not valid_page_name(names[0])
+            or sum(row.get('name') == names[0] for row in rows) != 1):
+        raise ValueError('Specify the target Stu device when no unique compatible device is available')
+    return names[0]
+
+
 def execute(args, connection, layout, queue):
     reading_result = args.command in ('request-result', lifecycle.READ_REOPEN)
     project = args.project.expanduser().resolve(strict=not reading_result)
@@ -1997,6 +2164,11 @@ def execute(args, connection, layout, queue):
         else:
             request = connection.request(args.command, project, getattr(args, 'page_id', None),
                                          getattr(args, 'page', None), getattr(args, 'spec', None))
+            if request['op'] in (*DEVICE_S7PLUS_COMMANDS, DEVICE_FREETAG_IMPORT_COMMAND) and not request['options'].get('device'):
+                query = connection.request(DEVICE_CATALOG_COMMAND, project)
+                raw = queue.submit(query, 'stu-select-' + uuid.uuid4().hex, args.timeout)
+                catalog = connection.verify_receipt(raw, project, query)
+                request['options']['device'] = select_tag_device(catalog, request['op'])
             request_id = args.id or 'stu-' + args.command + '-' + uuid.uuid4().hex
             result = connection.verify_receipt(queue.submit(request, request_id, args.timeout), project, request)
     except (client.SubmissionError, client.QueueTimeout) as error:
@@ -2108,10 +2280,11 @@ def exit_status(result):
             verified = (fields == set() and receipt.get('read_only') is True and receipt.get('write_attempted') is False
                         and all(receipt.get(flag) is False for flag in saves))
         else:
-            verified = (bool(fields) and receipt.get('status') == 'applied_and_saved'
+            saved = receipt.get('status') == 'applied_and_saved'
+            verified = (bool(fields) and (saved or receipt.get('status') == 'applied_unsaved')
                         and receipt.get('read_only') is False and receipt.get('write_attempted') is True
                         and receipt.get('unselected_native_records_verified') is True
-                        and all(receipt.get(flag) is True for flag in saves))
+                        and all(receipt.get(flag) is saved for flag in saves))
         return 0 if (verified and data_record_matches(receipt.get('record'))
                      and receipt.get('native_result_may_be_partial') is not True) else 2
     if receipt.get('op') == RECIPE_CATALOG_COMMAND:
@@ -2195,6 +2368,13 @@ def exit_status(result):
         return 0 if verified else 2
     if receipt.get('op') == DEVICE_S7PLUS_IMPORT_COMMAND:
         status = receipt.get('status')
+        if status == 'no_changes':
+            verified = (receipt.get('read_only') is True and receipt.get('write_attempted') is False
+                        and receipt.get('tree_published') is False and receipt.get('saved') is False
+                        and receipt.get('native_result_may_be_partial') is False and receipt.get('channels') == []
+                        and receipt.get('channels_after_count') == receipt.get('channels_before_count')
+                        and s7plus_plan_counts_match(receipt))
+            return 0 if verified else 2
         verified = (status in ('imported_and_saved', 'imported_unsaved')
                     and receipt.get('read_only') is False and receipt.get('write_attempted') is True
                     and receipt.get('tree_published') is True and receipt.get('bindings_verified') is True

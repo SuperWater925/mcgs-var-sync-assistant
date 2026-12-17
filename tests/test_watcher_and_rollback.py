@@ -246,10 +246,21 @@ class RollbackTests(unittest.TestCase):
         self.project.write_bytes(b"before")
         self.bak.write_bytes(b"before-bak")
 
+    def test_snapshot_folder_can_move_with_sidecar(self):
+        snapshot = create_backup(self.project, self.snapshots)
+        moved = self.snapshots.rename(self.root / "Moved.档案")
+        self.project.write_bytes(b"changed")
+        self.bak.write_bytes(b"edited backup")
+        restore_backup(moved / snapshot["backup_id"] / "manifest.json", expected_source=self.project)
+        self.assertEqual(self.project.read_bytes(), b"before")
+        self.assertEqual(self.bak.read_bytes(), b"before-bak")
+
     def test_copy_hashes_manifest_and_restore_project_last(self):
         backup = create_backup(self.project, self.snapshots)
         manifest = Path(backup["manifest_path"])
-        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")), backup)
+        from engine.core.rollback import read_manifest
+        self.assertEqual(read_manifest(manifest), backup)
+        self.assertFalse(Path(json.loads(manifest.read_bytes())["backup_path"]).is_absolute())
         self.assertEqual(backup["source_sha256"], hashlib.sha256(b"before").hexdigest())
         self.assertEqual(backup["bak_sha256"], hashlib.sha256(b"before-bak").hexdigest())
         self.project.write_bytes(b"after")

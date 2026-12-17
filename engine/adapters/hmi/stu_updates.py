@@ -26,8 +26,9 @@ def _s7_direction(archive, item, symbols):
         if item.action == Action.UPDATE_ACCESS and tag.access == "RW":
             _require(tag.external_writable is True and tag.external_visible is True
                      and tag.external_accessible is True, "未证实 PLC 许可，不得放宽写入")
-    _require(available in (0, 2) and (tag.access == "RO" or available == 2), "S7Plus 方向与同源证据不符")
-    return 0 if tag.access == "RO" else 2
+    requested = {"RO": 0, "WO": 1, "RW": 2}[tag.access]
+    _require(available == 2 or available == requested, "S7Plus 方向与同源证据不符")
+    return requested
 
 
 def _freetag_leaves(archive, xml):
@@ -72,16 +73,24 @@ def project_updates(archive, items, xml, symbols):
         path, ident = old.hmi_channel_path, old.hmi_var_id
         obj, ch = archive.ids[ident], archive.by_path[path]
         snap = archive.channel(ch)
-        _require(item.action in UPDATES and obj.id not in objects and path not in channels
+        _require(item.action in UPDATES and path not in channels
+                 and (obj.id not in objects or item.action == Action.UPDATE_METADATA
+                      and checked_comment(tag.comment) == objects[obj.id].comment.value)
                  and ident not in archive.protected_ids and not archive.variable(obj).is_system
-                 and archive.bound[ident] == [path] and snap.hmi_var_id == ident
+                 and path in archive.bound[ident] and snap.hmi_var_id == ident
+                 and (tag.mcgs_kind == old.mcgs_kind or archive.bound[ident] == [path])
                  and snap.hmi_var_name == old.hmi_var_name == item.hmi_var_name
                  and snap.mcgs_kind == old.mcgs_kind and snap.canonical_type == old.canonical_type
                  and normalize_comment(snap.comment) == normalize_comment(old.comment) and tag.mcgs_kind in (1, 2, 3)
-                 and tag.access in ("RO", "RW") and (tag.external_writable is not False or tag.access == "RO"),
+                 and tag.access in ("RO", "WO", "RW") and (tag.external_writable is not False or tag.access == "RO"),
                  "更新的通道或变量原始身份、权限、类型与前像不符")
-        direction = (_s7_direction(archive, item, symbols) if s7 else
-                     _freetag_direction(archive, item, leaves, access))
+        if item.action == Action.UPDATE_METADATA:
+            _require(tag.mcgs_kind == old.mcgs_kind and tag.access == old.access
+                     and tag.canonical_type == old.canonical_type, "注释更新不能改变类型或权限")
+            direction = ch.rw_dir
+        else:
+            direction = (_s7_direction(archive, item, symbols) if s7 else
+                         _freetag_direction(archive, item, leaves, access))
         value = checked_comment(tag.comment)
         comment = obj.comment if value == obj.comment.value else archive.ft.obj_arch.new_string(value)
         objects[ident] = replace(obj, prefix=[tag.mcgs_kind, *obj.prefix[1:]], comment=comment)

@@ -26,6 +26,75 @@ namespace McgsInternalBridge {
                 }
             }
 
+            private static bool ValidStuName(string name) {
+                if (String.IsNullOrWhiteSpace(name) || name.Length > 256 || name[0] == '$') return false;
+                for (int i = 0; i < name.Length; i++) {
+                    if (Char.IsControl(name[i])) return false;
+                    if (Char.IsSurrogate(name[i])) {
+                        if (!Char.IsSurrogatePair(name, i)) return false;
+                        i++;
+                    }
+                }
+                return true;
+            }
+
+            private static void MergeVariableSpec(Dictionary<string, object> prior, Dictionary<string, object> spec) {
+                Require(StuNativeProfile.Number(prior["native_type"]) == StuNativeProfile.Number(spec["native_type"]),
+                    "A shared Stu variable cannot have different types.");
+                foreach (string key in new[] { "comment", "unit" }) {
+                    object oldValue, newValue;
+                    if (!spec.TryGetValue(key, out newValue) || newValue == null) continue;
+                    Require(!prior.TryGetValue(key, out oldValue) || oldValue == null || Object.Equals(oldValue, newValue),
+                        "A shared Stu variable has conflicting " + key + " values.");
+                    prior[key] = newValue;
+                }
+            }
+
+            private static List<Dictionary<string, object>> ReadVariableSpecs(Dictionary<string, object> options) {
+                // The CLI sends items. Legacy embedded callers send variables.
+                bool items = options.ContainsKey("items");
+                Require(items != options.ContainsKey("variables"), "Specify one Stu variable array (items or variables).");
+                var rawList = options[items ? "items" : "variables"] as IList;
+                Require(rawList != null, "Stu variable specifications must be an array.");
+                var requests = new List<Dictionary<string, object>>();
+                var seenNames = new Dictionary<string, Dictionary<string, object>>(StuNameComparer.Instance);
+                foreach (object item in rawList) {
+                    var spec = new Dictionary<string, object>(StuNativeProfile.Map(item));
+                    string name = NativeEngineeringDeliveryLayout.Value(spec, "name");
+                    Require(ValidStuName(name), "Invalid Stu user variable name: " + name);
+                    Require(spec.ContainsKey("native_type"), "Variable spec missing native_type: " + name);
+                    int nativeType = StuNativeProfile.Number(spec["native_type"]);
+                    Require(nativeType == 1 || nativeType == 2 || nativeType == 3,
+                        "Stu data-create-batch supports scalar native_type 1 (Bool), 2 (Numeric) or 3 (String): " + name);
+                    if (spec.ContainsKey("comment") && spec["comment"] != null) {
+                        string c = spec["comment"] as string;
+                        Require(c != null && c.Length <= 32768 && c.IndexOf('\0') < 0, "Invalid comment for variable: " + name);
+                    }
+                    if (spec.ContainsKey("unit") && spec["unit"] != null) {
+                        string u = spec["unit"] as string;
+                        Require(u != null && u.Length <= 32768 && u.IndexOf('\0') < 0, "Invalid unit for variable: " + name);
+                    }
+                    Dictionary<string, object> prior;
+                    if (seenNames.TryGetValue(name, out prior)) MergeVariableSpec(prior, spec);
+                    else {
+                        seenNames.Add(name, spec);
+                        requests.Add(spec);
+                    }
+                }
+                return requests;
+            }
+
+            private static string DataCreateStatus(bool items, bool mutated, bool saved) {
+                if (!mutated) return items ? "already_exists" : "all_reused";
+                return saved ? "created_and_saved" : "created_unsaved";
+            }
+
+            private static List<object> CreateDataReceipt(Dictionary<string, object> result) {
+                var records = new List<object>();
+                result["items"] = result["records"] = records;
+                return records;
+            }
+
             internal void ApplyDataCreateBatch(object rawOptions, Dictionary<string, object> result) {
                 result["write_attempted"] = false;
                 result["native_result_may_be_partial"] = false;
@@ -33,45 +102,21 @@ namespace McgsInternalBridge {
                 result["project_saved"] = false;
                 result["automatic_retry"] = false;
                 result["operation_phase"] = "validate_preimage";
-                var createdItems = new List<object>();
-                result["records"] = createdItems;
+                var createdItems = CreateDataReceipt(result);
                 try {
                     VerifyFeature(Abi, DataCreateBatchAction);
                     var options = StuNativeProfile.Map(rawOptions);
-                    foreach (string key in options.Keys)
-                        Require(key == "variables" || key == "save" || key == "allow_dirty",
-                            "Stu data-create-batch accepts variables, save and allow_dirty.");
-                    Require(options.ContainsKey("variables"), "Stu data-create-batch requires a variables array.");
-                    var rawList = options["variables"] as IEnumerable;
-                    Require(rawList != null && !(options["variables"] is string), "Stu variables option must be an array.");
-
                     bool save = ReadBoolOption(options, "save", true);
                     bool allowDirty = ReadBoolOption(options, "allow_dirty", false);
 
-                    var requests = new List<Dictionary<string, object>>();
-                    var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (object item in rawList) {
-                        var spec = StuNativeProfile.Map(item);
-                        string name = NativeEngineeringDeliveryLayout.Value(spec, "name");
-                        Require(!String.IsNullOrWhiteSpace(name) && name.Length <= 256 &&
-                            name.IndexOfAny(new[] { '\0', '\r', '\n' }) < 0,
-                            "Invalid Stu variable name: " + name);
-                        Require(seenNames.Add(name), "Duplicate Stu variable name in batch: " + name);
-                        Require(spec.ContainsKey("native_type"), "Variable spec missing native_type: " + name);
-                        int nativeType = StuNativeProfile.Number(spec["native_type"]);
-                        Require(nativeType == 1 || nativeType == 2 || nativeType == 3,
-                            "Stu data-create-batch supports scalar native_type 1 (Bool), 2 (Numeric) or 3 (String): " + name);
-                        if (spec.ContainsKey("comment") && spec["comment"] != null) {
-                            string c = spec["comment"] as string;
-                            Require(c != null && c.Length <= 32768 && c.IndexOf('\0') < 0, "Invalid comment for variable: " + name);
-                        }
-                        if (spec.ContainsKey("unit") && spec["unit"] != null) {
-                            string u = spec["unit"] as string;
-                            Require(u != null && u.Length <= 32768 && u.IndexOf('\0') < 0, "Invalid unit for variable: " + name);
-                        }
-                        requests.Add(spec);
+                    var requests = ReadVariableSpecs(options);
+                    if (requests.Count == 0) {
+                        result["created_count"] = result["reused_count"] = 0;
+                        result["total_data_count"] = ReadVariablePointers(DataManager()).Count;
+                        result["operation_phase"] = "complete";
+                        result["status"] = DataCreateStatus(options.ContainsKey("items"), false, false);
+                        return;
                     }
-                    Require(requests.Count > 0, "Stu data-create-batch requires at least one variable specification.");
 
                     IntPtr manager = DataManager();
                     IntPtr service = IntPtr.Add(manager, Abi.Offset("data_manager_service"));
@@ -89,7 +134,8 @@ namespace McgsInternalBridge {
                             "The current Stu project or real-time database has unsaved changes.");
                     }
 
-                    var existingMap = BuildVariableLookup(manager);
+                    var slots = ReadStatusSlots();
+                    var existingMap = BuildVariableLookup(manager, slots);
                     var creator = Abi.Bind<CreateNativeVariable>("data_create_variable");
                     var setComment = Abi.Bind<SetVariableText>("set_data_comment");
                     var setUnit = Abi.Bind<SetVariableText>("set_data_unit");
@@ -99,7 +145,9 @@ namespace McgsInternalBridge {
                         string name = NativeEngineeringDeliveryLayout.Value(spec, "name");
                         int nativeType = StuNativeProfile.Number(spec["native_type"]);
                         VariableRecord existing;
+                        Require(!slots.Protects(name), "Cannot create or edit a device status variable.");
                         if (existingMap.TryGetValue(name, out existing)) {
+                            Require(!existing.IsSystem && !existing.Ambiguous, "Protected or ambiguous Stu variable: " + name);
                             Require(existing.Kind == nativeType,
                                 "Existing Stu variable '" + existing.Name + "' has native_type " + existing.Kind +
                                 " which conflicts with requested native_type " + nativeType + ".");
@@ -136,20 +184,22 @@ namespace McgsInternalBridge {
                     }
 
                     result["operation_phase"] = "complete";
-                    result["status"] = anyMutated
-                        ? (save ? "created_and_saved" : "created_unsaved")
-                        : "all_reused";
+                    result["status"] = DataCreateStatus(options.ContainsKey("items"), anyMutated,
+                        Object.Equals(result["project_saved"], true));
                 } catch (InvalidOperationException error) {
                     FailPageWrite(result, error);
                 }
             }
 
-            private Dictionary<string, VariableRecord> BuildVariableLookup(IntPtr manager) {
+            private Dictionary<string, VariableRecord> BuildVariableLookup(IntPtr manager, StatusSlots slots = null) {
                 var pointers = ReadVariablePointers(manager);
-                var map = new Dictionary<string, VariableRecord>(pointers.Count, StringComparer.OrdinalIgnoreCase);
+                var map = new Dictionary<string, VariableRecord>(pointers.Count, StuNameComparer.Instance);
                 for (int i = 0; i < pointers.Count; i++) {
                     var rec = ReadVariableRecord(pointers[i], i);
-                    if (!map.ContainsKey(rec.Name)) map.Add(rec.Name, rec);
+                    rec.IsSystem = slots != null && slots.Protects(rec.Name, rec.Id);
+                    VariableRecord previous;
+                    if (!map.TryGetValue(rec.Name, out previous)) map.Add(rec.Name, rec);
+                    else previous.Ambiguous = true;
                 }
                 return map;
             }
@@ -166,9 +216,11 @@ namespace McgsInternalBridge {
                 string comment,
                 string unit,
                 bool preferVectorTail = false) {
+                Require(ValidStuName(name), "Invalid Stu user variable name: " + name);
                 VariableRecord rec;
                 bool created = false;
                 if (cache.TryGetValue(name, out rec)) {
+                    Require(!rec.IsSystem && !rec.Ambiguous, "Protected or ambiguous Stu variable: " + name);
                     Require(rec.Kind == nativeType,
                         "Existing Stu variable '" + rec.Name + "' has native_type " + rec.Kind +
                         " which conflicts with requested native_type " + nativeType + ".");
@@ -188,7 +240,7 @@ namespace McgsInternalBridge {
                     }
                     Require(idx >= 0, "Newly created Stu variable was not found in the variable vector: " + name);
                     rec = ReadVariableRecord(objPtr, idx);
-                    Require(String.Equals(rec.Name, name, StringComparison.OrdinalIgnoreCase) && rec.Kind == nativeType,
+                    Require(StuNameComparer.Instance.Equals(rec.Name, name) && rec.Kind == nativeType,
                         "Newly created Stu variable readback mismatch for: " + name);
                     cache[rec.Name] = rec;
                     created = true;
@@ -201,6 +253,7 @@ namespace McgsInternalBridge {
                     try { setComment(service, rec.Index, text); }
                     finally { Marshal.FreeHGlobal(text); }
                     rec = ReadVariableRecord(rec.Object, rec.Index);
+                    Require(rec.Comment == comment, "Stu variable comment did not read back: " + name);
                     cache[rec.Name] = rec;
                     commentUpdated = true;
                 }
@@ -209,6 +262,7 @@ namespace McgsInternalBridge {
                     try { setUnit(service, rec.Index, text); }
                     finally { Marshal.FreeHGlobal(text); }
                     rec = ReadVariableRecord(rec.Object, rec.Index);
+                    Require(rec.Unit == unit, "Stu variable unit did not read back: " + name);
                     cache[rec.Name] = rec;
                     unitUpdated = true;
                 }

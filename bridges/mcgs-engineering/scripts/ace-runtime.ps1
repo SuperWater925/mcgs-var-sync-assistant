@@ -4,12 +4,13 @@ function Get-McgsAceProviders {
  $items=[Collections.Generic.List[string]]::new()
  $reader=[Data.OleDb.OleDbEnumerator]::GetRootEnumerator()
  try{while($reader.Read()){
-  $name=[string]$reader['SOURCES_NAME'];if($name -notmatch '^Microsoft\.ACE\.OLEDB\.(12|16)\.0$'){continue}
+  $name=[string]$reader['SOURCES_NAME'];if($name -notmatch '^Microsoft\.(?:ACE\.OLEDB\.\d+(?:\.\d+)*|Jet\.OLEDB\.4\.0)$'){continue}
   $instance=$null
   try{$instance=[Activator]::CreateInstance([Type]::GetTypeFromProgID($name,$true));$items.Add($name)}catch{}
   finally{if($null -ne $instance -and [Runtime.InteropServices.Marshal]::IsComObject($instance)){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($instance)}}
  }}finally{$reader.Dispose()}
- return ,@($items.ToArray())
+ # Prefer newer ACE, with Jet 4 available on supported hosts.
+ return ,@($items.ToArray() | Select-Object -Unique | Sort-Object {if($_ -match 'ACE\.OLEDB\.(\d+)'){[int]$Matches[1]}else{0}} -Descending)
 }
 function Get-McgsAceWorker([string]$Provider='auto') {
  $current=(Get-Process -Id $PID).Path
@@ -20,14 +21,18 @@ function Get-McgsAceWorker([string]$Provider='auto') {
   if($configured){$candidates.Add($configured)}
  }
  foreach($root in @(${env:ProgramFiles(x86)},$env:ProgramW6432,$env:ProgramFiles)){
-  if($root){$candidates.Add((Join-Path $root 'PowerShell/7/pwsh.exe'))}
+  if($root){
+   foreach($dir in Get-ChildItem -LiteralPath (Join-Path $root 'PowerShell') -Directory -ErrorAction SilentlyContinue){
+    $candidates.Add((Join-Path $dir.FullName 'pwsh.exe'))
+   }
+  }
  }
  foreach($directory in @('SysWOW64','System32','Sysnative')){
   if($env:WINDIR){$candidates.Add((Join-Path $env:WINDIR ($directory+'/WindowsPowerShell/v1.0/powershell.exe')))}
  }
  $probe=@'
 $ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$p=@();$r=[Data.OleDb.OleDbEnumerator]::GetRootEnumerator()
-try{while($r.Read()){$n=[string]$r['SOURCES_NAME'];if($n -notmatch '^Microsoft\.ACE\.OLEDB\.(12|16)\.0$'){continue};$o=$null;try{$o=[Activator]::CreateInstance([Type]::GetTypeFromProgID($n,$true));$p+=$n}catch{}finally{if($null -ne $o -and [Runtime.InteropServices.Marshal]::IsComObject($o)){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o)}}}}finally{$r.Dispose()}
+try{while($r.Read()){$n=[string]$r['SOURCES_NAME'];if($n -notmatch '^Microsoft\.(?:ACE\.OLEDB\.\d+(?:\.\d+)*|Jet\.OLEDB\.4\.0)$'){continue};$o=$null;try{$o=[Activator]::CreateInstance([Type]::GetTypeFromProgID($n,$true));$p+=$n}catch{}finally{if($null -ne $o -and [Runtime.InteropServices.Marshal]::IsComObject($o)){[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o)}}}}finally{$r.Dispose()}
 @{process_bits=([IntPtr]::Size*8);providers=@($p)}|ConvertTo-Json -Compress
 '@
  $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
@@ -40,7 +45,7 @@ try{while($r.Read()){$n=[string]$r['SOURCES_NAME'];if($n -notmatch '^Microsoft\.
    if($available.Count){return [pscustomobject]@{ready=$true;path=$candidate;process_bits=$result.process_bits;providers=$available}}
   }catch{}
  }
- return [pscustomobject]@{ready=$false;path=$null;process_bits=$null;providers=@();reason='No installed worker can load ACE 12/16; install ACE for an available worker architecture.'}
+ return [pscustomobject]@{ready=$false;path=$null;process_bits=$null;providers=@();reason='No available worker can load a compatible ACE or Jet provider.'}
 }
 
 # The narrow database worker also runs under Windows PowerShell 5.1 when only
@@ -69,7 +74,7 @@ function New-McgsAceConnectionString([string]$Path,[string]$Mode,[string]$Provid
  return $builder.ConnectionString
 }
 function Open-McgsAceConnection([string]$Path,[string]$Mode='Read',[string]$Provider='auto'){
- $candidates=if($Provider -eq 'auto'){@('Microsoft.ACE.OLEDB.16.0','Microsoft.ACE.OLEDB.12.0')}else{@($Provider)}
+ $candidates=if($Provider -eq 'auto'){Get-McgsAceProviders}else{@($Provider)}
  foreach($candidate in $candidates){
   $connection=[Data.OleDb.OleDbConnection]::new((New-McgsAceConnectionString $Path $Mode $candidate))
   try{$connection.Open();return ,$connection}catch{$connection.Dispose()}
@@ -86,7 +91,7 @@ function New-McgsAceDatabase([string]$Path,[string]$Provider='auto'){
  $parent=[IO.Path]::GetDirectoryName($destination)
  if(-not [IO.Directory]::Exists($parent)){throw 'Database output parent must already exist.'}
  if(Test-Path -LiteralPath $destination){throw 'Database output already exists.'}
- $candidates=if($Provider -eq 'auto'){@('Microsoft.ACE.OLEDB.16.0','Microsoft.ACE.OLEDB.12.0')}else{@($Provider)}
+ $candidates=if($Provider -eq 'auto'){Get-McgsAceProviders}else{@($Provider)}
  $failures=[Collections.Generic.List[string]]::new()
  foreach($candidate in $candidates){
   # Each provider gets a private new file; a failed provider never owns the

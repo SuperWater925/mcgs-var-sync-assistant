@@ -32,7 +32,7 @@ def s7plus_action(command, options, *, target=None):
     """Keep the full read-only selection in both Pro preimages."""
     if command not in (PLAN, IMPORT):
         raise ValueError("Expected a device-s7plus-plan or device-s7plus-import action")
-    options = validate_device_s7plus_options(options, importing=command == IMPORT)
+    options = validate_device_s7plus_options(options, importing=command == IMPORT, family="pro")
     if options.get("save"):
         raise ValueError("Pro requires save=false and separate persistence and Root85 actions")
     if target is None:
@@ -44,11 +44,14 @@ def s7plus_action(command, options, *, target=None):
         raise ValueError("Expected Pro device module 1")
     if "path" in target or "uid" in target:
         path, uid = target.get("path"), target.get("uid")
-        if (not isinstance(path, list) or not path or path[-1] != options["device"]
+        if (not isinstance(path, list) or not path
                 or not all(valid_s7plus_text(name, 256) for name in path)
                 or not valid_s7plus_text(uid, 32767)
-                or PureWindowsPath(uid).name.casefold() != "siemens_s7plus_1200_1500_tag.ui"):
+                or not re.search(r"s7[ _.-]*(?:plus|\+).*\.ui$", PureWindowsPath(uid).name, re.I)
+                or options.get("device", path[-1]).casefold() not in
+                {path[-1].casefold(), "/".join(path).casefold()}):
             raise ValueError("Expected the complete Pro device path and matching S7Plus driver UID")
+        options["device"] = path[-1]
     action = {"action_id": command, "kind": command}
     if command == IMPORT:
         action["after"] = {key: options.pop(key) for key in ("batch_size", "save")}
@@ -56,8 +59,19 @@ def s7plus_action(command, options, *, target=None):
     return action
 
 
+def _verified_device(receipt, selector):
+    actual = receipt.get("device")
+    expected = selector.get("device")
+    if not valid_s7plus_text(actual, 256):
+        return False
+    if expected and expected.casefold() != actual.casefold() and expected.rsplit("/", 1)[-1].casefold() != actual.casefold():
+        return False
+    uid = selector.get("uid")
+    return not uid or "uid" not in receipt or str(receipt["uid"]).casefold() == uid.casefold()
+
+
 def verify_plan(before, target, *, require_available=True):
-    if (before.get("device") != target["device"] or before.get("read_only") is not True
+    if (not _verified_device(before, target) or before.get("read_only") is not True
             or before.get("write_attempted") is not False or before.get("saved") is not False
             or before.get("native_result_may_be_partial") is not False):
         raise ValueError("Unexpected device or write in a Pro S7Plus plan")
@@ -85,7 +99,7 @@ def verify_apply(executed, options):
             or type(applied.get("changed")) is not bool or applied.get("write_attempted") is not applied["changed"]
             or applied.get("tree_published") is not applied["changed"] or applied.get("read_only") is not False
             or applied.get("bindings_verified") is not True or applied.get("native_result_may_be_partial") is not False
-            or applied.get("device") != options["device"]):
+            or not _verified_device(applied, options)):
         raise ValueError("The S7Plus import did not verify the requested target, bindings and save state")
     counts = ("channels_before_count", "channels_after_count", "channels_added", "variables_created",
               "bound_channels_after_count", "batch_size")
@@ -106,7 +120,7 @@ def _verify_source_result(result, options, cache_sha):
     if not sha256_text(digest) or (cache_sha is not None and digest != cache_sha):
         raise ValueError("Missing or different S7Plus cache digest")
     rows = result.get("channels")
-    if not isinstance(rows, list) or not rows:
+    if not isinstance(rows, list) or (not rows and result.get("changed")):
         raise ValueError("Missing S7Plus selection")
     requested = {row["tag"]: row for row in options.get("tags", [])}
     prefixes = tuple(prefix.rstrip(".") for prefix in options.get("path_prefixes", []))
@@ -120,7 +134,7 @@ def _verify_source_result(result, options, cache_sha):
             expected = requested[tag]
             if any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected.items()):
                 raise ValueError("Requested S7Plus tag binding or direction differs")
-        elif (requested or prefixes) and not any(tag == p or tag.startswith(p + ".") for p in prefixes):
+        elif ("tags" in options or prefixes) and not any(tag == p or tag.startswith(p + ".") for p in prefixes):
             raise ValueError("Unexpected S7Plus tag in result")
     if requested.keys() - seen:
         raise ValueError("Missing requested S7Plus tag")
@@ -174,10 +188,12 @@ def _verify_receipt(action, project, receipt, cache_sha):
                 or results[0]["result"].get("explicit_child_flushes_requested") is not False):
             raise ValueError("Pro import attempted an unexpected project save")
         before = rows[0]["before"]
-        if (before.get("status") != "device_preimage" or before.get("device") != action["target"]["device"]
+        if (before.get("status") != "device_preimage" or not _verified_device(before, action["target"])
                 or before.get("write_attempted") is not False or before.get("read_only") is not True):
             raise ValueError("Missing original Pro S7Plus device preimage")
-        options = {**action["target"], **action["after"]}
+        options = {**action["target"], **action["after"], "device": before["device"]}
+        if before.get("uid"):
+            options["uid"] = before["uid"]
         applied = verify_apply(results[0]["result"], options)
         _verify_source_result(applied, options, cache_sha)
 

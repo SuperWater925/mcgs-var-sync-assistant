@@ -17,12 +17,12 @@ namespace McgsInternalBridge {
                             reader.ReadInt32() == 0, "Invalid Pro S7Plus directory header.");
                         int count = reader.ReadInt32(), directory = reader.ReadInt32();
                         Require(count > 0 && directory >= 20 && directory + count * 12L == bytes.Length &&
-                            (expected.Length == 0 || count == expected.Length), "Invalid S7Plus directory size.");
+                            count >= expected.Length, "Invalid S7Plus directory size.");
                         reader.BaseStream.Position = directory;
                         int next = 20;
                         for (int i = 0; i < count; ++i) {
                             int id = reader.ReadInt32(), offset = reader.ReadInt32(), size = reader.ReadInt32();
-                            Require(!Values.ContainsKey(id) && (expected.Length == 0 || id == expected[i]) &&
+                            Require(!Values.ContainsKey(id) &&
                                 offset == next && size >= 0 && size <= directory - offset, "Invalid S7Plus directory entry.");
                             var raw = new byte[size];
                             Buffer.BlockCopy(bytes, offset, raw, 0, size);
@@ -30,7 +30,8 @@ namespace McgsInternalBridge {
                             ids.Add(id);
                             next += size;
                         }
-                        Require(next == directory, "Unclaimed S7Plus directory bytes.");
+                        foreach (int id in expected) Require(Values.ContainsKey(id), "Missing S7Plus directory entry " + id);
+                    Require(next == directory, "Unclaimed S7Plus directory bytes.");
                     }
                 }
 
@@ -63,6 +64,8 @@ namespace McgsInternalBridge {
 
             readonly Directory40000 outer, inner;
             internal readonly string Cpu;
+            internal readonly bool InferredCpu;
+            internal readonly ProS7TypeTree Tree;
             internal readonly List<int> Indices = new List<int>();
             internal byte[] Inner { get { return outer.Values[65535]; } }
             internal byte[] Cache { get { return outer.Values[5]; } }
@@ -92,26 +95,45 @@ namespace McgsInternalBridge {
                     "Expected the framed Pro G2 private configuration.");
                 var body = new byte[length];
                 Buffer.BlockCopy(blob, 16, body, 0, length);
-                outer = new Directory40000(body, 1,5,7,9,10,11,12,99,65534,65535);
-                inner = new Directory40000(Inner, 1,2,3,4);
+                outer = new Directory40000(body, 5,10,65534,65535);
+                inner = new Directory40000(Inner, 3);
                 var projects = outer.Values[10];
-                Require(projects.Length >= 13 && BitConverter.ToInt32(projects, 0) == 1 &&
-                    BitConverter.ToInt32(projects, 4) == projects.Length - 12, "Expected exactly one Pro PLC.");
-                Cpu = new UTF8Encoding(false, true).GetString(projects, 8, projects.Length - 12);
+                Tree = ProS7TypeTree.Read(Inner, null);
+                Cpu = Tree.Cpu;
+                var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var input = new BinaryReader(new MemoryStream(projects, false))) {
+                    int count = input.ReadInt32();
+                    Require(count == Tree.RootAliases.Count, "PLC directory and symbol tree differ.");
+                    for (int i = 0; i < count; ++i) {
+                        int size = input.ReadInt32();
+                        Require(size >= 0 && size <= projects.Length - input.BaseStream.Position - 4,
+                            "Truncated PLC directory name.");
+                        string key = new UTF8Encoding(false, true).GetString(input.ReadBytes(size));
+                        uint flags = input.ReadUInt32();
+                        if (key.Length == 0) {
+                            Require(count == 1 && flags == 1, "Ambiguous blank PLC directory entry.");
+                            InferredCpu = true;
+                            key = Cpu;
+                        }
+                        Require(Tree.RootAliases.ContainsKey(key) && declared.Add(key),
+                            "PLC directory and symbol tree identities differ.");
+                    }
+                    Require(input.BaseStream.Position == projects.Length, "Unexpected PLC directory tail.");
+                }
                 byte[] indexes = outer.Values[65534];
                 Require(indexes.Length == 8L + 4L * current.Count && BitConverter.ToInt32(indexes, 0) == current.Count &&
                     BitConverter.ToInt32(indexes, 4) == 4, "Invalid Pro selection count or width.");
                 // Native SaveData may replace TLV 5 with one opaque byte on a zero-channel G2 device.
                 // This is a stored preimage only. The empty index vector above and PLC tree still have to agree.
                 bool emptyPreimage = current.Count == 0 && Cache.Length == 1;
-                Require(emptyPreimage || HasAgLinkHeader(Cache), "Missing Pro AGLink cache signature.");
-                var tree = ProS7TypeTree.Read(Inner, null);
-                Require(tree.RootAliases.ContainsKey(Cpu), "Cached tree and Pro CPU directory differ.");
+                Require((emptyPreimage && !InferredCpu) || (Cache.Length > 8 && HasAgLinkHeader(Cache)),
+                    "Missing Pro AGLink cache signature.");
                 var selected = new HashSet<int>();
                 for (int i = 0; i < current.Count; ++i) {
                     int n = BitConverter.ToInt32(indexes, 8 + i * 4);
-                    Require(n >= 0 && n < tree.Paths.Count && selected.Add(n) && tree.Paths[n] == current[i].Tag,
+                    Require(n >= 0 && n < Tree.Paths.Count && selected.Add(n) && Tree.Paths[n] == current[i].Tag,
                         "Selection index and host channel differ at " + i);
+                    Tree.Bound.Add(current[i].Tag);
                     Indices.Add(n);
                 }
             }
@@ -145,26 +167,7 @@ namespace McgsInternalBridge {
                 string originalCache = Hash(prior.Cache);
                 prior.outer.Values[5] = saved.Cache;
                 Require(Hash(prior.outer.Encode()) == Hash(body), "STORE changed fields outside AGLink.");
-                var receipt = new Dictionary<string,object>();
-                var dtos = ProS7Driver.ProbeChannels(ui,saved.Inner,receipt);
-                var file = Path.Combine(Path.GetTempPath(),"mcgs-store-" + Guid.NewGuid().ToString("N") + ".aglink");
-                ProS7Source.SaveNew(file,saved.Cache);
-                ProS7Native.DetachedResult parsed;
-                try {
-                    parsed = ProS7Driver.Read(ui,null,file,null,new Dictionary<string,object>());
-                } finally { File.Delete(file); }
-                Require(parsed.RootAliases.Count == 1 && parsed.RootAliases.ContainsKey(saved.Cpu) &&
-                        Hash(parsed.Cache) == Hash(saved.Cache), "STORE cache identity mismatch.");
-                var byPath = new Dictionary<string,ProS7Native.Channel>(StringComparer.Ordinal);
-                foreach (var row in parsed.Channels) byPath.Add(row.Path,row);
-                for (int i = 0; i < channels.Count; ++i) {
-                    var dto = dtos[saved.Indices[i]];
-                    ProS7Native.Channel actual;
-                    Require(dto.Path == channels[i].Tag && dto.NativeType == channels[i].Kind &&
-                            byPath.TryGetValue(dto.Path,out actual) && dto.NativeType == actual.NativeType &&
-                            dto.DataType == actual.DataType && dto.RwDir == actual.RwDir,
-                            "STORE lost or changed a selected G2 symbol: " + channels[i].Tag);
-                }
+                saved.VerifyCache(ui,channels);
                 return new Dictionary<string,object> {
                     {"configuration_before",Hash(before)}, {"configuration_after",Hash(after)},
                     {"cache_before",originalCache}, {"cache_after",Hash(saved.Cache)}, {"cpu",saved.Cpu},
@@ -172,12 +175,54 @@ namespace McgsInternalBridge {
                 };
             }
 
+            internal void VerifyCache(string ui, IList<S7Channel> channels) {
+                var receipt = new Dictionary<string,object>();
+                var dtos = ProS7Driver.ProbeChannels(ui,Inner,receipt);
+                var file = Path.Combine(Path.GetTempPath(),"mcgs-store-" + Guid.NewGuid().ToString("N") + ".aglink");
+                ProS7Source.SaveNew(file,Cache);
+                ProS7Native.DetachedResult parsed;
+                try {
+                    parsed = ProS7Driver.Read(ui,null,file,null,new Dictionary<string,object>(),Tree);
+                } finally { File.Delete(file); }
+                Require(parsed.RootAliases.Count == Tree.RootAliases.Count && parsed.RootAliases.ContainsKey(Cpu) &&
+                        Hash(parsed.Cache) == Hash(Cache), "STORE cache identity mismatch.");
+                var byPath = new Dictionary<string,ProS7Native.Channel>(StringComparer.Ordinal);
+                foreach (var row in parsed.Channels) byPath.Add(row.Path,row);
+                for (int i = 0; i < channels.Count; ++i) {
+                    var dto = dtos[Indices[i]];
+                    ProS7Native.Channel actual;
+                    Require(dto.Path == channels[i].Tag && dto.NativeType == channels[i].Kind &&
+                            byPath.TryGetValue(dto.Path,out actual) && dto.NativeType == actual.NativeType &&
+                            dto.DataType == actual.DataType && dto.RwDir == actual.RwDir,
+                            "STORE lost or changed a selected G2 symbol: " + channels[i].Tag);
+                }
+            }
+
             internal byte[] Build(ProS7Native.DetachedResult source, IList<S7Channel> final) {
                 Require(HasAgLinkHeader(source.Cache), "Replacement requires a Pro AGLink cache.");
                 var incoming = new Directory40000(source.InnerBytes);
                 var parsed = ProS7TypeTree.Read(source.InnerBytes, null);
-                Require(parsed.RootAliases.ContainsKey(Cpu) && parsed.Paths.Count == source.Channels.Count,
-                    "Replacement requires a single matching PLC and complete native scalar set.");
+                Require(parsed.Paths.Count == source.Channels.Count, "Incomplete native scalar set.");
+                bool sameKeys = parsed.RootAliases.Count == Tree.RootAliases.Count;
+                foreach (var pair in Tree.RootAliases) {
+                    string alias;
+                    if (!parsed.RootAliases.TryGetValue(pair.Key, out alias)) sameKeys = false;
+                    else Require(alias == pair.Value, "PLC alias changed.");
+                }
+                if (!sameKeys) {
+                    Require(Indices.Count == 0, "Cannot discard an active PLC identity.");
+                    using (var directory = new MemoryStream())
+                    using (var entries = new BinaryWriter(directory)) {
+                        entries.Write(parsed.RootAliases.Count);
+                        foreach (var key in parsed.RootAliases.Keys) {
+                            byte[] name = Encoding.UTF8.GetBytes(key);
+                            entries.Write(name.Length);
+                            entries.Write(name);
+                            entries.Write(1);
+                        }
+                        outer.Values[10] = directory.ToArray();
+                    }
+                }
                 var lookup = new Dictionary<string, int>(StringComparer.Ordinal);
                 for (int i = 0; i < parsed.Paths.Count; ++i) lookup.Add(parsed.Paths[i], i);
                 using (var stream = new MemoryStream())
@@ -205,7 +250,7 @@ namespace McgsInternalBridge {
                     writer.Write(0);
                     var result = stream.ToArray();
                     var checkedBody = new S7Payload(result, final);
-                    Require(checkedBody.Cpu == Cpu && Hash(checkedBody.Cache) == Hash(source.Cache),
+                    Require(checkedBody.Tree.RootAliases.Count == parsed.RootAliases.Count && Hash(checkedBody.Cache) == Hash(source.Cache),
                         "Pro cache postimage does not match.");
                     return result;
                 }

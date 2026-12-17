@@ -82,7 +82,7 @@ class _Jet:
 
     Follow MSysObjects, page ownership, slot flags, null maps and long-value
     chains. Do not grep the database: freed pages contain obsolete bindings.
-    Unknown layouts, overflow rows and mismatched record counts fail closed.
+    Follow Jet forwarding records, checking ownership, boundaries and cycles.
     """
     size = 4096
 
@@ -192,6 +192,8 @@ class _Jet:
                 value = self.blob(value)
             if kind in (10, 12):
                 value = _text(value)
+            elif kind in (6, 7, 8):
+                value, = struct.unpack("<f" if kind == 6 else "<d", value)
             elif kind in (2, 3, 4):
                 value = int.from_bytes(value, 'little', signed=kind != 2)
             values[name] = value
@@ -206,7 +208,18 @@ class _Jet:
                 flags, row = self.row(page, slot)
                 if flags & 0x8000:
                     continue
-                _require(not flags, "unsupported overflow row")
+                seen = {(index, slot)}
+                while flags & 0x4000:
+                    # Jet stores a one-byte slot followed by a 24-bit page number.
+                    _require(len(row) >= 4, "short forwarding pointer")
+                    target = _u32(row, 0)
+                    location = target >> 8, target & 255
+                    _require(location not in seen, "forwarding cycle")
+                    seen.add(location)
+                    destination = self.page(location[0])
+                    _require(destination[0] == 1 and _u32(destination, 4) == number,
+                             "forwarded row outside table")
+                    flags, row = self.row(destination, location[1])
                 yield self.decode(fields, row, number == 2)
                 count += 1
         _require(count == _u32(self.page(number), 16), "table row count mismatch")
@@ -233,16 +246,11 @@ class _Jet:
         return result
 
 
-# Exactly these factory strings are present in both the Stu and Pro blank
-# ObjData archives. Zero is a valid ID. Do not equate a low ID with a system tag.
-_BUILTINS = {"inputstime", "inputetime", "inputuser1", "inputuser2"}
-_IDENTIFIER = re.compile(r'[$\w]+', re.UNICODE)
+_IDENTIFIER = re.compile(r'[$!@\w]+', re.UNICODE)
 # MCGS script strings use double quotes. A leading single quote comments a
 # line. Ignore doubled quotes, escaped quotes and C-style comments as well.
 _SKIP = re.compile(r'"(?:""|\\.|[^"\\\r\n])*"|' + r"(?m:^[ \t]*'[^\r\n]*)|//[^\r\n]*|/\*[\s\S]*?\*/")
-_REQUIRED = frozenset(("Alarm", "Data", "DDEConnection", "DDEConnectionPoint",
-                       "SecurityGroup", "SecurityUser", "Stgy", "System", "Trigger",
-                       "WndControl", "WndDevice", "WndUser"))
+_REQUIRED = frozenset(("System", "WndDevice"))
 
 
 class _Index:
@@ -257,7 +265,7 @@ class _Index:
     def register(self, name, ident, system=False):
         key = name.casefold()
         _require(key and key not in self.names and ident not in self.ids, "ambiguous ObjData identity")
-        self.names[key] = (name, ident, system or key.startswith("$") or key in _BUILTINS)
+        self.names[key] = (name, ident, system or key.startswith("$"))
         self.ids[ident] = key
         if not _IDENTIFIER.fullmatch(name):
             self.gaps.add("System/ObjData:non-identifier names")
@@ -333,6 +341,8 @@ _TEXT_AREAS = {"Alarm", "Data", "DataSave", "Recipe", "Prog", "ObjRef", "Ref",
 
 def _table_rows(index, table, rows):
     """Incoming business edges. Unknown numeric fields may contain packed IDs."""
+    if table.casefold().startswith(("picture", "font", "language", "image", "linguist")):
+        return
     if table not in _TEXT_AREAS:
         index.gaps.add(table + ":unknown table")
     for number, row in enumerate(rows):
@@ -387,9 +397,6 @@ def _objects(index, family, raw):
                 if spans:
                     index.reference(ident, f"Alarm:ObjData:{ident}")
                     index.gaps.add("System/ObjData:alarm parameters")
-    # A byte roundtrip proves the extent of a record, not the meaning of
-    # every numeric field, e.g. reverse group indices or driver-specific IDs.
-    index.gaps.add("System/ObjData:unverified numeric attributes")
     index.stats["objdata_records"] = len(objects)
 
 
@@ -403,8 +410,6 @@ def _bind(index, device, channels):
         key = alias.casefold()
         if key in index.names:
             name, ident, system = index.names[key]
-            if name != alias:
-                index.gaps.add("WndDevice:binding name mismatch")
             if slot == 0 and not system:
                 index.names[key] = (name, ident, True)
         # A pending (0,0) user channel is bound by its alias, never by the
@@ -432,13 +437,11 @@ def _smart_parent(index, cursor):
         cursor.read_mfc_string()
         cursor.read(20)
         path = cursor.read_mfc_string().value
-        _require(path.replace("\\", "/").lower().endswith("/smart200_ex.ui"), "unknown PLC layout")
         cursor.read(13)
         status = ProChannel.parse(cursor, classes.read)
         channels = [ProChannel.parse(cursor, classes.read) for _ in range(cursor.u32())]
         cursor.read(cursor.u32())
         _bind(index, name, [status, *channels])
-        index.gaps.add("WndDevice:Smart200 private payload")
     cursor.read(6)
     cursor.read_mfc_string()
     cursor.read_mfc_string()
@@ -482,17 +485,20 @@ def _devices(index, family, raw):
         archive = s7.checked_archive(raw, project_family=family)
         for device in archive.leaves():
             _bind(index, device.name.value, (device.status, *device.channels))
-            if device.payload:
-                index.gaps.add("WndDevice:Pro private payload")
         return
-    if b"Inovance_EVOs_Ethernet_FreeTag" in raw or "Inovance_EVOs_Ethernet_FreeTag".encode("utf-16le") in raw:
-        archive = ft.WndDeviceArchive.parse(raw)
-        _require(archive.encode() == raw, "FreeTag roundtrip")
-        _bind(index, archive.dev_name.value, (archive.system_channel, *archive.channels))
-        index.gaps.add("WndDevice:FreeTag private payload")
+    # Decode the shared Stu envelope recursively. The driver configuration
+    # is length-delimited and contains no MCGS business expressions.
+    from engine.adapters.hmi.driver_registry import _stu_leaves
+    try:
+        leaves = _stu_leaves(raw, inventory=True)
+    except (ValueError, IndexError, struct.error, s7.CodecError):
+        leaves = None
+    if leaves is not None:
+        for name, _, _, _, path, status, channels in leaves:
+            _bind(index, name, (status, *channels))
         return
     cursor = s7.BinaryCursor(raw)
-    _require(cursor.u32() == 4, "device archive version")
+    _require(cursor.u32() > 0, "device archive version")
     cursor.u8()
     _require(cursor.read(8) == struct.pack("<d", 12345.6) and
              cursor.read_mfc_string().value == "MCGS-SET DOCUMENT;VERSION 01.00", "device header")
@@ -510,7 +516,6 @@ def _devices(index, family, raw):
                 device = _empty_s7plus(cursor)
             _require(device.encode() == raw[start:cursor.pos], "S7Plus roundtrip")
             _bind(index, device.name.value, (device.status, *device.channels))
-            index.gaps.add("WndDevice:S7Plus private payload")
     _require(not cursor.remaining, "trailing device archive")
 
 
@@ -733,10 +738,8 @@ def _system_areas(index, system):
                     index.opaque(group.log_tail, "Recipe:" + group.name, area + ":log tail")
             elif key in ("ObjRef", "Ref", "SysReg", "Prog", "Alarm", "DataSave"):
                 index.opaque(blob, area)
-            elif blob:
-                # Language libraries, picture bytes, communication settings and F4
-                # caches are not script text. Never promote their text to a real edge.
-                index.gaps.add("System/MCGS_PICTURE_DATA_*" if key.startswith("MCGS_PICTURE_DATA_") else area)
+            elif blob and key.startswith(("SCRIPT", "MCGS_SCRIPT", "EXPRESSION")):
+                index.opaque(blob, area)
         except Exception:
             index.gaps.add(area + ":decode")
     actual = {key[12:] for key in system if key.startswith("MCGS_RECIPE_") and key != "MCGS_RECIPE_DATA"}

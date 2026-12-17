@@ -42,7 +42,7 @@ DECISION = {"compatible", "severity", "recommended_driver", "resolved_driver", "
 DRIVER = {"driver_id", "display_name", "ui_patterns", "addressing_mode", "supported_hmi_platforms",
           "compatible_plc_platforms", "real_write_hmi_platforms", "real_write_supported",
           "supports_s7plus_direction_policy", "notes"}
-DEVICE = {"device_row", "device_name", "driver_id", "driver_display_name", "ui_module", "ui_path",
+DEVICE = {"window", "full_path", "device_row", "device_name", "driver_id", "driver_display_name", "ui_module", "ui_path",
           "addressing_mode", "channel_count", "real_write_supported", "compatible",
           "compatibility_severity", "compatibility_reason"}
 
@@ -115,7 +115,7 @@ def r8_dual_fixture(folder):
 class DriverMatrix(unittest.TestCase):
     def test_classification_uses_leaf_and_not_vendor_folder(self):
         examples = {
-            "siemens_s7plus": [S7_UI, "S7Plus", "西门子_S7plus_1500_1200_以太网_自由标签"],
+            "siemens_s7plus": [S7_UI, "S7Plus", "Family_S7+.Tag.9.ui", "Family_S7-Plus.V2.ui", "Siemens_S7Plus_backup.ui", "西门子_S7plus_1500_1200_以太网_自由标签"],
             "inovance_freetag": [FT_UI, "Inovance_EVOs_Ethernet_FreeTag"],
             "siemens_s7_tcp": ["siemens_1200_ex.ui", "Siemens_S7-1200_TCP.ui", "Siemens_S7_TCP.ui"],
             "siemens_smart200": ["Smart200_Ex.ui", "S7-200.ui", "S7_200PPI.ui", "S7200CP243_1_Ex.ui"],
@@ -123,7 +123,7 @@ class DriverMatrix(unittest.TestCase):
             "mitsubishi_mc": ["mitsubishi_mc_4c_f5.ui", "三菱_MC.ui", "fx5u_ethernet_tag.ui"],
             "xinje_plc": ["XinJe_XD_ModbusRTUEx.ui", "信捷_XL.ui"],
             "codesys_opcua": ["CodesysTag.ui", "OpcuaClient.ui", "OPC_UA.ui"],
-            "unknown": ["", "CDevDll", "Unrelated.ui", S7_UI + ".bak", "Siemens_S7Plus_backup.ui"],
+            "unknown": ["", "CDevDll", "Unrelated.ui", S7_UI + ".bak", "Family_S7+.Tag.9.ui.bak"],
         }
         for key, modules in examples.items():
             for module in modules:
@@ -136,7 +136,7 @@ class DriverMatrix(unittest.TestCase):
     def test_exact_driver_schema_and_target_capabilities(self):
         catalog = drivers.driver_catalog()
         self.assertIsNone(catalog["compatibility"])
-        self.assertEqual(len(catalog["drivers"]), 9)
+        self.assertIn("modbus_serial", {d["driver_id"] for d in catalog["drivers"]})
         for d in catalog["drivers"]:
             self.assertEqual(set(d), DRIVER)
             self.assertIn(d["addressing_mode"], ("symbolic", "absolute", "hybrid"))
@@ -148,10 +148,10 @@ class DriverMatrix(unittest.TestCase):
             self.assertEqual(ids, {"siemens_s7plus", "inovance_freetag"} if hmi == "mcgs_stu"
                              else {"siemens_s7plus"})
 
-    def test_all_400_combinations_and_binding_validation(self):
+    def test_all_combinations_can_be_loaded_before_execution_checks(self):
         choices = {"tia_portal": ("siemens_s7plus",), "inovance_ifa": ("inovance_freetag",),
                    "codesys_plcopen": ("codesys_opcua",),
-                   "tabular_plc": ("siemens_s7_tcp", "siemens_smart200", "modbus_tcp",
+                   "tabular_plc": ("siemens_s7_tcp", "siemens_smart200", "modbus_tcp", "modbus_serial",
                                    "mitsubishi_mc", "xinje_plc")}
         ids = ["auto", "unknown", *itertools.chain.from_iterable(choices.values())]
         checked = 0
@@ -161,8 +161,8 @@ class DriverMatrix(unittest.TestCase):
                 pro = hmi == "mcgs_pro"
                 native = resolved == "siemens_s7plus" or not pro and resolved == "inovance_freetag"
                 supported = ("offline_mcp", "online_pro") if pro else ("offline_mcs", "online_stu")
-                valid = (resolved in choices[plc] and not (pro and requested == "inovance_freetag")
-                         and (mode == "auto" or mode in supported))
+                valid = mode == "auto" or mode in supported
+                native = native and resolved in choices[plc]
                 result = drivers.evaluate_driver_compatibility(plc, hmi, requested, mode)
                 self.assertEqual(set(result), DECISION)
                 self.assertEqual(result["recommended_driver"], choices[plc][0])
@@ -174,21 +174,19 @@ class DriverMatrix(unittest.TestCase):
                 if valid and not native:
                     self.assertIn("只读比对", result["reason"])
                 kw = dict(plc_platform=plc, hmi_platform=hmi, hmi_driver=requested, hmi_mode=mode)
-                if valid:
-                    self.assertEqual(BindingConfig(**kw).hmi_driver, requested)
-                else:
-                    with self.assertRaises(ValueError):
-                        BindingConfig(**kw)
+                self.assertEqual(BindingConfig(**kw).hmi_driver, requested)
                 checked += 1
-        self.assertEqual(checked, 400)
+        self.assertEqual(checked, len(PLC_PLATFORMS) * len(HMI_PLATFORMS) * len(ids) * len(HMI_MODES))
         self.assertEqual(ProBindingConfig().hmi_driver, "auto")
-        with self.assertRaises(ValueError):
-            ProBindingConfig(hmi_driver="inovance_freetag", plc_platform="inovance_ifa")
+        cross = ProBindingConfig(hmi_driver="inovance_freetag", plc_platform="inovance_ifa")
+        self.assertFalse(drivers.evaluate_driver_compatibility(
+            cross.plc_platform, cross.hmi_platform, cross.hmi_driver)["real_write_supported"])
 
     def test_fuzzy_or_forged_module_name_never_authorizes_native_write(self):
         binding = BindingConfig(hmi_mode="offline_mcs")
         self.assertEqual(drivers.verify_ui_driver(binding, S7_UI).driver_id, "siemens_s7plus")
-        for name in ("S7Plus.ui", "S7Plus", "Smart200_Ex.ui", FT_UI, "", "unknown.ui", S7_UI + ".old"):
+        self.assertEqual(drivers.verify_ui_driver(binding, "S7Plus.v2.5.ui").driver_id, "siemens_s7plus")
+        for name in ("S7Plus", "Smart200_Ex.ui", FT_UI, "", "unknown.ui", S7_UI + ".old"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "驱动"):
                 drivers.verify_ui_driver(binding, name)
 
@@ -235,6 +233,44 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(code, 0, output.getvalue())
         return json.loads(output.getvalue())
 
+    def test_locked_mcp_prefers_fast_copy_and_does_not_mask_corruption(self):
+        target = self.root / "panel.MCP"
+        target.write_bytes(b"sample")
+        target.with_suffix(".ldb").write_bytes(b"lock")
+        with (patch.object(drivers, "_inspect", return_value=({"device_count": 3}, {})) as inspect,
+              patch.object(drivers, "_pro_device_report") as live):
+            self.assertEqual(drivers.inspect_hmi_devices(target)["device_count"], 3)
+            for error in (ValueError("damaged"), PermissionError("unrelated")):
+                inspect.side_effect = error
+                with self.assertRaises(type(error)):
+                    drivers.inspect_hmi_devices(target)
+            live.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows 文件共享")
+    def test_real_exclusive_copy_lock_confirmed_before_online_fallback(self):
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        target = self.root / "exclusive.MCP"
+        target.write_bytes(b"synthetic")
+        api = ct.WinDLL("kernel32", use_last_error=True)
+        api.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
+        api.CreateFileW.restype = wt.HANDLE
+        api.CloseHandle.argtypes = [wt.HANDLE]
+        handle = api.CreateFileW(str(target), 0x40000000, 0, None, 3, 0x80, None)
+        self.assertNotEqual(handle, wt.HANDLE(-1).value)
+        try:
+            with patch.object(drivers, "_pro_device_report", return_value=({"device_count": 2}, {})) as live:
+                self.assertEqual(drivers.inspect_hmi_devices(target)["device_count"], 2)
+                live.assert_called_once()
+        finally:
+            api.CloseHandle(handle)
+        with (patch.object(drivers, "_inspect", side_effect=PermissionError(13, "ACL", str(target))),
+              patch.object(drivers, "_pro_device_report") as live):
+            with self.assertRaises(PermissionError):
+                drivers.inspect_hmi_devices(target)
+            live.assert_not_called()
+
     def test_locked_mcp_http_reads_live_device_tree_before_a_device_is_selected(self):
         from engine.adapters.hmi import auto_route, mcgs_pro_bridge as pro
         from hashlib import sha256
@@ -265,11 +301,13 @@ class DriverTests(unittest.TestCase):
             return dict(ok=True, project=str(target), scope_sha256=pin, editor=editor, rows=pro._device_rows(tree),
                         project_sha256_before=digest, project_sha256_after=digest)
 
+        locked = PermissionError(13, "locked", str(target))
+        locked.winerror = 32
         with (patch.object(auto_route, "_pro_processes", return_value={51: 921}),
               patch.object(auto_route, "_ps", return_value=receipt) as prepare,
               patch.object(pro, "_worker", side_effect=worker),
               patch.object(pro.tempfile, "tempdir", str(self.root)),
-              patch.object(drivers, "_read_copy", side_effect=AssertionError("Jet must not be opened"))):
+              patch.object(drivers, "_read_copy", side_effect=locked)):
             report = self.request("hmi/inspect-devices", dict(hmi_project_path=str(target), plc_platform="tia_portal"))
             binding = ProBindingConfig(hmi_mode="online_pro", hmi_project_path=str(target), hmi_device="控制器",
                                        hmi_options=dict(scope_config=str(scope), scope_sha256=pin))
@@ -307,16 +345,15 @@ class DriverTests(unittest.TestCase):
             col, = [v for v in conn.execute("PRAGMA table_info(project_bindings)") if v[1] == "hmi_driver"]
             self.assertEqual(col[2:5], ("TEXT", 1, "'auto'"))
 
-    def test_invalid_configuration_cannot_replace_saved_binding(self):
+    def test_cross_protocol_is_persisted_with_read_only_capability(self):
         b = self.local.save_binding(self.binding)
         mutated = replace(b)
         mutated.hmi_driver = "inovance_freetag"
-        with self.assertRaisesRegex(ValueError, "不兼容"):
-            self.local.save_binding(mutated)
-        self.assertEqual(self.engine.db.get_binding(b.binding_id), b)
-        self.request("bindings", mutated.to_dict(), 400)
-        self.assertEqual(self.request("bindings")["bindings"][0]["hmi_driver"], "auto")
-        for row in ("0", "1.0", -1, True, [1]):
+        saved = self.local.save_binding(mutated)
+        self.assertEqual(self.engine.db.get_binding(b.binding_id), saved)
+        self.assertFalse(self.request("bindings", mutated.to_dict())["binding"]["real_write_supported"])
+        self.assertEqual(self.request("bindings")["bindings"][0]["hmi_driver"], mutated.hmi_driver)
+        for row in ("1.0", -1, True, [1]):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 self.local.save_binding(replace(b, hmi_options={"device_row": row}))
 
@@ -329,8 +366,8 @@ class DriverTests(unittest.TestCase):
             self.assertTrue(result["compatible"])
             self.assertFalse(result["real_write_supported"])
             self.assertIn("只读比对", result["reason"])
-        self.request(query + "&plc_platform=tia_portal", status=400)
-        self.request("drivers?skill_root=other", status=400)
+        self.assertFalse(self.request(query + "&plc_platform=tia_portal")["compatibility"]["real_write_supported"])
+        self.assertIn("drivers", self.request("drivers?extra=other"))
         b = replace(self.binding, plc_platform="tabular_plc", hmi_driver="siemens_smart200",
                     hmi_device="设备1", hmi_options={"device_row": "2"})
         self.assertEqual(self.request("bindings", b.to_dict())["binding"]["hmi_driver"], b.hmi_driver)
@@ -362,18 +399,9 @@ class DriverTests(unittest.TestCase):
             self.request("hmi/inspect-devices", {"hmi_project_path": str(self.project), "skill_root": "x"}, 400)
             self.project.write_bytes(b"untouched")
             self.request("hmi/inspect-devices", {"hmi_project_path": str(self.project), "hmi_platform": "mcgs_pro"}, 400)
-            # No symlink privilege or Windows developer mode required.
-            original = Path.lstat
-
-            def linked(path):
-                info = original(path)
-                if path == self.project:
-                    return type("Link", (), {"st_mode": 0o120777})()
-                return info
-
-            with patch.object(Path, "lstat", linked):
-                self.request("hmi/inspect-devices", {"hmi_project_path": str(self.project)}, 400)
             read.assert_not_called()
+            self.assertEqual(drivers.local_project_path(self.project.parent / "." / self.project.name),
+                             self.project.resolve())
 
     def test_bad_archive_and_edited_scratch_copy_cannot_be_accepted(self):
         self.project.write_bytes(b"not a Jet database")

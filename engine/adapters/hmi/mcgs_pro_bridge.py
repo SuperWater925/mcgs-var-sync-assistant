@@ -24,14 +24,15 @@ if __name__ == "__main__":
     # The isolated interpreter deliberately excludes cwd and PYTHONPATH.
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from engine.bridge_paths import driver_directory
+from engine.bridge_paths import _bundled_root
 from engine.core.execution import writable
+from engine.core.naming import channel_root, native_path, native_root, planned_name, pro_paths
 from engine.adapters.hmi import mcgs_pro_comments as notes
 from engine.adapters.hmi.tool_runner import bridge_command, bridge_transport
 from engine.adapters.hmi.native_aliases import (
-    PRO_LEGACY_REASON, PRO_LONG_ENGINE, check_online_budget, check_selection, exact_s7_plan,
+    PRO_LEGACY_REASON, check_online_budget, check_selection, exact_s7_plan,
 )
-from engine.adapters.hmi.driver_registry import local_project_path
+from engine.adapters.hmi.driver_registry import classify_ui_driver, local_project_path
 from engine.adapters.hmi.mcgs_stu import _add_name
 from engine.adapters.hmi.mcgs_stu_bridge import (
     PROOFS, RealExecution, _check, _manifest, _match_catalog, _native_paths,
@@ -50,9 +51,8 @@ def _path(value):
 
 def _binding(binding, mode):
     _check(binding.hmi_platform == "mcgs_pro" and binding.hmi_mode == mode
-           and binding.plc_platform == "tia_portal" and binding.s7plus_direction_policy in ("native", "tia")
-           and binding.hmi_device.strip() and not binding.hmi_device.startswith("-"),
-           f"需要明确的 TIA → McgsPro {mode} 绑定及设备名")
+           and binding.plc_platform == "tia_portal" and binding.s7plus_direction_policy in ("native", "tia"),
+           f"需要明确的 TIA → McgsPro {mode} 绑定")
     writable(binding, required=True)
     if mode == "offline_mcp":
         from engine.adapters.hmi.auto_route import assert_offline_available
@@ -89,9 +89,24 @@ def _baseline(native, path, label, sha):
     export = native.Export(base["export_directory"])
     _check(base["source_unchanged"] is True and base["sha256"] == sha == _sha(path) == export.index["sha256"]
            and base["project_family"] == export.index["project_family"] == "Pro"
-           and base["table_count"] == len(export.fp["fingerprints"]) == 12,
-           "MCP 前像、MCGSVER 家族或 12 表不匹配")
+           and base["table_count"] == len(export.fp["fingerprints"])
+           and {"System", "WndDevice"} <= export.fp["fingerprints"].keys(),
+           "MCP 前像、MCGSVER 家族或 工程表不匹配")
     return base, export
+
+
+def _verify_blank_cpu(payload):
+    """Decode the saved cache independently before trusting a blank project field."""
+    if not payload.project_list[0].name:
+        cpu = payload.cpu
+        from engine.adapters.hmi.s7_cache import _vendor, native_tree
+        from pro_s7plus_payload import align_tree
+        with tempfile.TemporaryDirectory(prefix="pro-cpu-") as folder:
+            cache = Path(folder) / "saved.aglink"
+            cache.write_bytes(payload.cache)
+            _, saved = native_tree(cache, hashlib.sha256(payload.cache).hexdigest(),
+                                   _vendor("mcgs_pro"), Path(folder) / "probe", cpu)
+            align_tree(payload, saved)
 
 
 def _read_export(export, codec, request, manifest):
@@ -102,16 +117,20 @@ def _read_export(export, codec, request, manifest):
     wd = export.blob("WndDevice", row, "lbObjects")
     od = export.blob("System", "ObjData", "lbContext")
     doc = codec.checked_archive(wd, project_family="Pro")
+    doc.select(request["device"], request.get("identity"))
     leaf = doc.target()
     _verify_archive_driver(request, leaf.ui_path.value)
     payload = doc.require_selection_source()
+    if request.get("cpu"):
+        payload.select_cpu(request["cpu"].split("/")[-1])
     verify_cpu(payload, payload.tree, manifest)
-    cpu = payload.project_list[0].name
+    cpu = payload.cpu
+    _verify_blank_cpu(payload)
     stats = doc.s7plus_audit(od)
     identity = dict(path=stats["device_path"], uid=stats["device_uid"])
-    _check(leaf.name.value == request["device"] and identity["uid"] == leaf.ui_path.value
-           and (not request["cpu"] or cpu == request["cpu"])
-           and (request.get("identity") is None or request["identity"] == identity)
+    _check(_target_ok(identity, request["device"]) and identity["uid"] == leaf.ui_path.value
+           and (not request["cpu"] or cpu.casefold() == request["cpu"].split("/")[-1].casefold())
+           and (request.get("identity") is None or all(request["identity"][k] == v for k, v in identity.items()))
            and stats["project_family"] == "Pro" and stats["native_class"] == "CDevDll"
            and stats["roundtrip_equal"] is True and stats["scalar_indices_checked"] == len(leaf.channels),
            "Pro 设备路径、驱动、标量索引或 CPU 不符")
@@ -119,7 +138,9 @@ def _read_export(export, codec, request, manifest):
     variables = notes.read_variables(native, od, objects)
     comments = {v["native_id"]: v["comment"] for v in variables}
     by_name = {obj.name.value: obj for obj in objects}
-    paths = _native_paths(codec, payload.tree, manifest) if manifest else {}
+    from pro_s7plus_payload import table_manifest
+    own_paths = [path for path in payload.scalar_paths() if (native_root(path) or "").casefold() == payload.alias.casefold()]
+    paths = _native_paths(codec, payload.tree, table_manifest(manifest, own_paths), cpu) if manifest else {}
     channels = []
     for ch in leaf.channels:
         tag = ch.plc_tag.value
@@ -132,7 +153,7 @@ def _read_export(export, codec, request, manifest):
                              comment=comments[obj.id] if obj else None,
                              mcgs_kind=ch.obj_kind, references=None, rw_dir=None))
     receipt = dict(project_family="Pro", project_version=export.index["project_version"],
-                   project_sha256=export.index["sha256"], table_count=12, cpu=cpu,
+                   project_sha256=export.index["sha256"], table_count=len(export.fp["fingerprints"]), cpu=cpu, root_alias=payload.alias,
                    device_row=row, device_name=leaf.name.value, device_identity=identity, ui_path=leaf.ui_path.value,
                    native_class="CDevDll", channel_class="SChlInfo", channel_count=len(channels),
                    variable_count=len(objects), objdata_version=struct.unpack("<f", version)[0],
@@ -146,6 +167,73 @@ def _read_export(export, codec, request, manifest):
     return result, doc, od
 
 
+def _stage_rebindings(native, codec, doc, od, selected):
+    """Detach reviewed channels in memory. Rename all targets in one ObjData pass."""
+    changes = {r["old_path"]: r for r in selected if r.get("old_path")}
+    _check(len(changes) == sum(bool(r.get("old_path")) for r in selected), "同一原通道被重复选中")
+    if not changes:
+        return doc, od
+    copy = doc.reparse(doc.original_blob)
+    leaf = copy.target()
+    driver = copy.require_selection_source()
+    fmt = native.pro_format()
+    raw = native.unwrapped(od)
+    rows = fmt.variables(raw)
+    indexed = {r["id"]: r for r in rows}
+    _check(len(indexed) == len(rows) and fmt.pack_variables(rows) == raw, "Pro 变量 ID 重复或解码回环失败")
+    removals, names = set(), {}
+    for i, channel in enumerate(leaf.channels):
+        entry = changes.get(channel.plc_tag.value)
+        if not entry:
+            continue
+        ident, name = entry["id"], entry["alias"]
+        old = indexed.get(ident)
+        _check(old and old["name"] == entry["old_alias"] == channel.hmi_name.value
+               and old["kind"] == channel.obj_kind == entry["kind"]
+               and (ident == channel.obj_id or (channel.obj_id, channel.lookup_field) == (0, 0))
+               and notes.normalize_comment(old["note"]) == entry["before"]
+               and not any(notes.protected_name(n) for n in (old["name"], name))
+               and names.setdefault(ident, name) == name, "Pro 原通道与变量名称、类型、注释或 ID 不符")
+        removals.add(i)
+    _check(len(removals) == len(changes), "Pro 未能唯一匹配待改绑通道")
+    changed_names = {indexed[ident]["name"].casefold(): name for ident, name in names.items()
+                     if indexed[ident]["name"] != name}
+    for sibling in copy.leaves():
+        for i, channel in enumerate((sibling.status, *sibling.channels), -1):
+            if sibling is leaf and i in removals:
+                continue
+            _check(channel.hmi_name.value.casefold() not in changed_names,
+                   "Pro 设备状态或未选通道也使用该名称，请选择保留原名")
+    for ident, name in names.items():
+        indexed[ident]["name"] = name
+    _check(len({r["name"].casefold() for r in rows}) == len(rows), "Pro 改名后变量重名")
+    output = native.wrapped_like(od, fmt.pack_variables(rows))
+    codec.checked_objdata(output, project_family="Pro")
+    checked = fmt.variables(native.unwrapped(output))
+    for row in checked:
+        if row["id"] in names:
+            _check(row["name"] == names[row["id"]], "Pro 实时库改名回读不符")
+            source = indexed[row["id"]]["_text_source"]["name"]
+            row["name"], row["_text_source"]["name"] = source[0], source
+    _check(fmt.pack_variables(checked) == raw, "Pro 非目标变量字节发生变化")
+    leaf.channels = tuple(ch for i, ch in enumerate(leaf.channels) if i not in removals)
+    driver.indices = tuple(index for i, index in enumerate(driver.indices) if i not in removals)
+    leaf.payload = driver.encode()
+    staged = copy.reparse(copy.encode())
+    staged.s7plus_audit(output)
+    return staged, output
+
+
+def _unique_comments(edits):
+    seen = {}
+    for entry in edits:
+        key = entry["alias"].casefold()
+        other = seen.setdefault(key, entry)
+        _check(all(other.get(k) == entry.get(k) for k in ("kind", "comment", "before", "id")),
+               "共享实时库变量的注释或类型不一致")
+    return list(seen.values())
+
+
 def _prepare_adds(native, codec, offline, export, doc, od, request, manifest):
     from s7plus_native_source import prepare_selection
 
@@ -154,11 +242,13 @@ def _prepare_adds(native, codec, offline, export, doc, od, request, manifest):
     _check(bool(receipt) != bool(cache), "请选择 cache_receipt 或已由清单固定摘要的 aglink_cache")
     source_hashes = native.s7plus_source_hashes(**options)
     attestation = native.check_s7plus_manifest_source(manifest, receipt, None, cache)
-    vendor = Path(doc.target().ui_path.value).parent.resolve(strict=True)
-    trusted = driver_directory("mcgs_pro").resolve(strict=True)
-    _check(vendor.is_relative_to(trusted), "工程中的驱动不在受信任的 Pro 驱动目录")
+    leaf = doc.target()
+    # A project stores the path from the machine where it was saved. Only
+    # installations found locally or selected by the operator may supply code.
+    from engine.adapters.hmi.s7_cache import _vendor
+    vendor = _vendor("mcgs_pro").resolve(strict=True)
     wd = doc.original_blob
-    selection = prepare_selection(wd_raw=wd, project_family="Pro", work_dir=Path.cwd() / "symbols",
+    selection = prepare_selection(wd_raw=wd, project_family="Pro", selector=doc.selector(leaf), work_dir=Path.cwd() / "symbols",
                                   cache_receipt=receipt, aglink_cache=cache, driver_dir=vendor,
                                   tia_plc=request["cpu"] or None)
     digest = native.sha(selection.cache)
@@ -173,29 +263,36 @@ def _prepare_adds(native, codec, offline, export, doc, od, request, manifest):
         _check(digest == source_hashes["aglink_cache"] == manifest["provenance"]["aglink_cache_sha256"],
                "AGLink 缓存摘要不匹配")
 
-    paths = {symbol: path for path, symbol in _native_paths(codec, selection.tree, manifest).items()}
+    from pro_s7plus_payload import table_manifest
+    projected = table_manifest(manifest, (ch.path for ch in selection.channels))
+    paths = {symbol: path for path, symbol in _native_paths(codec, selection.tree, projected).items()}
     wanted = {}
     for item in request["selected"]:
         tag = paths.get(item["symbol"])
         _check(tag and tag not in wanted, f"无法唯一定位原厂标签 {item['symbol']}")
-        check_selection("mcgs_pro", request["device"], tag, item["alias"],
+        check_selection("mcgs_pro", leaf.name.value, tag, item["alias"],
                         item["locked"], item["reviewed_path"])
         wanted[tag] = item
     # The CLI path filter alone doesn't carry reviewed aliases into the planner.
     selection = replace(selection, channels=tuple(
         replace(ch, hmi_name=wanted[ch.path]["alias"]) if ch.path in wanted else ch
         for ch in selection.channels))
-    plan = exact_s7_plan(codec, wd_raw=wd, od_raw=od, project_family="Pro", selection=selection,
-                                 manifest=manifest, explicit_tags=list(wanted), direction_policy=request["policy"])
+    staged, staged_od = _stage_rebindings(native, codec, doc, od, request["selected"])
+    plan = exact_s7_plan(codec, wd_raw=staged.original_blob, od_raw=staged_od, project_family="Pro",
+                         selector=staged.selector(staged.target()), selection=selection, reuse_existing_obj=True,
+                         manifest=manifest, explicit_tags=list(wanted), direction_policy=request["policy"])
     offline.verify_pro_plan(plan)
     allocations = plan["allocated_objects"]
     _check(plan["project_family"] == "Pro" and plan["wire_direction_field"] is None
            and plan["added_channel_count"] == len(allocations) == len(wanted)
-           and plan["skipped_existing_count"] == 0 and {a["path"] for a in allocations} == wanted.keys(),
+           and not plan.get("retired_channels") and plan["skipped_existing_count"] == 0 and {a["path"] for a in allocations} == wanted.keys(),
            "Pro 计划不符合精确增量新增范围")
     for a in allocations:
         item = wanted[a["path"]]
-        _check(a["hmi_name"] == item["alias"] and a["kind"] == item["kind"]
+        a["symbol"] = item["symbol"]
+        _check((not item.get("old_path") or a["objdata_id"] == item["id"])
+               and (not a.get("reused") or item.get("old_path") or item["locked"])
+               and a["hmi_name"] == item["alias"] and a["kind"] == item["kind"]
                and (request["policy"] != "tia" or item["access"] == "RW" or a["planned_access"] == 0),
                f"Pro 别名、类型或权限计划与选点不一致 {item['symbol']}")
     return plan, dict(source_attestation=attestation, aglink_sha256=digest, allocations=allocations)
@@ -205,16 +302,25 @@ def _prepare(native, codec, offline, export, doc, od, request, manifest, before)
     wd = doc.original_blob
     edits = request["comments"].copy()
     existing = {c["hmi_channel_path"]: c for c in before["channels"]}
+    status_ids = {peer.status.obj_id for peer in doc.leaves() if peer.status.hmi_name.value}
+    for entry in edits + request["selected"]:
+        _check(entry.get("id") not in status_ids, "Pro 设备状态槽绑定的变量不能被改写")
     for entry in edits:
         notes.check_channel(entry, existing.get(entry["path"]))
     if request["selected"]:
         plan, evidence = _prepare_adds(native, codec, offline, export, doc, od, request, manifest)
-        requested = {x["alias"]: x for x in request["selected"]}
+        requested = {x["symbol"]: x for x in request["selected"]}
+        pristine = {r["native_id"]: r["comment"] for r in notes.read_variables(
+            native, od, codec.checked_objdata(od, project_family="Pro")[1])}
         for row in evidence["allocations"]:
-            text = requested[row["hmi_name"]]["comment"]
-            if text:
+            _check(row["objdata_id"] not in status_ids, "Pro 设备状态槽绑定的变量不能被复用")
+            text = requested[row["symbol"]]["comment"]
+            previous = notes.normalize_comment(pristine.get(row["objdata_id"], ""))
+            if not text and row.get("reused") and not requested[row["symbol"]].get("old_path"):
+                row["preserved_comment"] = previous
+            elif text != previous:
                 edits.append(dict(alias=row["hmi_name"], id=row["objdata_id"], kind=row["kind"],
-                                  comment=text, before=""))
+                                  comment=text, before=previous))
     else:
         _check(edits and manifest, "没有已核实的 Pro 注释修改项")
         stats = doc.s7plus_audit(od)
@@ -224,13 +330,21 @@ def _prepare(native, codec, offline, export, doc, od, request, manifest, before)
                     new_od_raw=od, new_wd_raw=wd)
         evidence = dict(allocations=[], source_attestation="SimaticML")
     if edits:
+        edits = _unique_comments(edits)
+        requested_comments = {r["alias"].casefold(): r["comment"] for r in edits}
+        for allocation in evidence["allocations"]:
+            key = allocation["hmi_name"].casefold()
+            if key in requested_comments:
+                allocation["preserved_comment"] = requested_comments[key]
         amended = notes.set_notes(native, codec, plan["new_od_raw"], edits)
-        candidate = codec.checked_archive(plan["new_wd_raw"], project_family="Pro")
+        candidate = doc.reparse(plan["new_wd_raw"])
         _check(candidate.s7plus_audit(amended) == plan["after_stats"], "Pro 注释改变了设备绑定")
         plan["new_od_raw"] = amended
         evidence.update(comment_count=len(edits), comment_inverse_exact=True)
     if not request["selected"]:
         _check(plan["new_wd_raw"] == wd and od != plan["new_od_raw"], "Pro 仅更新注释时变更范围不符")
+    evidence["objdata_changed"] = plan["new_od_raw"] != od
+    evidence["comment_inverse_exact"] = True
     plan.update(project_version=export.index["project_version"],
                 wnddevice_sha256=native.sha(plan["new_wd_raw"]), objdata_sha256=native.sha(plan["new_od_raw"]))
     patch = native.write_device_patch(export, request["row"], Path.cwd() / "patch", wd, od, plan,
@@ -259,8 +373,10 @@ def _offline_worker(request):
         return before
     patch, plan, evidence = _prepare(native, codec, offline, export, doc, od, request, manifest, before)
     delta = offline.siemens_expected_delta(patch, request["row"], sha)
-    _check(len(delta) == (2 if request["selected"] else 1)
-           and ("System", "ObjData", "lbContext") in delta, "Pro 设备与注释变更范围不符")
+    expected = {("System", "ObjData", "lbContext")} if evidence["objdata_changed"] else set()
+    if request["selected"]:
+        expected.add(("WndDevice", request["row"], "lbObjects"))
+    _check(expected and set(delta) == expected, "Pro 设备与注释变更范围不符")
     out, dry = work / "candidate.MCP", request["dry_run"]
     applied = _ps(work, "apply", "-Project", base["snapshot"], "-Manifest", patch, "-Out", out,
                   *([] if dry else ["-Commit", "-ExportAfter", work / "committed"]))
@@ -294,11 +410,20 @@ def _worker(work, request):
                 cwd=work, payload=json.dumps(request))
 
 
-def _channels(rows):
-    result = [HmiChannelSnapshot(canonical_key="tia::" + r["symbolic_path"], **r) for r in rows]
+class _ProChannels(list):
+    """Retain the verified display root even if no channel has been selected."""
+    root_alias = None
+
+
+def _channels(rows, root_alias=None):
+    result = _ProChannels(HmiChannelSnapshot(canonical_key="tia::" + r["symbolic_path"], **r) for r in rows)
+    result.root_alias = root_alias
     _check(len({c.canonical_key.casefold() for c in result}) == len(result)
            and len({c.hmi_channel_path for c in result}) == len(result), "Pro 通道映射不唯一")
     return result
+
+
+_REBINDS = {DiffAction.RENAME_CANDIDATE, DiffAction.UPDATE_ACCESS, DiffAction.UPDATE_TYPE}
 
 
 def _offline(binding, work, target, sha, raw_root, items=(), dry_run=True, *, inventory=False):
@@ -309,7 +434,7 @@ def _offline(binding, work, target, sha, raw_root, items=(), dry_run=True, *, in
         _skill()[1].write_manifest(work / "source.json", _manifest(binding, raw_root, items))
     options = binding.hmi_options
     row = str(options.get("device_row", 1))
-    _check(row.isdecimal() and int(row) > 0 and str(int(row)) == row, "无效的 WndDevice 行号")
+    _check(row.isdecimal() and int(row) >= 0 and str(int(row)) == row, "无效的 WndDevice 行号")
     request = dict(project=str(copy), sha=sha, device=binding.hmi_device, row=row, cpu=binding.plc_cpu,
                    driver_context=_driver_context(binding),
                    identity=options.get("device_identity"), policy=binding.s7plus_direction_policy, dry_run=dry_run,
@@ -321,8 +446,11 @@ def _offline(binding, work, target, sha, raw_root, items=(), dry_run=True, *, in
                              for i in items if i.action == DiffAction.UPDATE_METADATA],
                    selected=[dict(symbol=i.symbolic_path, alias=i.hmi_var_name, comment=notes.comment(i.new_tag.comment),
                                   locked=i.alias_locked, reviewed_path=i.native_channel_path,
-                                  kind=i.new_tag.mcgs_kind, access=i.new_tag.access)
-                             for i in items if i.action == DiffAction.ADD])
+                                  kind=i.new_tag.mcgs_kind, access=i.new_tag.access,
+                                    old_path=i.old_tag.hmi_channel_path if i.old_tag else "",
+                                    old_alias=i.old_tag.hmi_var_name if i.old_tag else "",
+                                    before=notes.normalize_comment(i.old_comment), id=i.hmi_var_id)
+                             for i in items if i.action == DiffAction.ADD or i.action in _REBINDS])
     if inventory:
         request["inventory"] = True
     result = _worker(work, request)
@@ -332,15 +460,17 @@ def _offline(binding, work, target, sha, raw_root, items=(), dry_run=True, *, in
         uid = info.get("device_identity", {}).get("uid", info.get("ui_path"))
         _check(info.get("ui_path", uid) == uid, "Pro 回执中的驱动路径与设备 UID 不一致")
         verify_ui_driver(binding, uid)
-    _check(_sha(target) == sha and info["table_count"] == 12 and info["device_row"] == row
+    _check(_sha(target) == sha and info["table_count"] >= 2 and info["device_row"] == row
            and info["project_family"] == "Pro" and info["native_class"] == "CDevDll"
-           and info["device_name"] == binding.hmi_device and info["roundtrip_equal"] is True
+           and (not binding.hmi_device or info["device_name"].casefold() == binding.hmi_device.casefold()
+                or _target_ok(info.get("device_identity"), binding.hmi_device) and
+                info["device_identity"]["path"][-1] == info["device_name"]) and info["roundtrip_equal"] is True
            and len(result["channels"]) == info["channel_count"] == info["scalar_indices_checked"]
            and (items and not dry_run or info["project_sha256"] == sha), "离线回读范围或 MCP 前像不符")
     info.update(simulated=False, native_compile_verified=False, execution_mode="offline_mcp")
     if inventory:
         info["variables"] = result["variables"]
-    return _channels(result["channels"]), info
+    return _channels(result["channels"], info.get("root_alias")), info
 
 
 def read_offline(binding, *, raw_root=None):
@@ -352,13 +482,36 @@ def read_offline(binding, *, raw_root=None):
 
 def _upserts(items, channels, allocations, dry_run):
     indexed = {ch.hmi_channel_path: ch for ch in channels}
-    aliases = {a["hmi_name"]: a for a in allocations}
-    added = sum(i.action == DiffAction.ADD for i in items)
-    _check(len(indexed) == len(channels) and len(aliases) == len(allocations) == added
-           and len({a["path"] for a in allocations}) == added, "Pro 实际新增范围不符")
-    result = []
+    by_name, by_symbol, by_path = {}, {}, {}
+    for a in allocations:
+        name, path = a["hmi_name"], a["path"]
+        by_path[path] = a
+        by_name.setdefault(name, []).append(a)
+        key = ("tia::" + a["symbol"] if a.get("symbol") else
+               indexed[path].canonical_key if path in indexed else None)
+        if key:
+            _check((name, key) not in by_symbol, "Pro 变量与符号分配重复")
+            by_symbol[name, key] = a
+    added = sum(i.action == DiffAction.ADD or i.action in _REBINDS for i in items)
+    _check(len(indexed) == len(channels) and len(by_path) == len(allocations) == added, "Pro 实际新增范围不符")
+    result, used = [], set()
     for item in items:
-        entry, tag = aliases.get(item.hmi_var_name), item.new_tag
+        tag = item.new_tag
+        entry = by_symbol.get((item.hmi_var_name, tag.canonical_key)) or by_path.get(item.native_channel_path)
+        candidates = by_name.get(item.hmi_var_name, ())
+        if entry is None and len(candidates) == 1:
+            entry = candidates[0]
+        if item.action != DiffAction.UPDATE_METADATA:
+            _check(entry and entry["hmi_name"] == item.hmi_var_name and entry["path"] not in used
+                   and entry.get("symbol", tag.symbolic_path) == tag.symbolic_path, "Pro 分配与选中的符号或别名不符")
+            used.add(entry["path"])
+        if item.action in _REBINDS:
+            _check(entry and entry["objdata_id"] == item.hmi_var_id, "Pro 改绑不能改变原变量 ID")
+            if dry_run:
+                old = indexed.get(item.old_tag.hmi_channel_path)
+                _check(old and old.hmi_var_id == item.hmi_var_id and old.hmi_var_name == item.old_tag.hmi_var_name,
+                       "Pro 改绑前像已变化")
+                continue
         if item.action == DiffAction.UPDATE_METADATA:
             entry = dict(path=item.old_tag.hmi_channel_path, objdata_id=item.hmi_var_id, kind=tag.mcgs_kind)
         _check(entry and entry["kind"] == tag.mcgs_kind, "别名或类型不符")
@@ -370,12 +523,13 @@ def _upserts(items, channels, allocations, dry_run):
                and ch.mcgs_kind == entry["kind"] and type(ch.hmi_var_id) is int
                and 0 <= ch.hmi_var_id < 0xffffffff and ch.hmi_var_id == entry["objdata_id"],
                f"原厂通道路径、类型或 ObjData 绑定与计划不符 {tag.symbolic_path}")
-        _check(notes.normalize_comment(ch.comment) == notes.normalize_comment(item.old_comment if dry_run else tag.comment)
+        _check(notes.normalize_comment(ch.comment) == notes.normalize_comment(item.old_comment if dry_run else entry.get("preserved_comment", tag.comment))
                and (ch.comment is not None or item.action == DiffAction.ADD and not tag.comment),
                f"Pro 注释回读不符 {tag.symbolic_path}")
         if dry_run:
             continue
         result.append(replace(tag, hmi_var_id=ch.hmi_var_id, hmi_var_name=ch.hmi_var_name,
+                              comment=entry.get("preserved_comment", tag.comment),
                               alias_locked=item.alias_locked, hmi_channel_path=ch.hmi_channel_path, rw_dir=None))
     return result
 
@@ -384,7 +538,7 @@ def _execute_offline(binding, items, target, sha, raw_root, dry_run, backup):
     with tempfile.TemporaryDirectory(prefix="pro-patch-") as directory:
         work = Path(directory)
         channels, info = _offline(binding, work, target, sha, raw_root, items, dry_run)
-        adding = any(i.action == DiffAction.ADD for i in items)
+        adding = any(i.action == DiffAction.ADD or i.action in _REBINDS for i in items)
         editing = any(i.action == DiffAction.UPDATE_METADATA or i.new_tag.comment for i in items)
         _check(info.get("preflight_passed") is True and info.get("committed") is (not dry_run)
                and info.get("source_sha256") == sha and info.get("source_attestation")
@@ -394,21 +548,21 @@ def _execute_offline(binding, items, target, sha, raw_root, dry_run, backup):
         upserts = _upserts(items, channels, info["allocations"], dry_run)
         if not dry_run:
             changes = info.get("changes", [])
-            expected = {("System", "ObjData", "lbContext")}
+            expected = {("System", "ObjData", "lbContext")} if info.get("objdata_changed", True) else set()
             if adding:
                 expected.add(("WndDevice", info["device_row"], "lbObjects"))
             _check(info.get("independent_readback") is True and info.get("supported_archives_roundtrip") is True
                    and type(info.get("non_target_changed_bytes")) is int and info["non_target_changed_bytes"] == 0
                    and len(changes) == len(expected) and all(c["action"] == "field_changed" for c in changes)
                    and {(c["table"], str(c["key"]), c["field"]) for c in changes} == expected,
-                   "独立 12 表回读、非目标设备或字段审计未通过")
+                   "独立 工程表回读、非目标设备或字段审计未通过")
             from engine.adapters.hmi.auto_route import assert_offline_available
             assert_offline_available(binding)
             _publish(target, work / "candidate.MCP", sha, info["project_sha256"], backup)
         return channels, upserts, info
 
 
-def execute_real(binding, items, *, dry_run, raw_root, expected_sha256, backup=None, run_id=None, runner=None):
+def execute_real(binding, items, *, rename_modes=None, dry_run, raw_root, expected_sha256, backup=None, run_id=None, runner=None):
     mode = binding.hmi_mode
     _check(mode in ("offline_mcp", "online_pro") and type(dry_run) is bool, "请显式指定 Pro 真实模式")
     target = _binding(binding, mode)
@@ -419,22 +573,37 @@ def execute_real(binding, items, *, dry_run, raw_root, expected_sha256, backup=N
         detail = dict(item_id=item.item_id, action=item.action.value, tag=item.symbolic_path,
                       var_name=item.hmi_var_name, accepted=False, simulated=False, dry_run=dry_run, rw_dir=None)
         details.append(detail)
-        if (item.action not in (DiffAction.ADD, DiffAction.UPDATE_METADATA)
+        if ((item.action not in (DiffAction.ADD, DiffAction.UPDATE_METADATA)
+             and not (mode == "offline_mcp" and item.action in _REBINDS))
                 or item.action == DiffAction.ADD and (item.old_tag or item.requires_reference_check)
                 or not tag or tag.eligibility != "eligible" or tag.external_visible is False
                 or tag.external_accessible is False
                 or tag.canonical_key != item.canonical_key or tag.symbolic_path != item.symbolic_path):
-            detail["reason"] = "Pro 仅允许已核准的 S7Plus 新增与注释更新"
+            detail["reason"] = "Pro 选点缺少有效的新符号，或当前桥接没有该操作的写入能力"
             continue
         notes.comment(tag.comment)
         if item.action == DiffAction.ADD:
             _add_name(binding, item, tag)
+        elif item.action in _REBINDS:
+            old = item.old_tag
+            _check(old and old.hmi_channel_path and old.hmi_var_name and old.mcgs_kind == tag.mcgs_kind
+                   and old.hmi_var_id == item.hmi_var_id and isinstance(item.hmi_var_id, int)
+                   and not notes.protected_name(old.hmi_var_name), "Pro 改绑缺少原通道、ID 或同类变量")
+            name = old.hmi_var_name
+            if item.action == DiffAction.RENAME_CANDIDATE:
+                cascade = (rename_modes or {}).get(item.item_id) == "cascade_rename"
+                if cascade:
+                    _check(not (item.alias_locked or old.alias_locked or item.blocked_by_references),
+                           "请保留受保护或被引用的变量名称")
+                    name = planned_name(binding, tag, root=channel_root([old]))
+            detail["var_name"] = name
+            item = replace(item, hmi_var_name=name, native_channel_path=item.native_channel_path
+                           or native_path(binding, tag, channel_root([old])))
         else:
             notes.validate_item(item)
         detail["accepted"] = True
         adds.append(item)
     _check(len({d["item_id"] for d in details}) == len(details)
-           and len({i.hmi_var_name.casefold() for i in adds}) == len(adds)
            and len({i.canonical_key.casefold() for i in adds}) == len(adds), "Pro 选点重复")
     info = dict(simulated=False, execution_mode=mode, native_compile_verified=False,
                 project_sha256=expected_sha256, committed=False)
@@ -466,10 +635,11 @@ def rollback_offline(binding, backup, *, expected_sha256, expected_bak_sha256=No
 
     target = _binding(binding, "offline_mcp")
     manifest = Path(backup["manifest_path"])
-    record = json.loads(manifest.read_bytes())
+    from engine.core.rollback import read_manifest
+    record = read_manifest(manifest)
     _check(Path(record["source_path"]) == target and all(backup.get(k) == v for k, v in record.items())
            and backup.get("published_sha256", expected_sha256) == expected_sha256
-           and not target.with_suffix(".ldb").exists() and target.stat().st_nlink == 1
+           and not target.with_suffix(".ldb").exists()
            and _sha(target) == expected_sha256, "回滚记录、数据库锁或 MCP 发布后摘要不符")
     sidecar = target.with_name(target.name + ".bak")
     if record["bak_sha256"] is not None:
@@ -504,7 +674,7 @@ def _device_rows(catalog):
         seen.add(key)
         if node.get("owned_child_completes"):
             continue
-        rows.append(dict(name=name, ui_path=ui, count=len(records)))
+        rows.append(dict(name=name, ui_path=ui, full_path=list(path), count=len(records)))
     return rows
 
 
@@ -561,24 +731,30 @@ def _online_worker(request):
     if request["op"] == "comments":
         return notes.run_online(bridge, request, report)
     data = catalog(bridge, "catalog", request["device"], request["identity"])
-    from pro_s7plus_payload import ProDriverPayload
+    from pro_s7plus_payload import ProDriverPayload, plc_roots
     payload = ProDriverPayload.parse(bytes.fromhex(data.fields["driver_configuration_blob_hex"]))
+    _verify_blank_cpu(payload)
+    if request.get("cpu"):
+        payload.select_cpu(request["cpu"].split("/")[-1])
     paths = payload.scalar_paths()
-    _check(len(payload.project_list) == 1 and len(data.channels) == len(payload.indices)
+    _check(len(data.channels) == len(payload.indices)
            and all(v["scalar_index"] == index and paths[index] == key
                    for (key, v), index in zip(data.channels.items(), payload.indices, strict=True))
            and _sha(project) == bridge.expected_sha, "Pro 当前目录索引、CPU 或工程前像异常")
     report.update(target=data.target, channels=data.channels, variables=data.variables, available_paths=paths,
-                  cpu=payload.project_list[0].name, project_sha256_after=bridge.expected_sha)
+                  cpu=payload.cpu, root_alias=payload.alias,
+                  root_aliases={m.type_name: m.name for m in plc_roots(payload.tree)},
+                  project_sha256_after=bridge.expected_sha)
     return report
 
 
 def _target_ok(identity, device):
-    return (isinstance(identity, dict) and set(identity) == {"path", "uid"}
-            and isinstance(identity["path"], list) and identity["path"] and identity["path"][-1] == device
+    return (isinstance(identity, dict) and {"path", "uid"} <= identity.keys()
+            and isinstance(identity["path"], list) and identity["path"]
             and all(isinstance(x, str) and x for x in identity["path"])
+            and (not device or device.casefold() in (identity["path"][-1].casefold(), "/".join(identity["path"]).casefold()))
             and isinstance(identity["uid"], str)
-            and PureWindowsPath(identity["uid"]).name.casefold() == "siemens_s7plus_1200_1500_tag.ui")
+            and classify_ui_driver(identity["uid"]).driver_id == "siemens_s7plus")
 
 
 def _zero(value):
@@ -689,6 +865,7 @@ class ProBridge:
         _check(self.identity is None or _target_ok(self.identity, self.device), "Pro 设备路径或 UID 无效")
         self._catalog_identity = None
         self._empty_root_aliases = None
+        self.capabilities = {}
         self.cache_receipt = Path(opts["cache_receipt"]).resolve(strict=True) if opts.get("cache_receipt") else None
         self.cache = Path(opts["aglink_cache"]).resolve(strict=True) if opts.get("aglink_cache") else None
         if self.cache_receipt and not self.cache:
@@ -696,11 +873,11 @@ class ProBridge:
                 self.cache_receipt.read_bytes())["cache"]["file"]).resolve(strict=True)
         self.cache_sha = _sha(self.cache) if self.cache else None
         self.batch_size = opts.get("batch_size", 2000)
-        _check(type(self.batch_size) is int and 1 <= self.batch_size <= 4500, "Pro 批大小必须在 1 到 4500 之间")
+        _check(type(self.batch_size) is int and 1 <= self.batch_size <= 0x7fffffff, "Pro 批大小必须为 32 位正整数")
         self.prepare = opts.get("prepare_empty_g2")
         if self.prepare is not None:
             _check(isinstance(self.prepare, str) and Path(self.prepare).is_absolute()
-                   and Path(self.prepare) == self.project and self.project.stat().st_nlink == 1,
+                   and Path(self.prepare) == self.project,
                    "prepare_empty_g2 需显式重复指定同一隔离副本绝对路径")
         self.evidence_dir = Path(opts.get("evidence_dir") or tempfile.gettempdir()).resolve()
         self.runner = runner or self._run
@@ -712,18 +889,19 @@ class ProBridge:
         from .s7_cache import _local
 
         editor = self.editor
-        if not editor or editor.get("engine_sha256") != PRO_LONG_ENGINE:
+        engine = (editor or {}).get("engine_sha256")
+        if not engine or not re.fullmatch("[0-9a-f]{64}", engine):
             return None
         bootstrap = editor["bridge_bootstrap_scope_sha256"]
 
         def matches(active, *, require_dll=False):
-            if (active["sha256"] != PRO_LONG_ENGINE or active["engine_scope_sha256"] != self.pin
+            if (active["sha256"] != engine or active["engine_scope_sha256"] != self.pin
                     or active["bootstrap_scope_sha256"] != bootstrap):
                 return False
             if require_dll or "assembly" in active:
                 dll = Path(active["assembly"])
                 return (dll.is_absolute() and dll.suffix.lower() == ".dll"
-                        and _sha(_local(dll)) == PRO_LONG_ENGINE)
+                        and _sha(_local(dll)) == engine)
             return True
 
         try:
@@ -731,7 +909,7 @@ class ProBridge:
             if hashlib.sha256(raw).hexdigest() != self.pin:
                 return None
             scope = json.loads(raw)
-            if not isinstance(scope, dict) or scope.get("engine_sha256", PRO_LONG_ENGINE) != PRO_LONG_ENGINE:
+            if not isinstance(scope, dict) or scope.get("engine_sha256", engine) != engine:
                 return None
             if "runtime_root" in scope:
                 root = Path(scope["runtime_root"])
@@ -747,7 +925,7 @@ class ProBridge:
                 target = conn["target"]
                 if (conn["family"] != "pro" or conn["status"] != "connected"
                         or Path(conn["scope_config"]) != self.scope or conn["scope_sha256"] != self.pin
-                        or conn.get("engine_sha256", PRO_LONG_ENGINE) != PRO_LONG_ENGINE
+                        or conn.get("engine_sha256", engine) != engine
                         or not matches(conn["active_engine"])
                         or target["pid"] != editor["process_id"]
                         or target["creation_filetime"] != editor["creation_filetime"]
@@ -756,7 +934,7 @@ class ProBridge:
                 if "queue_liveness" in conn:
                     probe = conn["queue_liveness"]
                     live = probe["receipt"]
-                    if (probe["verified"] is not True or live["engine_sha256"] != PRO_LONG_ENGINE
+                    if (probe["verified"] is not True or live["engine_sha256"] != engine
                             or live["engineering_delivery_scope_sha256"] != self.pin
                             or live["bridge_bootstrap_scope_sha256"] != bootstrap
                             or live["process_id"] != editor["process_id"]):
@@ -766,8 +944,9 @@ class ProBridge:
             return None
 
     def _check_names(self, tags):
-        if check_online_budget("mcgs_pro", tags, engine_sha256=(self.editor or {}).get("engine_sha256")):
-            _check(self._long_engine() == PRO_LONG_ENGINE, PRO_LEGACY_REASON)
+        if check_online_budget("mcgs_pro", tags, engine_sha256=(self.editor or {}).get("engine_sha256"),
+                               capabilities=getattr(self, "capabilities", {})):
+            _check(self._long_engine() is not None, PRO_LEGACY_REASON)
 
     def _pin_editor(self, folder):
         """Pass scope_for() a narrow connection pin, including on scope-only bindings."""
@@ -787,9 +966,10 @@ class ProBridge:
         folder = Path(directory).resolve()
         selection = (["--connection", str(editor_pin)] if editor_pin is not None
                      else ["--scope-config", str(self.scope)])
+        device = ["--device=" + self.device] if self.device.startswith("-") else ["--device", self.device]
         argv = [*bridge_command(_skill_root()), "sync-plc-online", "sync", "--family", "pro",
                 "--driver", self.DRIVER, *selection, "--scope-sha256", self.pin,
-                "--project", str(self.project), "--device", self.device, "--aglink-cache", str(self.cache),
+                "--project", str(self.project), *device, "--aglink-cache", str(self.cache),
                 "--tags-file", str(folder / "tags.json"), "--out-dir", str(folder / "sync"),
                 "--batch-size", str(self.batch_size), "--timeout", "180"]
         if self.identity:
@@ -809,7 +989,7 @@ class ProBridge:
         if command == self.DEVICES:
             return _worker(folder, dict(op=command, project=str(self.project), scope=str(self.scope), pin=self.pin))
         if command == self.CATALOG:
-            return _worker(folder, dict(op="catalog", project=str(self.project), device=self.device,
+            return _worker(folder, dict(op="catalog", project=str(self.project), device=self.device, cpu=self.cpu,
                                         identity=self.identity, scope=str(self.scope), pin=self.pin))
         if command == self.COMMENTS:
             return _worker(folder, dict(op="comments", project=str(self.project), device=self.device,
@@ -879,12 +1059,19 @@ class ProBridge:
 
         r = self._call(self.CATALOG)
         target = r["target"]
+        self.capabilities = r.get("stages", {}).get("capabilities", {})
+        self.root_aliases = dict(r.get("root_aliases") or {})
+        if r.get("root_alias"):
+            self.root_aliases[r["cpu"]] = r["root_alias"]
         _check(_target_ok(target, self.device) and (not self.identity or target == self.identity)
-               and (not self.cpu or self.cpu == r["cpu"]) and r["project_sha256_after"] == r["project_sha256_before"],
+               and (not self.cpu or self.cpu.split("/")[-1].casefold() == r["cpu"].casefold()) and r["project_sha256_after"] == r["project_sha256_before"],
                "Pro 设备、CPU 或目录前像不符")
         verify_ui_driver(self.binding, target["uid"])
         self.identity = target
+        self.cpu = self.cpu or r["cpu"]
+        self.device = target["path"][-1]
         variables, records = r["variables"], r["channels"]
+        self._existing_names = set(variables)
         _check(isinstance(variables, dict) and isinstance(records, dict)
                and len({v["native_id"] for v in variables.values()}) == len(variables)
                and all(name == v["name"].casefold() and type(v["native_id"]) is int
@@ -910,8 +1097,11 @@ class ProBridge:
         self.available_paths = r.get("available_paths", list(records))
         self._empty_root_aliases = None
         if self.cache_sha and not rows:
-            _check(isinstance(r["cpu"], str) and r["cpu"].strip(), "Pro 空设备缺少已核实的单 CPU 身份")
-            self._empty_root_aliases = {r["cpu"]: "PLC"}
+            _check(isinstance(r["cpu"], str) and r["cpu"].strip(), "Pro 空设备缺少已核实的 CPU 身份")
+            alias = self.root_aliases.get(r["cpu"]) or next((native_root(path)
+                     for path in self.available_paths if "." in path), r["cpu"])
+            _check(isinstance(alias, str) and alias.strip(), "Pro 空设备根别名无效")
+            self._empty_root_aliases = self.root_aliases or {r["cpu"]: alias}
         self._catalog_identity = (tuple(target["path"]), target["uid"])
         self.uncertain = False
         return rows, variables, records
@@ -946,8 +1136,8 @@ class ProBridge:
                "Pro 同步前须核验原生设备目录中的路径和驱动 UID")
         verify_ui_driver(self.binding, self.identity["uid"])
         if self._empty_root_aliases is not None:
-            _check(before_counts[0] == 0 and all(t["tag"].startswith("PLC.") for t in tags),
-                   "Pro 单 CPU 空设备的原生路径必须从 PLC 根开始")
+            _check(before_counts[0] == 0 and all(native_root(t["tag"]) in self._empty_root_aliases.values() for t in tags),
+                   "Pro 空设备的原生路径必须从已核实的根别名开始")
         if not dry_run and self.prepare:
             _check(before_counts[0] == 0, "G2 准备仅允许零通道隔离副本")
         self._check_names(tags)
@@ -959,22 +1149,33 @@ class ProBridge:
         stages = r["stages"]
         baseline, plan = stages["baseline"], stages["plan"]
         if self._empty_root_aliases is not None:
-            _check(plan.get("root_aliases") == self._empty_root_aliases
-                   and plan.get("live_project_key") == next(iter(self._empty_root_aliases)),
+            key = plan.get("live_project_key")
+            aliases = plan.get("root_aliases") or {}
+            expected = {cpu.casefold(): root for cpu, root in self._empty_root_aliases.items()}
+            selected = plan.get("selected_project_keys") or ([key] if key else [])
+            _check(len(selected) == 1 and selected[0].casefold() == self.cpu.rsplit("/", 1)[-1].casefold()
+                   and (not key or key.casefold() == selected[0].casefold())
+                   and aliases.get(selected[0]) and aliases[selected[0]] == expected.get(selected[0].casefold())
+                   and len({v.casefold() for v in aliases.values()}) == len(aliases),
                    "Pro 空设备计划回执的 CPU 或 PLC 根别名不符")
+        new_names = {t["var_name"].casefold() for t in tags} - self._existing_names
         _check(baseline["target"] == self.identity
                and (baseline["channel_count"], baseline["variable_count"]) == before_counts
                and plan["cache_sha256"] == self.cache_sha and plan["changed"] is True
                and _zero(plan["planned_rebindings"]) and all(type(plan.get(k)) is int and plan[k] == len(tags)
-                   for k in ("selected_count", "planned_channels_added", "planned_variables_created")),
+                   for k in ("selected_count", "planned_channels_added"))
+               and type(plan.get("planned_variables_created")) is int
+               and plan["planned_variables_created"] == len(new_names),
                "Pro 基线、缓存或新增计划不符")
         rows = {row["tag"]: row for row in r["planned_channels"]}
         _check(len(tags) == len(rows) == len(r["planned_channels"]) and all(
             t["tag"] in rows and rows[t["tag"]]["var_name"] == t["var_name"]
-            and rows[t["tag"]]["existing_channel"] is False and rows[t["tag"]]["create_variable"] is True
+            and rows[t["tag"]]["existing_channel"] is False and type(rows[t["tag"]]["create_variable"]) is bool
             and type(rows[t["tag"]]["rw_dir"]) is int and rows[t["tag"]]["rw_dir"] in (0, 1, 2)
             and ("rw_dir" not in t or rows[t["tag"]]["rw_dir"] == t["rw_dir"]) for t in tags),
             "Pro 选点、别名或方向证据不符")
+        created = [r["var_name"].casefold() for r in rows.values() if r["create_variable"]]
+        _check(len(created) == len(new_names) and set(created) == new_names, "Pro 复用或创建的变量与预期不符")
         if dry_run:
             _check(r["project_sha256_before"] == r["project_sha256_after"]
                    and not {"prepare_empty_g2", "import", "save", "root85", "saved"}.intersection(stages)
@@ -992,42 +1193,65 @@ class ProBridge:
             _check(plan.get("apply_available") is True and r["project_sha256_before"] != r["project_sha256_after"]
                    and all(type(imported[k]) is int for k in ("channels_added", "variables_created",
                                                            "verified_scalar_indices"))
-                   and imported["channels_added"] == imported["variables_created"] == len(tags)
+                   and imported["channels_added"] == len(tags) and imported["variables_created"] == len(new_names)
                    and imported["verified_scalar_indices"] == n + len(tags)
                    and all(stages[k]["readback_ok"] is True and stages[k]["channel_count"] == n + len(tags)
-                           and stages[k]["variable_count"] == m + len(tags) for k in ("memory", "saved")),
+                           and stages[k]["variable_count"] == m + len(new_names) for k in ("memory", "saved")),
                    "Pro 导入、内存或保存后全量回读失败")
             _check_root85(r)
         self.uncertain = False
         return r
 
 
+def _worker_map(paths, manifest):
+    with tempfile.TemporaryDirectory(prefix="pro-map-") as work:
+        _skill()[1].write_manifest(Path(work) / "source.json", manifest)
+        return _worker(Path(work), dict(op="map", paths=paths))
+
+
 def _catalog(bridge, manifest, selected=(), overrides=None):
     rows, variables, records = bridge.catalog()
     if manifest:
         paths = list(bridge.available_paths) if selected else list(records)
-        if selected and bridge._empty_root_aliases is not None:
-            # ProS7Native reads a detached single-CPU cache with no alias
-            # overrides. Its display root is PLC even if the saved empty G2
-            # tree or a configured native path still starts with the CPU name.
+        aliases = getattr(bridge, "root_aliases", {}) or bridge._empty_root_aliases or {}
+        target = bridge.cpu.split("/")[-1].casefold()
+        alias = next((v for k, v in aliases.items() if k.casefold() == target), None)
+        roots = {native_root(row["hmi_channel_path"]) for row in rows} - {None}
+        if alias is None and len(roots) == 1:
+            alias = next(iter(roots))
+        if selected and bridge._empty_root_aliases:
             def planned_path(path):
-                root, dot, rest = path.partition(".")
-                return bridge._empty_root_aliases.get(root, root) + dot + rest
+                root = native_root(path)
+                if not root:
+                    return path
+                return next((v for k, v in aliases.items() if root.casefold() == k.casefold()), root) + path[len(root):]
 
             paths = [planned_path(path) for path in paths]
             for item in selected:
                 item["tag"] = planned_path(item["tag"])
+                if alias and not overrides and len(aliases) == 1:
+                    root = native_root(item["tag"])
+                    item["tag"] = alias + item["tag"][len(root):] if root else alias + "." + item["tag"]
         elif selected and rows:
-            roots = {row["hmi_channel_path"].partition(".")[0] for row in rows}
-            _check(len(roots) == 1, "Pro 原厂通道根别名不唯一")
-            root, = roots
+            if overrides and bridge.binding.hmi_options.get("native_paths_file"):
+                saved = _worker_map(paths, manifest)
+                projected = pro_paths(overrides, (
+                    SimpleNamespace(hmi_channel_path=path, symbolic_path=saved.get(path, path))
+                    for path in records))
+                for item in selected:
+                    item["tag"] = projected.get(item["symbol"], item["tag"])
             for item in selected:
-                prefix, dot, suffix = item["tag"].partition(".")
-                _check(dot and prefix in (root, bridge.cpu, "PLC"), "Pro 选点根与存量设备不符")
-                item["tag"] = root + dot + suffix
-        with tempfile.TemporaryDirectory(prefix="pro-map-") as work:
-            _skill()[1].write_manifest(Path(work) / "source.json", manifest)
-            mapping = _worker(Path(work), dict(op="map", paths=paths + [t["tag"] for t in selected]))
+                prefix = native_root(item["tag"])
+                if alias and prefix not in roots and (not overrides or (prefix or "").casefold() == target):
+                    item["tag"] = alias + item["tag"][len(prefix):] if prefix else alias + "." + item["tag"]
+        # Other PLCs can expose the exact same DB and tag names. Preserve
+        # their raw paths for comparison, but never map them to this CPU.
+        if len(aliases) > 1 or len(roots) > 1:
+            _check(alias, "有多个 PLC 根节点，请按 CPU 指定目标")
+            paths = [path for path in paths if (native_root(path) or "").casefold() == alias.casefold()]
+            _check(all((native_root(t["tag"]) or "").casefold() == alias.casefold() for t in selected),
+                   "选中通道不属于当前 CPU")
+        mapping = _worker_map(list(dict.fromkeys(paths + [t["tag"] for t in selected])), manifest)
         for row in rows:
             path = row["hmi_channel_path"]
             row["symbolic_path"] = mapping.get(path, path)
@@ -1042,12 +1266,15 @@ def _catalog(bridge, manifest, selected=(), overrides=None):
             symbol = item["symbol"]
             choices = by_symbol.get(symbol, [])
             if choices and symbol not in (overrides or {}):
+                if alias and len(choices) > 1:
+                    choices = [p for p in choices if p.casefold().startswith(alias.casefold() + ".")]
                 _check(len(choices) == 1, f"Pro 原厂路径不唯一 {symbol}")
                 item["tag"] = choices[0]
             if bridge._empty_root_aliases is not None:
-                _check(item["tag"].startswith("PLC."), "Pro 选点根与单 CPU 空设备不符")
+                _check(native_root(item["tag"]) in bridge._empty_root_aliases.values(), "Pro 选点根与空设备不符")
             _check(mapping.get(item["tag"]) == symbol, "Pro 原厂路径与采集 PLC 符号不符")
-    return _channels(rows), variables, records
+    alias = alias if manifest else None
+    return _channels(rows, alias), variables, records
 
 
 def read_online(binding, *, raw_root=None, runner=None):
@@ -1075,7 +1302,7 @@ def read_inventory(binding, *, raw_root=None, runner=None):
             channels, info = _offline(binding, Path(work), target, sha, raw_root, inventory=True)
             rows = info["variables"]
             status_id = info["status_object_id"]
-            scan = scan_hmi_references(Path(work) / "input.MCP")
+            scan = scan_hmi_references(Path(work) / "input.MCP", skill_root=_bundled_root())
             _check(scan.project_family == "Pro" and scan.project_sha256 == sha == _sha(target),
                    "Pro 引用扫描与目录前像不一致")
     else:
@@ -1099,8 +1326,8 @@ def read_inventory(binding, *, raw_root=None, runner=None):
         name, ident = row["name"], row["native_id"]
         paths = tuple(bound[ident])
         report = scan.variables.get(key) if scan else None
-        system = (ident == status_id or name.startswith(("$", "@", "!"))
-                  or name.endswith(("通讯状态", "通信状态")) or bool(report and report.is_system))
+        system = (ident == status_id or row.get("is_system") is True or name.startswith("$")
+                  or bool(report and report.is_system))
         if report:
             _check(report.var_name == name and report.var_id == ident, "Pro 引用归属与 ObjData 不符")
             # Preserve device-qualified edges from every other device.
@@ -1121,8 +1348,7 @@ def _select_online(binding, items):
     selected = []
     for item in items:
         tag = item.new_tag
-        prefix = "PLC.Tags." + tag.container_name + "." if tag.container_kind == "plc_tag_table" else "PLC.Blocks."
-        path = overrides.get(tag.symbolic_path, prefix + tag.symbolic_path)
+        path = overrides.get(tag.symbolic_path) or native_path(binding, tag)
         entry = dict(symbol=tag.symbolic_path, tag=path, var_name=item.hmi_var_name)
         if binding.s7plus_direction_policy == "tia":
             entry["rw_dir"] = 2 if tag.access == "RW" else 0
@@ -1153,6 +1379,8 @@ def _execute_online(binding, items, target, sha, raw_root, dry_run, backup, runn
     source = _attest_online(bridge, manifest) if adds else "SimaticML"
     selected = _select_online(binding, adds)
     before, variables, prior = _catalog(bridge, manifest, selected, binding.hmi_options.get("native_paths"))
+    _check(all(not variables[i.hmi_var_name.casefold()].get("is_system") for i in updates),
+           "Pro 设备状态槽绑定的变量不能被改写")
     _upserts(updates, before, [], True)
     edits = [dict(alias=i.hmi_var_name, path=i.old_tag.hmi_channel_path, id=i.hmi_var_id,
                   kind=i.new_tag.mcgs_kind, before=variables[i.hmi_var_name.casefold()]["comment"],
@@ -1160,12 +1388,17 @@ def _execute_online(binding, items, target, sha, raw_root, dry_run, backup, runn
     for item, row in zip(adds, selected, strict=True):
         check_selection("mcgs_pro", binding.hmi_device, row["tag"], row["var_name"],
                         item.alias_locked, item.native_channel_path)
-        if item.new_tag.comment:
-            edits.append(dict(alias=item.hmi_var_name, path=row["tag"], id=None, kind=item.new_tag.mcgs_kind,
-                              before="", comment=notes.comment(item.new_tag.comment)))
+        existing = variables.get(item.hmi_var_name.casefold())
+        _check(not existing or (item.alias_locked and existing["native_type"] == item.new_tag.mcgs_kind
+                                and not existing.get("is_system")), "Pro 复用变量须明确同名、同类型且不属于系统槽位")
+        previous = existing.get("comment", "") if existing else ""
+        if item.new_tag.comment and notes.normalize_comment(previous) != notes.comment(item.new_tag.comment):
+            edits.append(dict(alias=item.hmi_var_name, path=row["tag"], id=existing["native_id"] if existing else None,
+                              kind=item.new_tag.mcgs_kind, before=previous, comment=notes.comment(item.new_tag.comment)))
+    edits = _unique_comments(edits)
     occupied = {row.canonical_key.casefold() for row in before}
     _check(_sha(target) == sha and all(i.canonical_key.casefold() not in occupied
-           and i.hmi_var_name.casefold() not in variables for i in adds), "Pro 前像变化、通道或变量别名已存在")
+           and (i.alias_locked or i.hmi_var_name.casefold() not in variables) for i in adds), "Pro 前像变化、通道或变量别名已存在")
     tags = [{k: v for k, v in entry.items() if k != "symbol"} for entry in selected]
     counts = len(before), len(variables)
     plan = dict(comment_count=len(edits))
@@ -1201,20 +1434,25 @@ def _execute_online(binding, items, target, sha, raw_root, dry_run, backup, runn
     proof_dir = bridge.last_evidence
     after, current, records = _catalog(bridge, manifest) if tags else (before, variables, prior)
     _check(len(after) == len(before) + len(adds)
-           and current.keys() - variables.keys() == {i.hmi_var_name.casefold() for i in adds}
+           and current.keys() - variables.keys() == {i.hmi_var_name.casefold() for i in adds} - variables.keys()
            and all(current.get(k) == value for k, value in variables.items())
            and all(k in records and all(records[k][f] == v for f, v in row.items() if f != "scalar_index")
                    for k, row in prior.items())
            and _sha(target) == bridge.expected_sha, "Pro 保存后独立目录增量不符")
     allocations = []
+    selection = {r["tag"]: r for r in selected}
     for row in report["planned_channels"] if report else ():
         key = row["tag"]
         actual = records[key]
         _check(actual["rw_dir"] == row["rw_dir"] and actual["data_type"] == row["data_type"]
                and planned[key]["native_type"] == row["native_type"] and planned[key]["rw_dir"] == row["rw_dir"],
                "Pro 在线类型或驱动方向读回与预检不同")
-        allocations.append(dict(path=key, hmi_name=row["var_name"], objdata_id=actual["var_id"],
+        allocations.append(dict(path=key, symbol=selection[key]["symbol"], hmi_name=row["var_name"], objdata_id=actual["var_id"],
                                 kind=row["native_type"], driver_rw_dir=actual["rw_dir"]))
+    for allocation in allocations:
+        name = allocation["hmi_name"].casefold()
+        if name in variables:
+            allocation["preserved_comment"] = variables[name].get("comment") or ""
     if edits:
         # Pro S7Plus import owns its save/Root85 cycle. Only its verified readback can
         # supply stable ObjData IDs for data-edit. Keep a single no-replay marker.
@@ -1231,6 +1469,11 @@ def _execute_online(binding, items, target, sha, raw_root, dry_run, backup, runn
                    and record["var_type"] == row["kind"] and current[key].get("comment") == row["before"],
                    "Pro 在线注释执行前 ID、类型或原文发生变化")
             expected[key] = dict(current[key], comment=row["comment"])
+        requested_comments = {r["alias"].casefold(): r["comment"] for r in edits}
+        for allocation in allocations:
+            name = allocation["hmi_name"].casefold()
+            if name in requested_comments:
+                allocation["preserved_comment"] = requested_comments[name]
         report = bridge.comments(edits, dry_run=False)
         proof_dir = bridge.last_evidence
         after, current, final_records = _catalog(bridge, manifest)
@@ -1254,8 +1497,12 @@ def execute_online(binding, items, *, raw_root, expected_sha256, dry_run=True, b
 
 
 def _dispatch(request):
-    sys.path[:0] = [str(_skill_root() / "scripts"), str(_skill_root() / "scripts/native")]
+    # File codecs belong to the engine release. Keep the configured transport,
+    # release pointer and live RPC client together even on a legacy install.
     op = request.get("op", "offline")
+    live = op in ("catalog", "device-catalog", "verify_root85", "comments")
+    scripts = (_skill_root() if live else _bundled_root()) / "scripts"
+    sys.path[:0] = [str(scripts), str(_bundled_root() / "scripts/native")]
     if op == "offline":
         return _offline_worker(request)
     if op in ("catalog", "device-catalog", "verify_root85", "comments"):
@@ -1264,7 +1511,8 @@ def _dispatch(request):
     import mcs_device_s7plus as codec
     manifest = native.load(Path.cwd() / "source.json")
     if op == "map":
-        return _match_catalog(codec, request["paths"], manifest)
+        from pro_s7plus_payload import table_manifest
+        return _match_catalog(codec, request["paths"], table_manifest(manifest, request["paths"]))
     _check(op == "attest", "未知 Pro 工作进程操作")
     from s7plus_native_source import _read_receipt
     cache, receipt = Path(request["cache"]), request["receipt"]

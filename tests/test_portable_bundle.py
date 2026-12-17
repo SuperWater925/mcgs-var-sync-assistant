@@ -24,7 +24,7 @@ def fixture(skill, rules):
     (business / "stu").mkdir(parents=True)
     bridge.mkdir()
     transport = {}
-    for filename in rules._BRIDGE_FILES:
+    for filename in ("client.exe","bridge.dll","hook.dll"):
         (bridge / filename).write_bytes(filename.encode())
         transport[filename] = rules._sha(bridge / filename)
     client, library, hook = transport
@@ -45,16 +45,17 @@ def fixture(skill, rules):
             inputs.append(dict(file=path.relative_to(skill).as_posix(), sha256=rules._sha(path)))
     write_json(engine.parent / "stu-engine-manifest.json", dict(
         file=engine.name, sha256=rules._sha(engine), family="stu", sources=inputs))
-    contract = {key: sha for key, (_, sha) in rules._PRO_INPUTS.items()}
+    contract = {key: rules._sha(skill / "assets/pro-native-bridge" / relative)
+                for key, relative in rules._PRO_INPUTS.items()}
     write_json(business / "portable-engine-manifest.json", dict(
         schema="mcgs-portable-engine-release/v1", file=pro.name, sha256=rules._sha(pro), **contract))
     write_json(root / "bundle.json", dict(
-        schema=rules.SCHEMA, release=rules._PORTABLE_RELEASE, portable=True, products=[],
+        schema=rules.SCHEMA, release="compatible-next", portable=True, products=[],
         bridge_artifacts="engine/bridge", business_engine=pro.relative_to(root).as_posix(),
         business_engines={"stu": engine.relative_to(root).as_posix()}))
     write_json(skill / "turnkey-location.json", dict(
-        schema=1, release=rules._PORTABLE_RELEASE, bundle_root="bundle", receiver_compilation_required=False,
-        stu_engine_source_sha256=rules._STU_SOURCE, stu_engine_sha256=rules._sha(engine),
+        schema=1, release="compatible-next", bundle_root="bundle", receiver_compilation_required=False,
+        stu_engine_source_sha256=rules.stu_engine_source_sha256(skill), stu_engine_sha256=rules._sha(engine),
         source_contract=contract, packaged_engine_sha256=rules._sha(pro)))
     return transport, rules._sha(pro), rules._sha(engine)
 
@@ -73,7 +74,7 @@ class PortableRelease(TestCase):
         for name in ("src", "profile"):
             rel = "assets/stu-native/" + name
             shutil.copytree(source / rel, self.skill / rel, ignore=shutil.ignore_patterns("__pycache__"))
-        for path, _ in rules._PRO_INPUTS.values():
+        for path in rules._PRO_INPUTS.values():
             rel = "assets/pro-native-bridge/" + path
             (self.skill / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / rel, self.skill / rel)
@@ -82,11 +83,7 @@ class PortableRelease(TestCase):
         (self.skill / "run.ps1").touch()
         self.enterContext(patch.object(paths, "_bundled_root", return_value=self.skill))
         transport, pro, engine = fixture(self.skill, rules)
-        manifests = {k: rules._sha(self.root / k) for k in rules._MANIFESTS}
-        self.enterContext(patch.multiple(rules, _PRO_SHA=pro, _STU_SHA=engine, _BRIDGE_FILES=transport,
-                                         _MANIFESTS=manifests))
-        self.enterContext(patch.object(stu, "ENGINE_SHA256", engine))
-        self.enterContext(patch.object(aliases, "PRO_LONG_ENGINE", pro))
+        self.pro_sha = pro
 
     def test_relocated_and_independent_of_cwd_and_cache(self):
         self.assertEqual(paths.bridge_root(), self.skill)
@@ -94,9 +91,10 @@ class PortableRelease(TestCase):
         self.assertEqual(stu._release(), (self.skill / "scripts/turnkey.py", self.root))
         self.assertTrue(aliases._installed_pro_bridge())
         self.assertTrue(aliases.check_online_budget("mcgs_pro", [{"var_name": "设" * 256}],
-                                                   engine_sha256=aliases.PRO_LONG_ENGINE))
+                                                   engine_sha256=self.pro_sha))
+        self.assertFalse(aliases._installed_pro_bridge("0" * 64))
         with self.assertRaises(ValueError):
-            aliases.check_online_budget("mcgs_pro", [{"var_name": "设" * 256}], engine_sha256="0"*64)
+            aliases.check_online_budget("mcgs_pro", [{"var_name": "设" * 256}], capabilities={})
         with patch.object(self.verifier, "default_cache", side_effect=AssertionError("global cache")):
             root, info = self.verifier.resolve(self.skill, allow_download=True)
             self.assertEqual(root, self.root)
@@ -104,6 +102,20 @@ class PortableRelease(TestCase):
             self.assertEqual(self.verifier.python_executable(root, info), Path(sys.executable).resolve())
         self.assertFalse((self.root / "runtime").exists())
         self.assertFalse((self.root / "vendor").exists())
+
+    def test_manifest_controls_future_transport_and_covers_new_components(self):
+        folder = self.root / "engine/bridge"
+        manifest = folder / "portable-bridge-manifest.json"
+        metadata = json.loads(manifest.read_bytes())
+        metadata["contract"] = metadata["identity"]["release"] = "next-transport"
+        resource = folder / "辅助资源.bin"
+        resource.write_bytes(b"inert")
+        metadata["artifacts"].append(dict(file=resource.name, sha256=self.verifier._sha(resource)))
+        write_json(manifest, metadata)
+        self.assertEqual(paths.portable_bundle(), self.root)
+        resource.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            paths.portable_bundle()
 
     def test_windows_powershell_fallback(self):
         shell = str(self.skill / "powershell.exe")
@@ -125,7 +137,7 @@ class PortableRelease(TestCase):
     def test_invalid_paths_do_not_fall_back_or_download(self):
         doc = json.loads(self.pointer.read_bytes())
         (self.skill.parent / "escape").mkdir()
-        for value in ("../escape", "..\\escape", "bundle/../bundle", "x:bundle", "/bad/../escape",
+        for value in ("../escape", "..\\escape", "x:bundle", "/bad/../escape",
                       "\\device", ".", "bundle.", "bundle:stream", "CON", "", None):
             with self.subTest(value=value):
                 write_json(self.pointer, dict(doc, bundle_root=value))
@@ -136,22 +148,21 @@ class PortableRelease(TestCase):
                     stu._release()
                 self.assertFalse(aliases._installed_pro_bridge())
 
+    def test_normalized_path_keeps_resolved_boundary(self):
+        self.assertEqual(self.verifier.pointer_root(self.pointer, "bundle/../bundle"), self.root)
+
     def test_junction_or_link_hiding_a_bundle(self):
         dest = self.skill.parent / "escaped"
         self.root.rename(dest)
         try:
             self.root.symlink_to(dest, target_is_directory=True)
         except OSError:
-            # Creating symlinks requires developer privileges on some Windows
-            # hosts. Exercise the reparse-point branch using stat metadata.
+            # Model the resolved destination when Windows cannot create links.
             self.root.mkdir()
-            lstat = Path.lstat
-            def attributes(path):
-                from types import SimpleNamespace
-                entry = lstat(path)
-                return (SimpleNamespace(st_mode=entry.st_mode, st_file_attributes=0x400)
-                        if path == self.root else entry)
-            self.enterContext(patch.object(Path, "lstat", attributes))
+            resolve = Path.resolve
+            def redirect(path, *args, **kwargs):
+                return dest if path == self.root else resolve(path, *args, **kwargs)
+            self.enterContext(patch.object(Path, "resolve", redirect))
         with self.assertRaisesRegex(ValueError, "link|junction"):
             self.verifier.pointer_root(self.pointer, "bundle")
 

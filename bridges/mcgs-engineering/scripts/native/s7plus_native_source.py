@@ -11,16 +11,15 @@ import tempfile
 
 from mcs_device_s7plus import (
     AGLINK_HEADER, CodecError, S7PlusChannel, S7PlusSelection, SymbolTree,
-    TlvContainer, checked_archive,
+    TlvContainer, checked_archive, check_tlv_ids, plc_roots, select_root, selection_cpu, apply_saved_aliases,
 )
-from s7plus_aglink import create_cache, sha256
+from s7plus_aglink import TIA_PROJECT, create_cache, sha256, stage_driver, storage_files
 
-PROBES = Path(__file__).with_name("s7plus_probes")
-DRIVER_FILES = (
-    "Siemens_S7plus_1200_1500_Tag.ui", "siemens_s7plus_1200_1500_tag.dll",
-    "AGLink40.dll", "libcrypto-3.dll", "libssl-3.dll",
-)
-SOURCE_SUFFIXES = {".ap20", ".ap21", ".zap21"}
+PROBES = Path(__file__).resolve().with_name("s7plus_probes")
+STU_SOURCES = PROBES.parents[2] / "assets" / "stu-native" / "src"
+PROBE_DEPENDENCIES = tuple(STU_SOURCES / name for name in (
+    "StuS7PlusRoleBinding.cs", "StuS7PlusCompanion.cs",
+))
 _ESCAPE = {"\\": "\\", "t": "\t", "r": "\r", "n": "\n"}
 _METADATA_ENV = {"S7PLUS_PROBE_METADATA": "1"}
 
@@ -105,10 +104,12 @@ def _read_receipt(receipt_path: Path, tia_project: Path | None, cache_path: Path
         source_digest = receipt.get("source_sha256", receipt.get("archive_sha256"))
         if sha256(tia_project) != source_digest:
             raise CodecError("cache receipt identifies a different TIA metadata/archive SHA")
-        if tia_project.suffix.casefold() in (".ap20", ".ap21"):
+        if not tia_project.suffix.casefold().startswith(".zap"):
             tracked = {key.replace("\\", "/"): value for key, value in receipt["staged_project_pre_post_sha256"].items()}
-            for component in ("System/PEData.plf", "System/PEData.idx"):
-                if sha256(tia_project.parent / component) != tracked.get(component):
+            components = {p.relative_to(tia_project.parent).as_posix() for p in storage_files(tia_project.parent)}
+            components.update(k for k in tracked if re.fullmatch(r"System/PEData[^/]*\.(?:plf|idx)", k, re.I))
+            for component in components:
+                if not (tia_project.parent / component).is_file() or sha256(tia_project.parent / component) != tracked.get(component):
                     raise CodecError(f"cache receipt identifies a different TIA component: {component}")
         matched_source = True
     return (cache_path or file), {
@@ -126,10 +127,10 @@ def _read_receipt(receipt_path: Path, tia_project: Path | None, cache_path: Path
 def prepare_selection(
     *, wd_raw: bytes, work_dir: Path, tia_project: Path | None = None, aglink_cache: Path | None = None,
     cache_receipt: Path | None = None, driver_dir: Path | None = None, tia_plc: str | None = None,
-    timeout: int = 60, project_family: str = "Stu",
+    timeout: int = 60, project_family: str = "Stu", selector=None, manifest=None,
 ) -> S7PlusSelection:
     """Read detached G2 outputs while keeping editor, active project and PLC untouched."""
-    archive = checked_archive(wd_raw, project_family=project_family)
+    archive = checked_archive(wd_raw, project_family=project_family).select(selector=selector)
     device = archive.target() if project_family == "Pro" else archive.device
     if device is None:
         raise CodecError("selected WndDevice row contains no S7Plus device")
@@ -138,14 +139,11 @@ def prepare_selection(
     tia_project = Path(tia_project).resolve(strict=True) if tia_project is not None else None
     aglink_cache = Path(aglink_cache).resolve(strict=True) if aglink_cache is not None else None
     cache_receipt = Path(cache_receipt).resolve(strict=True) if cache_receipt is not None else None
-    if tia_project is not None and tia_project.suffix.casefold() not in SOURCE_SUFFIXES:
-        raise CodecError("TIA input must be an isolated .ap20, .ap21, or .zap21 file")
+    if tia_project is not None and not TIA_PROJECT.fullmatch(tia_project.suffix):
+        raise CodecError("TIA input must be an isolated project, archive or local session")
     owner = archive.require_selection_source() if project_family == "Pro" else device.driver
-    if len(owner.project_list) != 1:
-        raise CodecError("selected S7Plus row must identify one target PLC")
-    plc_name = owner.project_list[0].name
-    if tia_plc is not None and tia_plc != plc_name:
-        raise CodecError(f"selected PLC {tia_plc!r} differs from the S7Plus device PLC {plc_name!r}")
+    previous_roots = plc_roots(owner.tree)
+    default = previous_roots[0].type_name if len(previous_roots) == 1 else None
 
     if not isinstance(timeout, int) or timeout <= 0:
         raise CodecError("native probe timeout must be a positive integer")
@@ -155,18 +153,9 @@ def prepare_selection(
     run_dir = out / "driver"
     run_dir.mkdir()
     vendor = (Path(driver_dir) if driver_dir is not None else Path(device.ui_path.value).parent).resolve(strict=True)
-    staged_hashes = {}
-    for filename in DRIVER_FILES:
-        expected = sha256(vendor / filename)
-        shutil.copyfile(vendor / filename, run_dir / filename)
-        staged_hashes[filename] = sha256(run_dir / filename)
-        if staged_hashes[filename] != expected or sha256(vendor / filename) != expected:
-            raise CodecError(f"Driver file changed while staging: {filename}")
     archived_ui = Path(device.ui_path.value)
-    original_ui_digest = sha256(archived_ui) if archived_ui.is_file() else None
-    if (project_family == "Pro" and driver_dir is not None and original_ui_digest is not None
-            and staged_hashes[DRIVER_FILES[0]] != original_ui_digest):
-        raise CodecError("Pro driver override differs from the selected device UI module")
+    staged_hashes = stage_driver(vendor, run_dir, ui=archived_ui.name)
+    original_ui_digest = sha256(archived_ui) if driver_dir is None and archived_ui.is_file() else None
     if cache_receipt is not None:
         cache_path, evidence = _read_receipt(cache_receipt, tia_project, aglink_cache)
     elif aglink_cache is not None:
@@ -194,44 +183,60 @@ def prepare_selection(
     channel_exe = run_dir / "NativeChannelProbe.exe"
     for executable in (tree_exe, channel_exe):
         source = PROBES / executable.with_suffix(".cs").name
-        _execute([str(csc), "/nologo", "/platform:x86", f"/out:{executable}", str(source)],
+        _execute([str(csc), "/nologo", "/platform:x86", "/reference:System.Core.dll",
+                  f"/out:{executable}", str(source), *map(str, PROBE_DEPENDENCIES)],
                  run_dir, out / (executable.stem + "_build.log"), timeout)
 
     native_inner = out / "native_inner.bin"
     _execute([str(tree_exe), str(run_dir), str(staged_cache), str(native_inner), "0"],
              run_dir, out / "native_tree.log", timeout)
     container = TlvContainer.parse(native_inner.read_bytes())
-    if tuple(item.entry_id for item in container.entries) != (1, 2, 3, 4, 5, 6, 7):
-        raise CodecError("native tree container has an unsupported layout")
+    check_tlv_ids(container, (3,))
     tree = SymbolTree.parse(container.get(3).payload)
-    root = tree.by_name()[tree.root]
-    if [member.type_name for member in root.members] != [plc_name]:
-        raise CodecError(f"native cache tree PLC differs from target {plc_name!r}")
-    old_root = owner.tree.by_name()[owner.tree.root]
-    aliases = {member.type_name: member.name for member in old_root.members}
-    for member in root.members:
-        member.name = aliases.get(member.type_name, member.name)
+    declared = (manifest or {}).get("plc") or {}
+    requested = tia_plc or (default if len(plc_roots(tree)) > 1 and not declared else None)
+    plc_name = selection_cpu(S7PlusSelection(cache, tree, ()), manifest, requested)
+    selected = select_root(tree, plc_name)
+    allow_rename = bool(tia_plc or declared)
+    prefixes = apply_saved_aliases(owner, tree, plc_name, allow_rename=allow_rename)
+    if project_family == "Pro":
+        from pro_s7plus_payload import align_tree
+        if owner.project_list and not owner.project_list[0].name:
+            # A blank project entry needs independent evidence from the saved cache.
+            prior, inner = out / "saved.aglink", out / "saved.bin"
+            prior.write_bytes(owner.cache)
+            _execute([str(tree_exe), str(run_dir), str(prior), str(inner), "0"],
+                     run_dir, out / "saved_tree.log", timeout)
+            align_tree(owner, SymbolTree.parse(TlvContainer.parse(inner.read_bytes()).get(3).payload))
+            owner.verify_channels(device.channels)
+        tree = align_tree(owner, tree, prefixes, cpu=plc_name, allow_rename=allow_rename, retired=set())
+    evidence["projected_prefixes"] = prefixes
     container.set_payload(3, tree.encode())
     adjusted = out / "inner_with_baseline_alias.bin"
     adjusted.write_bytes(container.encode())
 
-    query_paths = [".".join(parts) for parts, typ, _ in tree.iter_members() if typ is not None]
+    query_paths = [".".join(parts) for parts, typ, _ in tree.iter_members()
+                   if typ is not None and parts[0] == selected.name]
     if len(query_paths) != len(set(query_paths)) or any("\n" in path or "\r" in path for path in query_paths):
         raise CodecError("decoded native tree contains duplicate or unsafe query names")
     query = out / "query_paths.txt"
     query.write_text("\n".join(query_paths) + "\n", encoding="utf-8")
     probe = out / "native_channel_readback.tsv"
-    _execute([str(channel_exe), str(adjusted), f"@{query}"], run_dir, probe, timeout, metadata=True)
-    channels = _records(probe.read_bytes(), set(query_paths))
+    if query_paths:
+        _execute([str(channel_exe), str(adjusted), f"@{query}"], run_dir, probe, timeout, metadata=True)
+        channels = _records(probe.read_bytes(), set(query_paths))
+    else:
+        probe.write_bytes(b"")
+        channels = ()
     evidence.update({
         "project_family": project_family, "native_driver_directory": str(vendor),
         "native_driver_files_sha256": staged_hashes, "native_driver_override": driver_dir is not None,
         "device_ui_path": device.ui_path.value, "device_ui_sha256": original_ui_digest,
-        "native_plc_alias": root.members[0].name,
+        "native_plc_alias": selected.name,
         "native_probe_dir": str(out), "native_plc": plc_name,
         "tree_sha256": sha256(adjusted),
         "native_channel_readback_sha256": sha256(probe),
-        "native_ui_sha256": sha256(run_dir / DRIVER_FILES[0]),
+        "native_ui_sha256": next(v for k, v in staged_hashes.items() if k.casefold().endswith(".ui")),
         "native_dto_count": len(channels),
     })
     (out / "evidence.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

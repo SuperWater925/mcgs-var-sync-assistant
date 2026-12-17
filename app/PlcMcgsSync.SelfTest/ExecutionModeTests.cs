@@ -25,7 +25,7 @@ internal static class ExecutionModeTests
             Check(ExecutionBadge.AcceptsMode(binding, Mode(online)) && ExecutionBadge.AcceptsMode(binding, Mode(offline)),
                 platform + " 自动选择本平台在线或离线");
             Check(!ExecutionBadge.AcceptsMode(binding, Mode(other)) &&
-                !ExecutionBadge.AcceptsMode(binding, Mode("invalid")), platform + " 拒绝其他平台或未知回执");
+                ExecutionBadge.AcceptsMode(binding, Mode("new_route")), platform + " 校验目标平台且允许新增执行模式");
             Check(!ExecutionBadge.AcceptsMode(forced, Mode(offline)) &&
                 !ExecutionBadge.AcceptsMode(binding with { HmiMode = offline }, Mode(online)),
                 platform + " 强制模式禁止切换");

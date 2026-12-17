@@ -27,12 +27,16 @@ class StuDeleteContractTests(unittest.TestCase):
         self.assertEqual(stu.validate_delete_spec(DATA, json.dumps(full_data)), full_data)
 
     def test_system_variables(self):
-        for name in ('InputSTime', 'InputETime', 'InputUser1', 'InputUser2', 'inputUSER2'):
+        for name in ('$Sys', '$InputUser1'):
             with self.subTest(name=name):
                 self.assert_spec_rejected(DATA, {'variables': [{'name': 'v'}, {'name': name}]}, 'system_variable')
 
-    def test_protected_channel(self):
-        self.assert_spec_rejected(CHANNEL, dict(TAGS, channels=['PLC.Tags.x', '通讯状态']), 'protected_channel')
+    def test_status_and_reserved_looking_labels_need_native_identity(self):
+        variables = {'variables': [{'name': name} for name in ('InputSTime', 'InputETime', 'InputUser1',
+                                                               'inputUSER2', '!通信状态', '@通讯状态')]}
+        channels = dict(TAGS, channels=['Cell.Tags.x', '通讯状态'])
+        self.assertEqual(stu.validate_delete_spec(DATA, json.dumps(variables)), variables)
+        self.assertEqual(stu.validate_delete_spec(CHANNEL, json.dumps(channels)), channels)
 
     def test_force_referenced(self):
         for op, data in ((DATA, VARIABLES), (CHANNEL, TAGS)):

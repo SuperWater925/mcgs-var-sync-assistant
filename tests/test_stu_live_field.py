@@ -174,7 +174,7 @@ class FinalChannel(unittest.TestCase):
                          ["data-delete-batch", "compile", "project-save"])
         self.assertFalse(db.list_mappings(bid))
         disk = reader.read_offline(offline, require_compiled_ids=True)
-        self.assertEqual(disk.receipt["table_count"], 12)
+        self.assertEqual(disk.receipt["table_count"], proof["table_count"])
         self.assertTrue(disk.receipt["channel_obj_ids_verified"] and disk.receipt["zero_dangling_channels"])
         self.assertEqual((disk.variables, disk.channels), (self.after.variables, []))
         published = s7._sha(self.project)

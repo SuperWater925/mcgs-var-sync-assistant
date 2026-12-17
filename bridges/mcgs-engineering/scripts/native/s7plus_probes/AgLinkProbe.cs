@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using System.Runtime.InteropServices;
 
 internal static class AgLinkProbe
@@ -33,6 +34,27 @@ internal static class AgLinkProbe
             : "(unnamed)";
     }
 
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetShortPathName(string path, StringBuilder result, int capacity);
+
+    // The vendor uses ANSI filenames. Keep all filesystem work in Unicode,
+    // then pass an 8.3 path or a path relative to the private job folder.
+    static string AnsiPath(string file)
+    {
+        string parent = Path.GetDirectoryName(file), leaf = Path.GetFileName(file);
+        var shortName = new StringBuilder(32768);
+        uint size = GetShortPathName(parent, shortName, shortName.Capacity);
+        string candidate = size > 0 && size < shortName.Capacity ? Path.Combine(shortName.ToString(), leaf) : file;
+        if (Encoding.Default.GetString(Encoding.Default.GetBytes(candidate)) == candidate) return candidate;
+        string current = Environment.CurrentDirectory.TrimEnd('\\') + "\\";
+        if (file.StartsWith(current, StringComparison.OrdinalIgnoreCase))
+        {
+            string relative = file.Substring(current.Length);
+            if (Encoding.Default.GetString(Encoding.Default.GetBytes(relative)) == relative) return relative;
+        }
+        throw new IOException("AGLink requires an ANSI-compatible working directory.");
+    }
+
     static int Main(string[] args)
     {
         if (args.Length != 5 || (args[0] != "project" && args[0] != "cache"))
@@ -50,10 +72,11 @@ internal static class AgLinkProbe
         uint status;
         uint options = UInt32.Parse(args[4]);
         Console.WriteLine("mode={0} input={1} options={2}", args[0], input, options);
+        Environment.CurrentDirectory = Path.GetDirectoryName(input);
         if (args[0] == "project")
-            status = AGL_Symbolic_LoadTIAProjectSymbols(input, out root, options);
+            status = AGL_Symbolic_LoadTIAProjectSymbols(AnsiPath(input), out root, options);
         else
-            status = AGL_Symbolic_LoadAGLinkSymbolsFromFile(input, out root);
+            status = AGL_Symbolic_LoadAGLinkSymbolsFromFile(AnsiPath(input), out root);
         Console.WriteLine("load=0x{0:X8} root_nonnull={1} name={2}", status, root != IntPtr.Zero, StatusName(status));
         if (status != 0 || root == IntPtr.Zero)
             return 3;
@@ -63,15 +86,20 @@ internal static class AgLinkProbe
             uint children;
             uint childStatus = AGL_Symbolic_GetChildCount(root, out children);
             Console.WriteLine("child_count=0x{0:X8} count={1}", childStatus, children);
-            uint saveStatus = AGL_Symbolic_SaveAGLinkSymbolsToFile(root, output);
+            Environment.CurrentDirectory = Path.GetDirectoryName(output);
+            uint saveStatus = AGL_Symbolic_SaveAGLinkSymbolsToFile(root, AnsiPath(output));
             FileInfo saveFile = new FileInfo(output);
             Console.WriteLine("save=0x{0:X8} output_exists={1} output_bytes={2}",
                 saveStatus, saveFile.Exists, saveFile.Exists ? saveFile.Length : 0);
-            return saveStatus == 0 && saveFile.Exists && saveFile.Length > 0 ? 0 : 4;
+            if (childStatus != 0 || children == 0 || saveStatus != 0 || !saveFile.Exists || saveFile.Length == 0)
+                return 4;
         }
         finally
         {
-            Console.WriteLine("free=0x{0:X8}", AGL_Symbolic_FreeHandle(root));
+            uint freed = AGL_Symbolic_FreeHandle(root);
+            Console.WriteLine("free=0x{0:X8}", freed);
+            if (freed != 0) throw new InvalidDataException("AGLink cache release failed");
         }
+        return 0;
     }
 }

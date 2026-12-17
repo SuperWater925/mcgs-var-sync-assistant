@@ -8,7 +8,7 @@ from engine.adapters.plc.tabular_plc import guard_address_changes
 from engine.ir.models import CanonicalTagIR, DiffAction as Action, DiffItem, HmiChannelSnapshot
 from .diff_engine import build_plan, protect_additions
 from .stale_mappings import live_tag
-from .naming import channel_root, native_driver, native_path
+from .naming import channel_root, native_driver, native_path, pro_paths
 from .mapping_rules import TagFilterRuleSet, filter_tags, name_plan_additions
 from .reconciler import (ReconcileAction as State, build_adopted_mappings, cascade_target,
                          linked_channel_paths, observed_tier, reconcile, _system,
@@ -84,6 +84,14 @@ def _adoptable(entry, history, by_path):
 def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *, refresh=None):
     """Use verified current identities provisionally until adoption or commit."""
     refs = refs or {}
+    if binding.hmi_platform == "mcgs_pro" and native_driver(binding) == "siemens_s7plus":
+        options = dict(binding.hmi_options)
+        options.pop("saved_root_alias", None)
+        if options.get("native_paths_file"):
+            options["native_paths"] = pro_paths(options.get("native_paths", {}), channels)
+        if not channels and getattr(channels, "root_alias", None):
+            options["saved_root_alias"] = channels.root_alias
+        binding = replace(binding, hmi_options=options)
     history = {t.normalized_key: t for t in baseline}
     by_path = {t.hmi_channel_path.casefold(): t for t in baseline if t.hmi_channel_path}
     current = {t.normalized_key: t for t in tags}
@@ -149,7 +157,7 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
     inventory = reconcile(tags, observed, variables, refs, policy=binding.sync_policy,
                           binding=binding, detached=detached)
     matches = [e for e in inventory.items if _adoptable(e, history, by_path)
-               and len(bound[e.variable.var_id]) == 1]
+               and bound[e.variable.var_id]]
     adopted = build_adopted_mappings(replace(inventory, items=matches))
     adopted = [replace(t, alias_locked=True) if t.normalized_key in history
                and history[t.normalized_key].alias_locked else t for t in adopted]
@@ -233,6 +241,12 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
             else:
                 proof, detail = observed_tier(binding.sync_policy, ch, var, refs.get(item.hmi_var_name.casefold()),
                                                bound[old.hmi_var_id])
+                preserves_identity = item.action == Action.UPDATE_METADATA or (
+                    item.action in (Action.UPDATE_ACCESS, Action.UPDATE_TYPE)
+                    and item.new_tag.mcgs_kind == var.mcgs_kind)
+                if preserves_identity and not _system(var) and not _binding_error(ch, var):
+                    proof.update(blocked_by_references=False, execution_tier=item.execution_tier)
+                    detail = ""
                 # A clean scan cannot turn a disputed HMI direction or an
                 # unverified PLC type into an automatic write.
                 if item.action != Action.RENAME_CANDIDATE and item.execution_tier != "auto_apply":
@@ -247,22 +261,23 @@ def plan_inventory(binding, run_id, baseline, tags, channels, variables, refs, *
                                      + (f"，{detail}" if detail else "")))
                 continue
             try:
-                target = cascade_target(item.new_tag, ch, var, paths, () if online else ids, binding=binding)
+                target = cascade_target(item.new_tag, ch, var, paths, (), binding=binding)
                 if native_driver(binding):
                     item = replace(item, native_channel_path=native_path(binding, item.new_tag, channel_root([ch])))
                 destinations[target.casefold()].append(item.item_id)
                 method = "保持原变量 ID"
+                supported = old.mcgs_kind == item.new_tag.mcgs_kind
                 if online:
                     from engine.adapters.hmi.stu_inplace import valid_name
                     supported = (old.mcgs_kind == item.new_tag.mcgs_kind and
                                  (target == old.hmi_var_name or valid_name(target)))
                     method = ("原地修改，保留实时库行序" if supported else
                               "原厂不支持此项原地改名，将重建变量，行序和编号可能改变")
-                    owner = ids.get(target.casefold())
-                    if owner is not None and owner != old.hmi_var_id:
-                        depends[item.item_id] = owner
-                    if supported and target.casefold() != old.hmi_var_name.casefold():
-                        moving[old.hmi_var_id] = item
+                owner = ids.get(target.casefold())
+                if owner is not None and owner != old.hmi_var_id:
+                    depends[item.item_id] = owner
+                if supported and target.casefold() != old.hmi_var_name.casefold():
+                    moving[old.hmi_var_id] = item
                 item = replace(item, reason=f"默认同步修改通道和实时库变量名为「{target}」，{method}"
                                + (f"，{detail}" if detail else ""))
             except ValueError as exc:

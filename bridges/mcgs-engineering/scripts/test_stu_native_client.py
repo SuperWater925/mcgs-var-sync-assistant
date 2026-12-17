@@ -741,7 +741,7 @@ class StuNativeClientTests(unittest.TestCase):
         self.assertEqual(mismatch['mismatches'], ['registered_reference'])
         self.assertFalse(mismatch['automatic_retry'])
 
-    def test_reference_rename_requires_one_exact_strategy_consumer_or_no_registered_consumers(self):
+    def test_reference_rename_checks_each_selected_strategy_and_preserves_legacy_contract(self):
         selection = self.data_selector()
         old = {'target_linker': 'MCGS.实时数据库.十进制输入右上', 'status': 1,
                'first_reference_linker': 'MCGS.用户策略.记录窗口'}
@@ -770,6 +770,26 @@ class StuNativeClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.execute(stu.DATA_RENAME_COMMAND, spec=self.page_spec(
                 {key: value for key, value in options.items() if key != 'expected_consumer'}))
+
+        another = dict(consumer, block_id=11, block_name='第二策略', source_sha256_utf16le='3' * 64)
+        options.pop('expected_consumer')
+        options.update(expected_reference=dict(old, status=2), expected_consumers=[consumer, another])
+        second = 'MCGS.用户策略.第二策略'
+        report = dict(native, before_reference=options['expected_reference'],
+                      after_reference=dict(native['after_reference'], status=2),
+                      registered_incoming_edges=[*native['registered_incoming_edges'],
+                                                 {'source': second, 'target': old['target_linker']}],
+                      strategy_consumers=[dict(native['strategy_consumer'], source_linker=second,
+                                               block_id=11, block_name='第二策略', source_before_sha256_utf16le='3' * 64),
+                                          dict(native['strategy_consumer'], source_linker=old['first_reference_linker'])])
+        report.pop('strategy_consumer')
+        self.queue.submit.return_value = report
+        spec = self.page_spec(options)
+        self.assertEqual(stu.exit_status(self.execute(stu.DATA_RENAME_COMMAND, spec=spec)), 0)
+        self.queue.submit.return_value = dict(report, strategy_consumers=report['strategy_consumers'][:1])
+        self.assertEqual(self.execute(stu.DATA_RENAME_COMMAND, spec=spec)['mismatches'], ['registered_reference'])
+        with self.assertRaises(ValueError):
+            self.execute(stu.DATA_RENAME_COMMAND, spec=self.page_spec(dict(options, expected_consumers=[consumer, consumer])))
 
     def test_control_reference_rename_binds_the_label_and_checks_zero_edges_and_saves(self):
         selection = {'page_id': 1, 'page': 'AuditMain', 'top_level_path': [1],
@@ -821,13 +841,20 @@ class StuNativeClientTests(unittest.TestCase):
         self.assertEqual(stu.exit_status(self.execute(stu.SERIAL_EDIT_COMMAND, spec=spec)), 0)
         self.assertEqual(self.queue.submit.call_args.args[0]['options'], options)
         self.assertTrue(stu.serial_record_matches(dict(record, driver_key='通用串口父设备')))
-        self.assertFalse(stu.serial_record_matches(dict(record, driver_key='通用父设备_以太网')))
+        self.assertFalse(stu.serial_record_matches(dict(record, native_class='CDevHalTcpip')))
         self.queue.submit.return_value = dict(native, record=dict(after, child_driver_count=1))
         self.assertEqual(self.execute(stu.SERIAL_EDIT_COMMAND, spec=spec)['mismatches'], ['serial_device'])
         self.queue.submit.return_value = dict(native, original_check=dict(check, native_compile_verified=False, errors=1))
         self.assertEqual(self.execute(stu.SERIAL_EDIT_COMMAND, spec=spec)['mismatches'], ['serial_device'])
+        faster = dict(after, baud_rate=38400, native_codes=dict(after['native_codes'], baud_rate=9))
+        self.queue.submit.return_value = dict(native, record=faster)
+        edit = self.page_spec(dict(options, after=38400))
+        self.assertEqual(stu.exit_status(self.execute(stu.SERIAL_EDIT_COMMAND, spec=edit)), 0)
+        # The same channel is not proof of the requested rate.
+        self.queue.submit.return_value = native
+        self.assertEqual(self.execute(stu.SERIAL_EDIT_COMMAND, spec=edit)['mismatches'], ['serial_device'])
         with self.assertRaises(ValueError):
-            self.execute(stu.SERIAL_EDIT_COMMAND, spec=self.page_spec(dict(options, after=38400)))
+            self.execute(stu.SERIAL_EDIT_COMMAND, spec=self.page_spec(dict(options, after=0)))
 
     def test_control_rename_requires_the_complete_expected_consumer_set_and_saved_pages(self):
         chosen = {'page_id': 35, 'page': 'History', 'top_level_path': [1],
@@ -989,6 +1016,19 @@ class StuNativeClientTests(unittest.TestCase):
         self.assertEqual(self.execute(stu.DATA_READ_COMMAND, spec=spec)['mismatches'], ['variable_record'])
         self.queue.submit.return_value = self.receipt(stu.DATA_READ_COMMAND, record=self.data_record())
         self.assertEqual(stu.exit_status(self.execute(stu.DATA_READ_COMMAND, spec=spec)), 0)
+
+    def test_explicit_unsaved_data_edit_requires_consistent_receipt(self):
+        options = {**self.data_selector(), 'before': {'comment': ''}, 'after': {'comment': 'text'},
+                   'save': False, 'allow_dirty': True}
+        self.queue.submit.return_value = self.receipt(
+            stu.DATA_EDIT_COMMAND, status='applied_unsaved', read_only=False, write_attempted=True,
+            data_module_saved=False, project_saved=False, unselected_native_records_verified=True,
+            modified_fields=['comment'], record=self.data_record(**options['after']))
+        result = self.execute(stu.DATA_EDIT_COMMAND, spec=self.page_spec(options))
+        self.assertEqual(stu.exit_status(result), 0)
+        self.assertEqual(stu.exit_status(dict(result, project_saved=True)), 2)
+        result = self.execute(stu.DATA_EDIT_COMMAND, spec=self.page_spec(dict(options, save=True)))
+        self.assertEqual(result['mismatches'], ['variable_record'])
 
     def test_data_batch_updates_only_requested_metadata_with_one_save_per_scope(self):
         options = {**self.data_selector(), 'before': {'comment': '', 'unit': ''},
@@ -1468,6 +1508,8 @@ class StuNativeClientTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'xml_path must be an absolute path'):
             self.execute(stu.DEVICE_FREETAG_IMPORT_COMMAND, spec=self.page_spec({'device': '设备0', 'xml_path': 'rel.xml'}))
 
+    s7plus_device = '-装配站-A'
+
     def s7plus_source(self, name='symbols.aglink'):
         path = self.root / name
         path.touch()
@@ -1475,7 +1517,7 @@ class StuNativeClientTests(unittest.TestCase):
 
     def s7plus_receipt(self, operation, **fields):
         importing = operation == stu.DEVICE_S7PLUS_IMPORT_COMMAND
-        defaults = {'device': '设备0', 'saved': False, 'read_only': not importing,
+        defaults = {'device': self.s7plus_device, 'saved': False, 'read_only': not importing,
                     'write_attempted': importing, 'native_result_may_be_partial': False}
         defaults.update(aglink_loaded=True, apply_available=True, operation_phase='complete',
                         channels=[{'tag': 'PLC.Tags.Sample', 'rw_dir': 2,
@@ -1488,21 +1530,119 @@ class StuNativeClientTests(unittest.TestCase):
                             channels_added=1, channels_after_count=1, bound_channels_after_count=1)
         return self.receipt(operation, **(defaults | fields))
 
-    def test_s7plus_plan_probe_uses_read_only_options_and_defaults(self):
+    def s7plus_catalog(self, *names, **overrides):
+        devices = [
+            dict(name='Network', ui_module='Tcp.ui', is_tag_device=False),
+            dict(name='Sibling', ui_module='FreeTag.ui', is_tag_device=True),
+            *(dict(name=name, ui_path='Drivers/Siemens_S7-Plus.Tag.9.ui', is_tag_device=True)
+              for name in names),
+        ]
+        fields = dict(device_count=len(devices), total_device_count=len(devices),
+                      devices=devices, write_attempted=False)
+        return self.receipt(stu.DEVICE_CATALOG_COMMAND, **(fields | overrides))
+
+    def test_s7plus_selector_recognizes_plus_sign_and_ignores_backup_siblings(self):
+        catalog = self.s7plus_catalog('Target', 'Backup')
+        target, backup = catalog['devices'][-2:]
+        target['ui_path'] = r'Drivers\Siemens_S7+.Tag.9.UI'
+        del backup['ui_path']
+        backup['ui_module'] = 'Siemens_S7Plus.Tag.9.ui.bak'
+        for op in stu.DEVICE_S7PLUS_COMMANDS:
+            with self.subTest(op=op):
+                self.assertEqual(stu.select_tag_device(catalog, op), 'Target')
+        backup['ui_module'] = 'Siemens_S7Plus.Tag.9.ui'
+        with self.assertRaises(ValueError):
+            stu.select_tag_device(catalog, stu.DEVICE_S7PLUS_PLAN_COMMAND)
+
+    def test_s7plus_selector_never_imports_from_backup_or_directory_name(self):
+        spec = self.page_spec({'cache_file': self.s7plus_source()})
+        for driver in ('Siemens_S7Plus.Tag.9.ui.bak', 'Siemens_S7+.Tag.9.UI.BAK', 'S7Plus/Other.ui'):
+            with self.subTest(driver=driver):
+                catalog = self.s7plus_catalog('Only')
+                catalog['devices'][-1]['ui_path'] = driver
+                self.queue.submit.reset_mock()
+                self.queue.submit.return_value = catalog
+                with self.assertRaises(ValueError):
+                    self.execute(stu.DEVICE_S7PLUS_IMPORT_COMMAND, spec=spec)
+                self.queue.submit.assert_called_once()
+                self.assertEqual(self.queue.submit.call_args.args[0]['op'], stu.DEVICE_CATALOG_COMMAND)
+
+    def test_s7plus_plan_probe_uses_read_only_catalog_before_selecting_unique_device(self):
         plan = stu.DEVICE_S7PLUS_PLAN_COMMAND
         receipt = self.s7plus_receipt(plan, status='driver_probed', aglink_loaded=False, apply_available=False)
-        self.queue.submit.return_value = receipt
+        self.queue.submit.side_effect = [self.s7plus_catalog(self.s7plus_device), receipt]
         self.assertEqual(self.execute(plan), receipt)
         self.assertEqual(stu.exit_status(receipt), 0)
         expected = {
-            'device': '设备0', 'import_all': True, 'include_udts': False,
+            'device': self.s7plus_device, 'import_all': True, 'include_udts': False,
             'skip_existing_channels': True, 'auto_create_variables': True, 'bind_variables': True,
         }
-        self.queue.submit.assert_called_once_with({
-            'op': plan, 'expected_project': str(self.project), 'expected_engine_family': 'McgsStu',
+        identity = {
+            'expected_project': str(self.project), 'expected_engine_family': 'McgsStu',
             'expected_process_id': 17, 'expected_ui_thread_id': 34, 'expected_creation_filetime': 1234567890,
-            'options': expected,
-        }, 'stu-request', 9)
+        }
+        query, submit = self.queue.submit.call_args_list
+        self.assertEqual(query.args[0], dict(identity, op=stu.DEVICE_CATALOG_COMMAND))
+        self.assertNotEqual(query.args[1], 'stu-request')
+        self.assertEqual(query.args[2], 9)
+        self.assertEqual(submit.args, (dict(identity, op=plan, options=expected), 'stu-request', 9))
+
+    def test_freetag_empty_device_selects_only_the_matching_driver(self):
+        op = stu.DEVICE_FREETAG_IMPORT_COMMAND
+        options = {'device': '', 'xml_path': str(self.root / 'input.xml'), 'compile': False, 'save': True}
+        catalog = self.s7plus_catalog('Peer')
+        catalog['devices'][1].update(name='-Line B', ui_module='AM600.Free_Tag.3.ui')
+        result = self.receipt(op, read_only=False, status='imported_and_saved',
+                              native_result_may_be_partial=False, xml_loaded_and_parsed=True, tag_tree_updated=True)
+        self.queue.submit.side_effect = [catalog, result]
+        self.assertEqual(self.execute(op, spec=self.page_spec(options)), result)
+        lookup, write = self.queue.submit.call_args_list
+        self.assertEqual(lookup.args[0]['op'], stu.DEVICE_CATALOG_COMMAND)
+        self.assertEqual(write.args[0]['op'], op)
+        self.assertEqual(write.args[0]['options'], dict(options, device='-Line B'))
+
+    def test_s7plus_empty_device_resolves_only_after_verified_catalog(self):
+        spec = self.page_spec({'device': '', 'cache_file': self.s7plus_source()})
+        op = stu.DEVICE_S7PLUS_IMPORT_COMMAND
+        receipt = self.s7plus_receipt(op, status='imported_unsaved')
+        self.queue.submit.side_effect = [self.s7plus_catalog(self.s7plus_device), receipt]
+        self.assertEqual(self.execute(op, spec=spec), receipt)
+        query, submit = self.queue.submit.call_args_list
+        self.assertEqual(query.args[0]['op'], stu.DEVICE_CATALOG_COMMAND)
+        self.assertEqual(submit.args[0]['op'], op)
+        self.assertEqual(submit.args[0]['options']['device'], self.s7plus_device)
+        self.assertEqual(submit.args[0]['expected_engine_sha256'], self.connection.engine_sha)
+
+    def test_s7plus_ambiguous_incomplete_or_wrong_session_catalog_never_submits_import(self):
+        spec = self.page_spec({'cache_file': self.s7plus_source()})
+        for case, catalog in (
+            ('none', self.s7plus_catalog()),
+            ('multiple', self.s7plus_catalog('Left', 'Right')),
+            ('duplicate', self.s7plus_catalog('Sibling')),
+            ('truncated', self.s7plus_catalog('Left', total_device_count=10)),
+            ('other project', self.s7plus_catalog('Left', project_path=str(self.root / 'other.MCS'))),
+            ('other process', self.s7plus_catalog('Left', creation_filetime=111)),
+            ('attempted write', self.s7plus_catalog('Left', write_attempted=True)),
+        ):
+            with self.subTest(case=case):
+                self.queue.submit.reset_mock()
+                self.queue.submit.return_value = catalog
+                with self.assertRaises(ValueError):
+                    self.execute(stu.DEVICE_S7PLUS_IMPORT_COMMAND, spec=spec)
+                self.queue.submit.assert_called_once()
+                self.assertEqual(self.queue.submit.call_args.args[0]['op'], stu.DEVICE_CATALOG_COMMAND)
+
+    def test_s7plus_project_session_and_archive_extensions_passthrough(self):
+        for suffix in ('.ap14', '.AP15_1', '.ap35_2', '.Als25', '.ams30_1', '.ZAP21', '.zap42_3'):
+            with self.subTest(suffix=suffix):
+                source = self.s7plus_source('新建 工程' + suffix)
+                for op in stu.DEVICE_S7PLUS_COMMANDS:
+                    spec = self.page_spec({'project_file': source, 'device': self.s7plus_device})
+                    request = self.connection.request(op, self.project, spec=spec)
+                    self.assertEqual(request['options']['project_file'], source)
+                    self.assertEqual(request['options']['device'], self.s7plus_device)
+                    self.assertNotIn('cache_file', request['options'])
+        self.queue.submit.assert_not_called()
 
     def test_s7plus_plan_cli_preserves_exact_filter_and_normalizes_paths(self):
         plan = stu.DEVICE_S7PLUS_PLAN_COMMAND
@@ -1529,11 +1669,15 @@ class StuNativeClientTests(unittest.TestCase):
     def test_s7plus_import_cli_preserves_exact_tags_and_attests_engine(self):
         operation = stu.DEVICE_S7PLUS_IMPORT_COMMAND
         options = {
-            'cache_file': self.s7plus_source(),
-            'tags': [{'tag': 'PLC."配方.一"[0]', 'var_name': '配方_一'}, {'tag': 'PLC.启动'}],
+            'cache_file': self.s7plus_source(), 'device': self.s7plus_device,
+            'tags': [{'tag': 'CPU-02."配方.一"[0]', 'var_name': '配方_一'}, {'tag': 'CPU-02.启动', 'rw_dir': 1}],
         }
         spec = self.page_spec(options)
-        self.queue.submit.return_value = self.s7plus_receipt(operation, status='imported_unsaved')
+        channels = [dict(row, existing_channel=False, create_variable=True) for row in options['tags']]
+        self.queue.submit.return_value = self.s7plus_receipt(
+            operation, status='imported_unsaved', channels=channels, selected_count=2, planned_channels_added=2,
+            planned_variables_created=2, variables_created=2, channels_added=2, channels_after_count=2,
+            bound_channels_after_count=2)
         with patch.object(stu, 'bind', return_value=(self.layout, self.queue)), patch('builtins.print'):
             status = stu.main(['--connection', str(self.connection_file), operation, '--project',
                                str(self.project), '--spec', str(spec)])
@@ -1541,14 +1685,14 @@ class StuNativeClientTests(unittest.TestCase):
         request = self.queue.submit.call_args.args[0]
         self.assertEqual(request['expected_engine_sha256'], 'b' * 64)
         self.assertEqual(request['options'], {
-            **options, 'device': '设备0', 'import_all': True, 'include_udts': False,
+            **options, 'import_all': True, 'include_udts': False,
             'skip_existing_channels': True, 'auto_create_variables': True, 'bind_variables': True,
             'batch_size': 2000, 'save': False,
         })
         self.queue.submit.assert_called_once()
 
     def test_s7plus_import_accepts_batch_size_boundaries_and_explicit_flags(self):
-        for size in (1, 4500):
+        for size in (1, 12000, 0x7fffffff):
             with self.subTest(size=size):
                 options = {
                     'cache_file': self.s7plus_source(), 'import_all': True,
@@ -1557,12 +1701,12 @@ class StuNativeClientTests(unittest.TestCase):
                 request = self.connection.request(stu.DEVICE_S7PLUS_IMPORT_COMMAND, self.project,
                                                   spec=self.page_spec(options))
                 self.assertEqual(request['options'], {
-                    'device': '设备0', 'include_udts': False, 'skip_existing_channels': True, **options,
+                    'include_udts': False, 'skip_existing_channels': True, **options,
                 })
 
     def test_s7plus_import_rejects_noninteger_and_out_of_range_batch_sizes(self):
         source = {'cache_file': self.s7plus_source(), 'import_all': True}
-        for size in (0, 4501, -1, 1.0, True, '2000', None):
+        for size in (0, 1 << 31, -1, 1.0, True, '2000', None):
             with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'batch_size'):
                 self.execute(stu.DEVICE_S7PLUS_IMPORT_COMMAND, spec=self.page_spec(dict(source, batch_size=size)))
         self.queue.submit.assert_not_called()
@@ -1572,7 +1716,7 @@ class StuNativeClientTests(unittest.TestCase):
             (stu.DEVICE_S7PLUS_PLAN_COMMAND, {'symbols': []}),
             (stu.DEVICE_S7PLUS_PLAN_COMMAND, {'batch_size': 10}),
             (stu.DEVICE_S7PLUS_PLAN_COMMAND, {'save': False}),
-            (stu.DEVICE_S7PLUS_IMPORT_COMMAND, {'compile': False}),
+            (stu.DEVICE_S7PLUS_PLAN_COMMAND, {'compile': False}),
             (stu.DEVICE_S7PLUS_IMPORT_COMMAND, {'xml_path': str(self.root / 'plc.xml')}),
             (stu.DEVICE_S7PLUS_PLAN_COMMAND, []),
         )
@@ -1587,7 +1731,7 @@ class StuNativeClientTests(unittest.TestCase):
                      'bind_variables', 'save'):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
                 self.execute(stu.DEVICE_S7PLUS_IMPORT_COMMAND, spec=self.page_spec({**source, flag: 1}))
-        for name in ('', '\t', '设备\0', None, 0):
+        for name in (' ', '\t', '设备\0', None, 0):
             with self.subTest(device=name), self.assertRaisesRegex(ValueError, 'device'):
                 self.execute(stu.DEVICE_S7PLUS_PLAN_COMMAND, spec=self.page_spec({'device': name}))
         self.queue.submit.assert_not_called()
@@ -1598,7 +1742,9 @@ class StuNativeClientTests(unittest.TestCase):
             ('project_file', {'project_file': 'relative.ap20'}),
             ('cache_file', {'cache_file': 'relative.agl'}),
             ('cache_out', {'cache_out': 'relative.aglink'}),
-            ('.apNN', {'project_file': str(self.root / 'a.zap21')}),
+            ('project_file', {'project_file': self.s7plus_source('a.zap21.tmp')}),
+            ('project_file', {'project_file': self.s7plus_source('a.ap21_')}),
+            ('existing file', {'project_file': str(self.root / 'missing.zap21')}),
             ('.aglink', {'cache_file': str(self.root / 'a.agl')}),
             ('existing file', {'cache_file': str(self.root / 'missing.aglink')}),
             ('cache_file', {'cache_file': None}),
@@ -1629,7 +1775,7 @@ class StuNativeClientTests(unittest.TestCase):
                 self.execute(command, spec=self.page_spec(options))
         self.queue.submit.assert_not_called()
 
-    def test_s7plus_rejects_invalid_filter_rows_and_conflicting_variable_names(self):
+    def test_s7plus_rejects_invalid_filter_rows_and_system_variable_names(self):
         source = {'cache_file': self.s7plus_source()}
         cases = (
             ('path_prefixes', 'A', 'path_prefixes'),
@@ -1638,12 +1784,11 @@ class StuNativeClientTests(unittest.TestCase):
             ('path_prefixes', ['...'], 'non-empty'),
             ('path_prefixes', ['PLC.\0'], 'path_prefixes'),
             ('path_prefixes', [True], 'path_prefixes'),
-            ('tags', [], 'tags'),
             ('tags', ['A'], 'tag must be an object'),
             ('tags', [{'native_type': 1, 'tag': 'A'}], 'tag must be an object'),
             ('tags', [{'var_name': 'A'}], 'tag must be non-empty'),
             ('tags', [{'tag': 'A'}, {'tag': 'A'}], 'unique'),
-            ('tags', [{'tag': 'A', 'var_name': 'A'}, {'tag': 'B', 'var_name': 'a'}], 'var_name'),
+            ('tags', [{'tag': 'A', 'var_name': '$Internal'}], 'var_name'),
             ('tags', [{'tag': 'A', 'var_name': ''}], 'var_name'),
             ('tags', [{'tag': 'A', 'var_name': None}], 'var_name'),
             ('tags', [{'tag': 'A', 'var_name': '𠀀' * 129}], 'var_name'),
@@ -1652,6 +1797,27 @@ class StuNativeClientTests(unittest.TestCase):
         for key, value, reason in cases:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, reason):
                 self.execute(stu.DEVICE_S7PLUS_PLAN_COMMAND, spec=self.page_spec({**source, key: value}))
+        self.queue.submit.assert_not_called()
+
+    def test_s7plus_explicit_empty_selection_never_expands_to_all(self):
+        source = {'cache_file': self.s7plus_source(), 'tags': []}
+        for op in stu.DEVICE_S7PLUS_COMMANDS:
+            for overrides in ({}, {'import_all': True}, {'import_all': False}):
+                with self.subTest(op=op, overrides=overrides):
+                    request = self.connection.request(op, self.project, spec=self.page_spec(source | overrides))
+                    self.assertEqual(request['options']['tags'], [])
+                    self.assertIs(request['options']['import_all'], False)
+        self.queue.submit.assert_not_called()
+
+    def test_s7plus_distinct_channels_can_share_user_variables(self):
+        for first, second in (('A', 'a'), ('@共享', '@共享'), ('!通信状态', '!通信状态'), ('𠀀' * 128, '备用')):
+            tags = [{'tag': 'Line-A.Tags.T.X', 'var_name': first}, {'tag': 'Line-A.Tags.T.Y', 'var_name': second}]
+            spec = self.page_spec({'cache_file': self.s7plus_source(), 'tags': tags})
+            for op in stu.DEVICE_S7PLUS_COMMANDS:
+                with self.subTest(op=op, first=first):
+                    options = self.connection.request(op, self.project, spec=spec)['options']
+                    self.assertEqual(options['tags'], tags)
+                    self.assertTrue(options['bind_variables'])
         self.queue.submit.assert_not_called()
 
     def test_s7plus_accepts_prefix_and_tag_union_and_requires_binding_for_aliases(self):
@@ -1670,12 +1836,12 @@ class StuNativeClientTests(unittest.TestCase):
         source = {'cache_file': self.s7plus_source()}
         request = self.connection.request(plan, self.project, spec=self.page_spec(source))
         self.assertIs(request['options']['import_all'], True)
-        for value in (0, 2):
+        for value in (0, 1, 2):
             selected = [{'tag': 'PLC.Tags.Sample', 'rw_dir': value}]
             request = self.connection.request(plan, self.project, spec=self.page_spec({**source, 'tags': selected}))
             self.assertEqual(request['options']['tags'], selected)
             self.assertIs(request['options']['import_all'], True)
-        for value in (True, False, -1, 1, 3, "0", None):
+        for value in (True, False, -1, 1.0, 3, "0", None):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'rw_dir'):
                 self.connection.request(plan, self.project,
                                         spec=self.page_spec({**source, 'tags': [{'tag': 'A', 'rw_dir': value}]}))
@@ -1683,7 +1849,7 @@ class StuNativeClientTests(unittest.TestCase):
     def test_s7plus_rejects_native_direction_and_batch_mismatch(self):
         operation = stu.DEVICE_S7PLUS_IMPORT_COMMAND
         source = self.s7plus_source()
-        spec = self.page_spec({'cache_file': source, 'batch_size': 200,
+        spec = self.page_spec({'device': self.s7plus_device, 'cache_file': source, 'batch_size': 200,
                                'tags': [{'tag': 'PLC.Tags.Sample', 'rw_dir': 0}]})
         self.queue.submit.return_value = self.s7plus_receipt(operation, status='imported_unsaved')
         result = self.execute(operation, spec=spec)
@@ -1705,7 +1871,7 @@ class StuNativeClientTests(unittest.TestCase):
     def test_s7plus_plan_checks_receipt_read_only_and_attempted_write(self):
         operation = stu.DEVICE_S7PLUS_PLAN_COMMAND
         self.queue.submit.return_value = self.s7plus_receipt(operation, status='planned', read_only=False)
-        mismatch = self.execute(operation)
+        mismatch = self.execute(operation, spec=self.page_spec({'device': self.s7plus_device}))
         self.assertEqual(mismatch['mismatches'], ['read_only'])
         self.assertFalse(mismatch['automatic_retry'])
         self.assertEqual(stu.exit_status(mismatch), 1)
@@ -1714,7 +1880,7 @@ class StuNativeClientTests(unittest.TestCase):
 
     def test_s7plus_import_preserves_partial_receipt_and_rejects_unattested_outcomes(self):
         operation = stu.DEVICE_S7PLUS_IMPORT_COMMAND
-        spec = self.page_spec({'cache_file': self.s7plus_source(), 'import_all': True})
+        spec = self.page_spec({'device': self.s7plus_device, 'cache_file': self.s7plus_source(), 'import_all': True})
         receipt = self.s7plus_receipt(operation, status='imported_unsaved')
         self.assertEqual(stu.exit_status(dict(receipt, native_result_may_be_partial=True)), 2)
         self.assertEqual(stu.exit_status(dict(receipt, status='starting')), 2)
@@ -1728,9 +1894,27 @@ class StuNativeClientTests(unittest.TestCase):
         self.assertFalse(result['automatic_retry'])
         self.queue.submit.assert_called_once()
 
+    def test_s7plus_qualified_target_uses_path_and_leaf_receipt(self):
+        op = stu.DEVICE_S7PLUS_IMPORT_COMMAND
+        data = dict(cache_file=self.s7plus_source(), device="LAN/-dev", cpu="CPU-02", allow_dirty=True,
+                    root_aliases={"CPU-02": "校验.2"}, reuse_existing_obj=True, compile=False)
+        response = self.s7plus_receipt(op, status="imported_unsaved", device="-Dev", full_path=["lan", "-Dev"])
+        self.queue.submit.return_value = response
+        self.assertEqual(self.execute(op, spec=self.page_spec(data)), response)
+        self.queue.submit.return_value = dict(response, full_path=["Bus", "-Dev"])
+        self.assertIn("device", self.execute(op, spec=self.page_spec(data))["mismatches"])
+
+    def test_empty_selection_requires_unchanged_read_only_receipt(self):
+        receipt = self.s7plus_receipt(stu.DEVICE_S7PLUS_IMPORT_COMMAND, status="no_changes", read_only=True,
+                                      tree_published=False, write_attempted=False, channels=[], selected_count=0,
+                                      planned_variables_created=0, planned_channels_added=0, variables_created=0,
+                                      channels_added=0, channels_after_count=0, bound_channels_after_count=0)
+        self.assertEqual(stu.exit_status(receipt), 0)
+        self.assertNotEqual(stu.exit_status(dict(receipt, write_attempted=True)), 0)
+
     def test_s7plus_import_rejects_unexpected_device_or_save_result(self):
         operation = stu.DEVICE_S7PLUS_IMPORT_COMMAND
-        spec = self.page_spec({'cache_file': self.s7plus_source(), 'import_all': True})
+        spec = self.page_spec({'device': self.s7plus_device, 'cache_file': self.s7plus_source(), 'import_all': True})
         receipt = self.s7plus_receipt(operation, status='imported_and_saved', saved=True, device='设备1')
         self.queue.submit.return_value = receipt
         result = self.execute(operation, spec=spec)
@@ -1742,10 +1926,11 @@ class StuNativeClientTests(unittest.TestCase):
 
     def test_s7plus_import_timeout_uses_request_result_without_replay(self):
         operation = stu.DEVICE_S7PLUS_IMPORT_COMMAND
-        spec = self.page_spec({'cache_file': self.s7plus_source(), 'import_all': True})
+        spec = self.page_spec({'device': self.s7plus_device, 'cache_file': self.s7plus_source(), 'import_all': True})
         state = {'request_id': 'stu-request', 'queue_request_sha256': 'd' * 64}
         self.queue.submit.side_effect = QueueTimeout(state)
         first = self.execute(operation, spec=spec)
+        self.assertEqual(self.queue.submit.call_args.args[0]['op'], operation)
         self.assertEqual(first['transport_state'], state)
         self.assertFalse(first['automatic_retry'])
         receipt = self.s7plus_receipt(operation, status='imported_unsaved')

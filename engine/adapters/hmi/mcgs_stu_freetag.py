@@ -10,7 +10,7 @@ from dataclasses import replace
 import hashlib
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -39,6 +39,27 @@ def _require(value, message):
         raise ValueError(message)
 
 
+_NOT_PROVIDED = object()
+
+
+def _table_count(export, expected=_NOT_PROVIDED):
+    tables = export.fp.get("fingerprints")
+    _require(isinstance(tables, dict) and {"System", "WndDevice"} <= tables.keys()
+             and (expected is _NOT_PROVIDED or type(expected) is int and expected == len(tables)),
+             "Stu 核心表缺失或表数与指纹不一致")
+    return len(tables)
+
+
+def _is_freetag(ui_path):
+    from engine.adapters.hmi.driver_registry import classify_ui_driver
+    if classify_ui_driver(ui_path).driver_id == "inovance_freetag":
+        return True
+    # Unknown vendor/version on a read-only catalog. Any mutation still
+    # goes through the explicit driver compatibility check.
+    module = str(ui_path or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return module.endswith(".ui") and "freetag" in re.sub(r"[\s._-]", "", module)
+
+
 def _sha(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -52,7 +73,13 @@ def _symbol(name):
 def _check_types(codec, tree):
     for entry in tree.types:
         if entry.kind == 0:
-            spec = codec.resolve_iec_type(entry.name)
+            try:
+                spec = codec.resolve_iec_type(entry.name)
+            except codec.CodecError:
+                # Unused extension rows have no binding to validate.
+                if any(leaf.type_name == entry.name for leaf in tree.flatten()):
+                    raise
+                continue
             _require((entry.tcode, entry.byte_size) == (spec.tcode, spec.byte_size),
                      f"FreeTag IEC 类型码或字节数不匹配 {entry.name}")
 
@@ -61,34 +88,36 @@ def _decode(codec, wd, od, request):
     from engine.adapters.hmi.mcgs_stu_bridge import _verify_archive_driver
 
     device = request["device"]
-    archive = codec.WndDeviceArchive.parse(wd)
-    _verify_archive_driver(request, archive.ui_path.value)
+    archive = codec.WndDeviceArchive.parse(wd, device, request.get("full_path"))
+    if request.get("changes"):
+        _verify_archive_driver(request, archive.ui_path.value)
     _check_types(codec, archive.type_tree)
     version, objects = codec.parse_objdata_blob(od)
-    _require(archive.driver_name.value.casefold() == DRIVER.casefold()
-             and PureWindowsPath(archive.ui_path.value).name.casefold() == DRIVER.casefold() + ".ui"
-             and archive.dev_name.value == device and archive.encode() == wd
+    _require(_is_freetag(archive.ui_path.value) and archive.encode() == wd
              and codec.serialize_objdata_blob(od, version, objects) == od,
              "FreeTag 设备、驱动或归档回环不匹配")
     stats = archive.validate(objects)
     names = {o.name.value.casefold(): o for o in objects}
     status = status_id(archive.system_channel, names)
     rows = []
-    for ch, leaf in zip(archive.channels, archive.type_tree.flatten(), strict=True):
-        obj = names[ch.hmi_name.value.casefold()]
-        _require(ch.rw_dir in (0, 1, 2) and binding_matches(ch, obj),
+    leaves = {leaf.plc_tag: leaf for leaf in archive.type_tree.flatten()}
+    for ch in archive.channels:
+        leaf = leaves[ch.plc_tag.value]
+        obj = names.get(ch.hmi_name.value.casefold())
+        _require(ch.rw_dir in (0, 1, 2) and (not ch.hmi_name.value or binding_matches(ch, obj)),
                  "FreeTag 通道方向或绑定变量不一致")
-        rows.append(dict(path=leaf.plc_tag, name=obj.name.value, var_id=obj.id, kind=obj.kind,
-                         tcode=leaf.tcode, type_name=leaf.type_name, comment=obj.comment.value,
+        rows.append(dict(path=leaf.plc_tag, name=obj.name.value if obj else "", var_id=obj.id if obj else None,
+                         kind=ch.obj_kind, tcode=leaf.tcode, type_name=leaf.type_name,
+                         comment=obj.comment.value if obj else None,
                          rw_dir=ch.rw_dir, raw_id=ch.obj_id, bound_flag=ch.bound_flag))
-    meta = dict(device_name=device, driver=DRIVER, ui_path=archive.ui_path.value,
+    meta = dict(device_name=archive.dev_name.value, driver=archive.driver_name.value, ui_path=archive.ui_path.value,
                 variable_count=len(objects), channel_count=len(rows),
                 bound_count=stats["bound_obj_id_channels"], unbound_count=stats["unbound_obj_id_channels"],
-                resolved_by_name=len(rows), roundtrip_equal=True, status_variable_id=status)
+                resolved_by_name=sum(bool(r["name"]) for r in rows), roundtrip_equal=True, status_variable_id=status)
     return archive, version, objects, dict(rows=rows, receipt=meta)
 
 
-def _verify_delta(result, expected, sha, after, row_key, preview):
+def _verify_delta(result, expected, sha, after, row_key, preview, *, target=None):
     applied, audit, compared = result
     for key in ("preflight_passed", "committed", "all_unlisted_fields_unchanged",
                 "all_original_rows_preserved", "all_written_values_reread_equal"):
@@ -99,7 +128,10 @@ def _verify_delta(result, expected, sha, after, row_key, preview):
     checks = [d for d in audit.get("freetag_devices_checked", []) if str(d.get("row_key")) == row_key]
     # Stu audit raises if ObjData does not round-trip and reports object_count.
     # Its Pro-only objects_roundtrip_equal field is absent for Stu.
-    _require(audit.get("supported_archives_roundtrip") is True and audit.get("unsupported") == []
+    if target is not None:
+        checks = [target]
+    _require((target is not None or audit.get("supported_archives_roundtrip") is True
+              and audit.get("unsupported") == [])
              and audit.get("object_count") == preview["variable_count"] and len(checks) == 1
              and checks[0].get("channel_count") == preview["channel_count"]
              and checks[0].get("roundtrip_equal") is True,
@@ -108,11 +140,11 @@ def _verify_delta(result, expected, sha, after, row_key, preview):
     actual = {(c["table"], str(c["key"]), c["field"]): (c["before"], c["after"])
               for c in changes if c["action"] == "field_changed"}
     _require(actual == expected and compared["count"] == len(changes) == len(expected),
-             "独立 12 表差异超出补丁或与其指纹不符")
+             "独立全表差异超出补丁或与其指纹不符")
 
 
 def _plan(native, codec, export, work, request, wd, od, decoded):
-    """Use sync-tags-offline for tree merging, then prove reviewed aliases and comments too."""
+    """Merge only selected leaves, then prove reviewed aliases and comments too."""
     row = request["row"]
     old, _, objects, _ = decoded
     adds = {r["tag"]: r for r in request["changes"] if r["add"]}
@@ -123,42 +155,58 @@ def _plan(native, codec, export, work, request, wd, od, decoded):
     old_names = {o.name.value.casefold() for o in objects}
     _require(not old_names.intersection(r["name"].casefold() for r in adds.values()), "新增变量名与已有对象冲突")
     if adds:
-        folder = work / "native"
-        report = native.sync_tags_offline(export, work / "symbols.xml", folder, device_row=row,
-                                          explicit_tags=list(adds), xml_mode="incremental",
-                                          bind_mode="native-import", rw_mode="native-rw")
+        report = codec.plan_freetag_sync(
+            wd_raw=wd, od_raw=od, xml_path=work / "symbols.xml", device_name=old.dev_name.value,
+            full_path=old.leaf.path, explicit_tags=list(adds), xml_mode="incremental",
+            hmi_name_overrides={path: r["name"] for path, r in adds.items()},
+            bind_mode="native-import", rw_mode="from-xml",
+            reuse_existing_obj=len({r["name"].casefold() for r in adds.values()}) < len(adds))
         _require(all(report["proofs"].get(k) is True for k in PROOFS)
                  and report["effective_xml_mode"] == "incremental" and report["bind_mode"] == "native-import"
-                 and report["rw_mode"] == "native-rw" and report["added_channel_count"] ==
-                 report["allocated_object_count"] == len(adds) and report["reused_object_count"] == 0,
+                 and report["rw_mode"] == "from-xml" and report["added_channel_count"] == len(adds)
+                 and report["allocated_object_count"] + report["reused_object_count"] == len(adds),
                  "FreeTag 原始增量证明或选点数量不符")
-        candidate = (folder / f"WndDevice_{row}_lbObjects.bin").read_bytes()
-        data = (folder / "System_ObjData_lbContext.bin").read_bytes()
+        candidate, data = report["new_wd_raw"], report["new_od_raw"]
     else:
         candidate, data = wd, od
     doc, version, new_objects, _ = _decode(codec, candidate, data, request)
     by_name = {o.name.value.casefold(): o for o in new_objects}
-    _require(len(new_objects) == len(objects) + len(adds), "ObjData 实际增量不符")
+    _require(len(new_objects) == len(objects) + len({r["name"].casefold() for r in adds.values()}), "ObjData 实际增量不符")
     paths = {c.plc_tag.value for c in doc.channels}
     _require(paths == old_channels.keys() | adds.keys(), "不允许隐式增删其他路径")
     original_comments = {}
+    protected = {o.id for o in objects if o.name.value.startswith("$") or getattr(o, "is_system", False)}
+    if updates:
+        # Status aliases need not resemble the device name. Include status
+        # slots from other parents and windows before touching any comment.
+        for key in export.fp["fingerprints"]["WndDevice"]:
+            window = (old.window if str(key) == str(row) else
+                      codec.StuWindow.parse(export.blob("WndDevice", key, "lbObjects")))
+            for leaf in window.leaves:
+                status = leaf.status
+                if status.hmi_name.value and (obj := by_name.get(status.hmi_name.value.casefold())):
+                    protected.add(obj.id)
+                if status.obj_id not in (0, 0xffffffff):
+                    protected.add(status.obj_id)
     for ch in doc.channels:
         path = ch.plc_tag.value
-        obj = by_name[ch.hmi_name.value.casefold()]
+        obj = by_name.get(ch.hmi_name.value.casefold())
         if path in old_channels:
             original = old_channels[path]
             _require(replace(ch, ch_index=original.ch_index).encode() == original.encode(),
                      f"已有通道记录发生非预期变化 {path}")
             if path in updates:
                 r = updates[path]
-                _require((obj.id, obj.name.value, obj.kind, normalize_comment(obj.comment.value), ch.rw_dir)
-                         == (r["id"], r["name"], r["kind"], r["old_comment"], r["rw_dir"]),
+                _require(obj and obj.id not in protected
+                         and (obj.id, obj.name.value, obj.kind, ch.rw_dir)
+                         == (r["id"], r["name"], r["kind"], r["rw_dir"])
+                         and normalize_comment(original_comments.get(obj.id, obj.comment).value) == r["old_comment"],
                          f"更新前像不符 {path}")
-                original_comments[obj.id] = obj.comment
+                original_comments.setdefault(obj.id, obj.comment)
                 obj.comment = codec.obj_arch.new_string(r["comment"])
         else:
             r = adds[path]
-            _require(obj.kind == r["kind"] and (ch.obj_id, ch.bound_flag, ch.rw_dir) == (0, 0, 2),
+            _require(obj.kind == r["kind"] and (ch.obj_id, ch.bound_flag, ch.rw_dir) == (0, 0, r["rw_dir"]),
                      f"原厂导入字段不符 {path}")
             ch.hmi_name = codec.MfcString.new(r["name"])
             obj.name = codec.obj_arch.new_string(r["name"])
@@ -174,11 +222,13 @@ def _plan(native, codec, export, work, request, wd, od, decoded):
     for obj in original_objects:
         if obj.id in original_comments:
             obj.comment = original_comments[obj.id]
-    _require(check.encode() == wd and codec.serialize_objdata_blob(new_od, v, original_objects) == od,
+    restored_od = codec.serialize_objdata_blob(od, v, original_objects)
+    _require(native.wrapped_like(wd, native.unwrapped(check.encode())) == wd
+             and native.wrapped_like(od, native.unwrapped(restored_od)) == od,
              "别名和注释合并后逆向字节还原失败")
     proofs = dict.fromkeys(PROOFS, True)
     plan = dict(new_wd_raw=new_wd, new_od_raw=new_od, proofs=proofs, added_channel_count=len(adds),
-                updated_metadata_count=len(updates), bind_mode="native-import", rw_mode="native-rw")
+                updated_metadata_count=len(updates), bind_mode="native-import", rw_mode="from-xml")
     patch = native.write_device_patch(export, row, work / "patch", wd, od, plan, driver_family="inovance-freetag")
     return Path(patch["manifest"]), preview, proofs
 
@@ -205,8 +255,7 @@ def _run_archive(request, skill, native, codec):
         export = native.Export(info["export_directory"])
         _require(info["source_unchanged"] is True and info["project_family"] == "Stu"
                  and info["sha256"] == digest == _sha(path) == export.index["sha256"]
-                 and info["table_count"] == len(export.fp["fingerprints"]) == 12,
-                 "McgsStu 基线或 12 表指纹不完整")
+                 and _table_count(export, info["table_count"]), "McgsStu 基线或指纹不完整")
         return info, export
 
     def blobs(export):
@@ -229,7 +278,7 @@ def _run_archive(request, skill, native, codec):
     decoded = _decode(codec, wd, od, request)
     result = decoded[3]
     info = result["receipt"]
-    info.update(table_count=12, device_row=row, project_sha256=sha, source_sha256=sha,
+    info.update(table_count=_table_count(export), device_row=row, project_sha256=sha, source_sha256=sha,
                 preflight_passed=False, committed=False)
     if not request["changes"]:
         info["reader"] = "jet4"
@@ -246,7 +295,7 @@ def _run_archive(request, skill, native, codec):
                  *([] if dry else ["-Commit", "-ExportAfter", work / "committed"]))
     _require(applied["preflight_passed"] is True and applied["committed"] is (not dry)
              and applied["input_sha256"] == sha == _sha(path), "ACE 事务预检或源摘要不符")
-    info.update(proofs=proofs, preflight_passed=True, bind_mode="native-import", rw_mode="native-rw",
+    info.update(proofs=proofs, preflight_passed=True, bind_mode="native-import", rw_mode="from-xml",
                 xml_mode="incremental", planned_channel_count=len(preview["rows"]))
     added = {change["tag"] for change in request["changes"] if change["add"]}
     info["pending_native_bindings"] = [
@@ -260,10 +309,16 @@ def _run_archive(request, skill, native, codec):
     independent, reread = baseline(out, "independent", after)
     audit = native.audit(reread)
     compared = ps("compare", "-Left", base["fingerprints"], "-Right", independent["fingerprints"])
-    _verify_delta((applied, audit, compared), expected, sha, after, row, preview["receipt"])
     _, _, objects, actual = _decode(codec, *blobs(reread), request)
+    _require(actual == preview and audit["input_sha256"] == after and audit["object_count"] == len(objects),
+             "独立回读与候选或文件身份不符")
+    # Generic audit may classify a versioned, compressed or multi-device
+    # window as opaque. Supply the independently decoded target's proof.
+    _verify_delta((applied, audit, compared), expected, sha, after, row, preview["receipt"],
+                  target=actual["receipt"])
     ids = {r["var_id"] for r in actual["rows"] if r["path"] in added}
-    _require(len(ids) == len(added) and all(obj.kind in (1, 2, 3) and obj.tail == [0, 2, 0]
+    _require(len(ids) == len({r["name"].casefold() for r in request["changes"] if r["add"]})
+             and all(obj.kind in (1, 2, 3) and obj.tail == [0, 2, 0]
              and obj.suffix[4] == 1 for obj in objects if obj.id in ids), "FreeTag 新增变量原厂字段异常")
     _require(actual == preview, "提交后重新读取的通道或变量与候选不符")
     info.update(before_channel_count=info["channel_count"], before_variable_count=info["variable_count"])
@@ -302,7 +357,8 @@ def _channel(row):
         if tc == 6:
             canonical = ""
         length = None
-    _require(kind == row["kind"] and type(row["var_id"]) is int and row["name"],
+    _require(kind == row["kind"] and (type(row["var_id"]) is int and row["name"]
+                                     or row["var_id"] is None and not row["name"]),
              f"通道与变量绑定不符 {symbol}")
     return HmiChannelSnapshot(canonical_key="ifa::" + symbol, symbolic_path=symbol,
                               hmi_channel_path=row["path"], hmi_var_id=row["var_id"],
@@ -318,9 +374,9 @@ def _selected(items, xml, *, online=False):
     for item in items:
         tag, old = item.new_tag, item.old_tag
         add = item.action == DiffAction.ADD
-        _require((add and old is None or not online and item.action == DiffAction.UPDATE_METADATA and old)
-                 and not item.requires_reference_check and not item.hmi_references,
-                 "FreeTag 仅支持经核准的新增和离线注释更新，禁止隐式删改或改名")
+        _require((add and old is None and not item.requires_reference_check and not item.hmi_references)
+                 or (item.action == DiffAction.UPDATE_METADATA and old),
+                 "FreeTag 仅支持经核准的新增和注释更新，禁止隐式删改或改名")
         _require(tag and tag.platform == "inovance_ifa" and tag.eligibility == "eligible"
                  and tag.external_visible is not False and tag.external_accessible is not False
                  and tag.canonical_key == item.canonical_key == "ifa::" + tag.symbolic_path
@@ -330,17 +386,14 @@ def _selected(items, xml, *, online=False):
                  and normalize_iec(leaf["type_name"]) == (tag.canonical_type, tag.mcgs_kind, tag.string_length),
                  f"选点类型或权限与符号 XML 不一致 {tag.symbolic_path}")
         if online:
-            # device-freetag-import consumes the XML permissions. It has no
-            # per-channel rw_dir override. Never represent a native RW channel
-            # as a forced read-only channel, or accept unproven PLC protection.
-            _require(tag.rw_dir in (None, 2) and (tag.access == "RW" and tag.external_writable is not False
-                     or tag.access == "RO" and tag.external_writable is False),
-                     f"FreeTag 在线导入仅支持原厂通道方向，无法保证指定的读写权限 {tag.symbolic_path}")
+            _require(tag.rw_dir in (None, leaf["rw_dir"]) and
+                     (tag.access == "RO" or tag.external_writable is not False),
+                     f"FreeTag 通道方向与 XML 不符 {tag.symbolic_path}")
             _require(not item.native_channel_path or item.native_channel_path == leaf["path"],
                      "FreeTag 原厂通道与批准的 PLC 路径不符")
         name = item.hmi_var_name
         comment = checked_comment(tag.comment)
-        _require(name and name.strip() == name and "\0" not in name,
+        _require(name and name.strip() == name and "\0" not in name and not name.startswith("$"),
                  "无效变量名称或注释")
         if not add:
             _require(old.canonical_key == tag.canonical_key and old.hmi_var_name == name
@@ -352,9 +405,14 @@ def _selected(items, xml, *, online=False):
                              kind=tag.mcgs_kind, name=name, comment=comment,
                              add=add, id=None if add else old.hmi_var_id,
                              old_comment=None if add else normalize_comment(old.comment),
-                             rw_dir=2 if add else old.rw_dir))
-    _require(selected and len({s["tag"].casefold() for s in selected}) ==
-             len({s["name"].casefold() for s in selected}) == len(selected), "选择为空或存在重复路径或别名")
+                             rw_dir=leaf["rw_dir"] if add else old.rw_dir))
+    _require(selected and len({s["tag"].casefold() for s in selected}) == len(selected),
+             "选择为空或存在重复路径")
+    shared = {}
+    for spec in selected:
+        key = spec["name"].casefold()
+        signature = spec["kind"], spec["comment"], spec["id"], spec["name"]
+        _require(shared.setdefault(key, signature) == signature, "共享变量的类型、注释或身份不一致")
     return selected
 
 
@@ -388,13 +446,11 @@ class McgsStuFreeTagBridge:
         self._uncertain = False
 
     @staticmethod
-    def _target(binding, *, online=False):
-        _require(binding.plc_platform == "inovance_ifa" and binding.hmi_platform == "mcgs_stu"
-                 and binding.hmi_device.strip() and not binding.hmi_device.startswith("-"),
-                 "仅支持指定的 iFA → McgsStu FreeTag 设备")
+    def _target(binding, *, online=False, writing=True):
+        _require(binding.hmi_platform == "mcgs_stu", "需要 McgsStu FreeTag 设备")
         mode = "online_stu" if online else "offline_mcs"
         _require(binding.hmi_mode == mode, f"FreeTag 需要已解析的 {mode} 绑定")
-        writable(binding, required=True)
+        writable(binding, required=writing)
         if not online:
             assert_offline_available(binding)
         return _path(local_project_path(binding.hmi_project_path))
@@ -405,27 +461,28 @@ class McgsStuFreeTagBridge:
 
     def _offline(self, binding, work, target, sha, changes, dry):
         row = str(binding.hmi_options.get("device_row", 1))
-        _require(re.fullmatch(r"[1-9]\d*", row), "无效的 iWndDevID")
+        _require(re.fullmatch(r"\d+", row), "无效的 iWndDevID")
         source = work / "source.MCS"
         shutil.copyfile(target, source)
         _require(_sha(source) == sha, "读取前工程发生变化")
         result = self._worker(work, row=row, sha=sha, device=binding.hmi_device, changes=changes,
-                              dry_run=dry, driver_context=_driver_context(binding))
+                              dry_run=dry, driver_context=_driver_context(binding),
+                              full_path=binding.hmi_options.get("full_path"))
         info = result["receipt"]
-        if "ui_path" in info:
+        if "ui_path" in info and changes:
             from .driver_registry import verify_ui_driver
             verify_ui_driver(binding, info["ui_path"])
-        _require(info["device_name"] == binding.hmi_device and info["driver"] == DRIVER
-                 and info.get("device_row", row) == row
-                 and info["table_count"] == 12 and info["source_sha256"] == sha == _sha(target)
+        _require((not binding.hmi_device or info["device_name"].casefold() == binding.hmi_device.casefold())
+                 and _is_freetag(info.get("ui_path") or info["driver"]) and info.get("device_row", row) == row
+                 and info["table_count"] >= 2 and info["source_sha256"] == sha == _sha(target)
                  and info["roundtrip_equal"] is True and info["channel_count"] == len(result["rows"]),
-                 "离线回执归属、12 表或源文件摘要不符")
+                 "离线回执归属、核心表或源文件摘要不符")
         info.update(simulated=False, execution_mode="offline_mcs_freetag", native_compile_verified=False)
         return result
 
     def read_offline(self, binding) -> list[HmiChannelSnapshot]:
         self.last_receipt = {}
-        target = self._target(binding)
+        target = self._target(binding, writing=False)
         with tempfile.TemporaryDirectory(dir=self.root) as name:
             result = self._offline(binding, Path(name), target, _sha(target), [], True)
             channels = [_channel(r) for r in result["rows"]]
@@ -504,12 +561,16 @@ class McgsStuFreeTagBridge:
         """FreeTag sync mutates memory even with --no-save. Never call it for preview."""
         connection = binding.hmi_options.get("connection")
         _require(connection and Path(connection).is_absolute(), "缺少已有 Stu 连接回执的绝对路径")
-        common = ["--connection", str(connection), "--project", str(self._target(binding, online=True)),
+        project = self._target(binding, online=True, writing=op in ("sync", "project-save"))
+        common = ["--connection", str(connection), "--project", str(project),
                   "--timeout", "180"]
         command = [*_ps(self.skill), "sync-plc-online"]
         folder = Path(directory).resolve()
         if op == "sync":
-            return [*command, "sync", *common, "--device", binding.hmi_device,
+            from .stu_bindings import device_selector
+            target = device_selector(binding.hmi_device, binding.hmi_options)
+            device = (["--device=" + target] if target.startswith("-") else ["--device", target])
+            return [*command, "sync", *common, *device,
                     "--xml", str(folder / "symbols.xml"), "--tags-file", str(folder / "tags.json"),
                     "--out-dir", str(folder), "--skip-existing-channels", "--no-save"]
         _require(op in ("device-catalog", "data-catalog", "project-save"), "不支持的在线操作")
@@ -519,7 +580,7 @@ class McgsStuFreeTagBridge:
 
     def read_online(self, binding, *, xml_path=None, records=None) -> list[HmiChannelSnapshot]:
         self.last_receipt = {}
-        target = self._target(binding, online=True)
+        target = self._target(binding, online=True, writing=False)
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             session = _FreeTagSession(self, binding, Path(directory))
             if xml_path is not None:
@@ -537,7 +598,8 @@ class McgsStuFreeTagBridge:
                 trace.preimage = (binding, session._last_catalogs)
             self.last_receipt = dict(execution_mode="online_stu_freetag", simulated=False,
                                      native_compile_verified=False, committed=False, project_sha256=sha,
-                                     channel_count=len(rows), variable_count=len(variables))
+                                     channel_count=len(rows), variable_count=len(variables),
+                                     protected_variable_ids=sorted(session.protected_ids))
             return rows
 
     def execute_online(self, binding, items, *, xml_path, expected_sha256, backup=None,
@@ -549,6 +611,25 @@ class McgsStuFreeTagBridge:
         reuse = dict(reuse or {})
         self.last_receipt = {}
         items = list(items)
+        if any(i.action == DiffAction.UPDATE_METADATA for i in items):
+            # Comments use the ID-preserving data editor. Never submit them
+            # to the driver's channel-import operation.
+            from .stu_comments import comment_executor
+            additions = [i for i in items if i.action == DiffAction.ADD]
+
+            def append(**kw):
+                return self.execute_online(binding, additions, xml_path=xml_path,
+                                           expected_sha256=expected_sha256, run_id=run_id,
+                                           retiring_channels=retiring_channels, reuse=reuse, **kw)
+
+            with tempfile.TemporaryDirectory(dir=self.root) as folder:
+                execute = comment_executor(binding, items, dict(snapshot_sha256=expected_sha256, run_id=run_id),
+                                           Path(folder), add=append if additions else None)
+                result = execute(dry_run=True)
+                if not dry_run:
+                    result = execute(dry_run=False, backup=backup)
+                self.last_receipt = result.receipt
+                return result
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             work = Path(directory)
             target, specs, xml = self._stage(binding, items, work, xml_path, expected_sha256,
@@ -565,7 +646,7 @@ class McgsStuFreeTagBridge:
             info = dict(execution_mode="online_stu_freetag", simulated=False,
                         project_closed=False, project_reopened=False,
                         preflight_passed=True, requires_replan=bool(retiring_channels),
-                        direction_policy="native-rw", plc_read_only_count=sum(i.new_tag.access == "RO" for i in items),
+                        direction_policy="from-xml", plc_read_only_count=sum(i.new_tag.access == "RO" for i in items),
                         project_sha256=expected_sha256, native_compile_verified=False, committed=False)
             if dry_run:
                 return self._receipt(items, channels, [], info, run_id, True)
@@ -591,13 +672,14 @@ class McgsStuFreeTagBridge:
             try:
                 # The native import counts the complete device vector, including
                 # a protected status row when the editor exposes one.
-                session.import_and_check(len(items), session.native_channel_count, len(variables), len(reuse))
+                compile_delta = session.import_and_check(len(items), session.native_channel_count, len(variables), len(reuse),
+                                                         distinct=len({r["name"].casefold() for r in specs}))
                 memory = session.snapshot()
                 session.verify(before, memory, specs)
                 _verify_requested(memory[0], items, specs, pending_note=True)
                 _check_backup(target, expected_sha256, backup, online=True)
                 # Do not force a rewrite/compaction of an unchanged ObjData table.
-                created = len(items) - len(reuse)
+                created = len({r["name"].casefold() for r in specs}) - len(reuse)
                 saved = session._call("project-save", spec={"save_device": True, "save_data": created > 0})
                 session._check_save(saved, data=created > 0)
                 _add_save_proof(saved, info)
@@ -607,10 +689,13 @@ class McgsStuFreeTagBridge:
                 upserts = _verify_requested(current[0], items, specs, pending_note=True)
                 after = _sha(target)
                 _require(after != expected_sha256, "未能验证 Stu 工程落盘")
-                info.update(project_sha256=after, native_compile_verified=True, errors=0,
+                if compile_delta:
+                    info.update(compile_delta=compile_delta, new_errors=compile_delta["new_errors"])
+                errors = compile_delta["errors_after"] if compile_delta else 0
+                info.update(project_sha256=after, native_compile_verified=errors == 0, errors=errors,
                             committed=True, catalog_readback=True, independent_readback=False,
-                            created_variable_count=len(items) - len(reuse), reused_variable_count=len(reuse),
-                            allocated_object_count=len(items) - len(reuse),
+                            created_variable_count=created, reused_variable_count=len(reuse),
+                            allocated_object_count=created,
                             channel_count=len(current[0]),
                             variable_count=len(current[1]))
                 # The native data-edit setter requires a clean, saved data module.
@@ -688,59 +773,71 @@ class _FreeTagSession(StuBridge):
         _require(devices.get("read_only") is True and not devices.get("write_attempted")
                  and len(rows) == devices.get("device_count") == devices.get("total_device_count"),
                  "FreeTag 设备目录不完整")
-        matches = [d for d in rows if d["name"] == self.device]
-        _require(len(matches) == 1 and matches[0].get("is_tag_device") is True
-                 and PureWindowsPath(matches[0]["ui_path"]).name.casefold() == DRIVER.casefold() + ".ui",
-                 "设备或驱动不匹配")
+        binding = getattr(self, "binding", None)
+        path = getattr(binding, "hmi_options", {}).get("full_path")
+
+        def path_key(value):
+            return ("/".join(value) if isinstance(value, (list, tuple)) else str(value)).casefold()
+        matches = [d for d in rows if (not self.device or d["name"].casefold() == self.device.casefold())
+                   and d.get("is_tag_device") and _is_freetag(d.get("ui_path"))
+                   and (not path or not (d.get("full_path") or d.get("path"))
+                        or path_key(d.get("full_path") or d["path"]) == path_key(path))]
+        _require(len(matches) == 1, "设备或驱动不匹配，或有多个同名设备，请指定完整设备路径")
         dev = matches[0]
-        self._verify_ui(dev["ui_path"], module=dev.get("ui_module"))
+        self.device = dev["name"]
+        if binding is not None and getattr(binding, "hmi_device", self.device) != self.device:
+            self.binding = replace(binding, hmi_device=self.device)
+        if binding is not None and writable(binding):
+            self._verify_ui(dev["ui_path"], module=dev.get("ui_module"))
         self.native_channel_count = len(dev["channels"])
+        self.native_bound_count = sum(bool(ch.get("var_name")) for ch in dev["channels"])
         _require(self.native_channel_count == dev.get("channel_count")
-                 == dev.get("bound_channel_count", self.native_channel_count), "FreeTag 通道目录不完整")
+                 and dev.get("bound_channel_count", self.native_bound_count) == self.native_bound_count,
+                 "FreeTag 通道目录不完整")
         catalog = self.data_catalog()
         self._last_catalogs = devices, catalog
         records = catalog["records"]
         if reuse:
-            from .stu_delete_capability import ENGINE_SHA256
             from .stu_python import check_reuse
-            _require(catalog["engine_sha256"] == ENGINE_SHA256 and catalog["data_module_dirty"] == 0,
-                     "FreeTag 复用要求 v2 在线桥和已保存的实时数据库")
+            _require(not catalog.get("data_module_dirty"), "请先保存要复用变量的实时数据库")
             check_reuse(reuse, records, {s["name"]: s["kind"] for s in specs}, rows)
-        self.bound_name_count = len({c["var_name"].casefold() for c in dev["channels"]})
+        self.bound_name_count = len({c["var_name"].casefold() for c in dev["channels"] if c["var_name"]})
         variables = {r["name"].casefold(): (r["native_id"], r["native_type"], r.get("comment"),
                                           r["name"], r["index"], r.get("unit"), r.get("initial_text"))
                      for r in records}
         channels, seen, indices, metadata = [], set(), set(), []
         status = None
-        status_name = self.device + "_通讯状态"
-        for index, ch in enumerate(dev["channels"]):
+        _require(len(variables) == len(records), "FreeTag 实时库含歧义名称")
+        from .stu_bindings import protected_ids, valid_vector_indices
+        _require(valid_vector_indices(dev["channels"]), "FreeTag 通道位置缺失或重复")
+        self.protected_ids = protected_ids(rows, records)
+        for ch in dev["channels"]:
             path, alias = ch["tag_name"], ch["var_name"]
             # BatchLinkChannels addresses the native vector. Saved channel
             # numbers are distinct identities, and may retain gaps after delete.
             pos = ch["ch_index"]
-            symbol = _symbol(path)
-            _require(path and symbol.casefold() not in seen and type(ch["vector_index"]) is int
-                     and index == ch["vector_index"] and type(pos) is int and pos not in indices
-                     and (0 <= pos <= 0x7fffffff or pos == -2) and alias.casefold() in variables,
-                     "FreeTag 通道索引或绑定不完整")
-            seen.add(symbol.casefold())
+            _require(type(pos) is int and pos not in indices and (0 <= pos <= 0x7fffffff or pos == -2)
+                     and (not alias or alias.casefold() in variables), "FreeTag 通道索引或绑定不完整")
             indices.add(pos)
-            var_id, kind, comment, name, *_ = variables[alias.casefold()]
-            _require(name == alias and type(ch["var_type"]) is int and kind == ch["var_type"],
-                     "FreeTag 绑定类型或名称不匹配")
-            if pos == -2 or path == "通讯状态" or name == status_name:
-                _require(pos == -2 and path == "通讯状态" and name == status_name and kind in (1, 2),
-                         "FreeTag 通讯状态槽身份不一致")
+            var_id, kind, comment, name, *_ = (variables[alias.casefold()] if alias
+                                              else (None, ch["var_type"], None, ""))
+            _require(type(ch["var_type"]) is int and kind == ch["var_type"], "FreeTag 绑定类型不匹配")
+            if pos == -2:
+                _require(not alias or kind in (1, 2), "FreeTag 通讯状态槽类型不符")
                 status = dict(ch)
                 continue
-            metadata.append((path, ch.get("extra_name"), ch.get("comment"), pos, index))
+            symbol = _symbol(path)
+            _require(path and symbol.casefold() not in seen, "FreeTag 路径缺失或重复")
+            seen.add(symbol.casefold())
+            metadata.append((path, ch.get("extra_name"), ch.get("comment"), pos, ch["vector_index"]))
             leaf = self.xml.get(symbol) if self.xml is not None else None
             if (path, alias, var_id, kind, ch["rw_dir"]) in retiring_channels:
                 leaf = None
-            elif self.xml is not None:
-                _require(leaf and leaf["kind"] == kind and leaf["tcode"] == ch["data_type"],
-                         f"PLC 变量表未覆盖现有通道 {path} 或其类型已改变。请核对此通道未选中或被拦截的删除、替换项后再同步。")
-            channels.append(_channel(dict(path=path, name=alias, var_id=var_id, kind=kind, comment=comment,
+            elif leaf and (leaf["kind"] != kind or leaf["tcode"] != ch["data_type"]):
+                # An unrelated channel may be missing or have a new PLC
+                # type. Report the actual HMI subtype without borrowing XML.
+                leaf = None
+            channels.append(_channel(dict(path=path, name=name, var_id=var_id, kind=kind, comment=comment,
                                           type_name=leaf["type_name"] if leaf else None,
                                           tcode=ch["data_type"], rw_dir=ch["rw_dir"])))
         others = [(d["name"], d.get("ui_path"), d.get("channels")) for d in rows if d is not dev]
@@ -761,7 +858,7 @@ class _FreeTagSession(StuBridge):
         _require(records.keys() == variables.keys() | {r["name"].casefold() for r in specs}
                  and all(records[k] == v for k, v in variables.items()), "已有变量发生改变或新增变量不符")
 
-    def import_and_check(self, count, previous, variables, reused=0):
+    def import_and_check(self, count, previous, variables, reused=0, *, distinct=None):
         report = self.invoke("sync")
         _require(report.get("ok") is True and report["device"] == self.device and not report["errors"]
                  and Path(report["project"]).resolve() == Path(self.project).resolve(), "在线同步回执身份不符")
@@ -770,7 +867,7 @@ class _FreeTagSession(StuBridge):
         imported = stages["device_freetag_import"]
         self._identity(imported, "device-freetag-import")
         self._verify_ui(imported["ui_path"], module=imported.get("ui_module"))
-        created = count - reused
+        created = (count if distinct is None else distinct) - reused
         # The native count covers *all* distinct variable names encountered
         # across the device vector, including preserved bindings and status.
         if reused:
@@ -780,27 +877,32 @@ class _FreeTagSession(StuBridge):
                      "FreeTag 复用对象或保留绑定数与批准范围不符")
         _require(imported.get("status") == "imported_unsaved" and imported.get("operation_phase") == "complete"
                  and imported["device_name"] == self.device
-                 and PureWindowsPath(imported["ui_path"]).name.casefold() == DRIVER.casefold() + ".ui"
                  and all(imported.get(k) is True for k in ("xml_loaded_and_parsed", "tag_tree_updated", "write_attempted"))
                  and all(imported.get(k) is False for k in ("read_only", "automatic_retry", "project_saved",
                                                            "device_module_saved", "data_module_saved"))
                  and imported["channels_before_count"] == previous
-                 and imported["channels_after_add_count"] == imported["channels_after_count"] ==
-                 imported["bound_channels_after_count"] == previous + count
+                 and imported["channels_after_add_count"] == imported["channels_after_count"] == previous + count
+                 and imported["bound_channels_after_count"] == self.native_bound_count + count
                  and imported["total_data_count"] == variables + created
                  and imported["requested_tag_count"] == imported["added_or_updated_channel_request_count"] == count
                  and type(imported.get("created_variable_count")) is int
                  and imported["created_variable_count"] == created and imported["skipped_existing_channel_count"] == 0,
                  "原厂 FreeTag 增量或保存时机不符")
         _require(stages["compile"].get("ok") is True, "未取得 F4 成功回执")
-        self._check_compile(stages["compile"])
         original = json.loads((self.work / "05_compile.json").read_text(encoding="utf-8-sig"))
         self._identity(original, "compile")
-        self._check_compile(original)
+        _require(all(original.get(k) == value for k, value in stages["compile"].items()),
+                 "原厂 F4 回执与汇总不符")
+        baseline, delta = stages.get("compile_before"), stages.get("compile_delta")
+        if baseline is not None:
+            self._identity(baseline, "compile")
+        self._check_compile(original, baseline, delta)
         read = stages["readback_verify"]
         _require(read.get("readback_ok") is True and read["channels_before"] == previous
-                 and read["channels_after"] == read["bound_channels_after"] == previous + count
+                 and read["channels_after"] == previous + count
+                 and read["bound_channels_after"] == self.native_bound_count + count
                  and read["total_variables_after"] == variables + created
                  and all(read.get(k) == [] for k in ("missing_requested_tags", "unbound_requested_tags",
                                                       "missing_bound_variables", "broken_old_bindings")),
                  "FreeTag 在线全量回读不符")
+        return delta if baseline is not None else None

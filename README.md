@@ -1,7 +1,7 @@
 # 昆仑通态变量同步助手
 
 [![GNU AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [下载 v0.1.1](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.1) · [便携包说明](packaging/README.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
+[GitHub 仓库](https://github.com/SuperWater925/mcgs-var-sync-assistant) · [下载 v0.1.2](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.2) · [便携包说明](packaging/README.md) · [第三方说明](THIRD_PARTY_NOTICES.md)
 
 在 Windows 上将 PLC 标签与触摸屏工程的设备通道和实时库逐项对照。先查看差异、画面引用和写入条件，再按目标工程提交可写项。WPF 桌面端、Python 引擎和 SQLite 台账都在本机运行，代码中的 `PlcMcgsSync` 是内部标识。
 
@@ -9,11 +9,20 @@
 
 **解压即用，双击 `启动-昆仑通态变量同步助手.cmd`。免装 Python，免装 .NET 8，内置 McgsStu 和 McgsPro 自研桥接。**
 
-1. 从 [v0.1.1 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.1) 下载 `mcgs-var-sync-assistant-v0.1.1-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
+1. 从 [v0.1.2 发行页](https://github.com/SuperWater925/mcgs-var-sync-assistant/releases/tag/v0.1.2) 下载 `mcgs-var-sync-assistant-v0.1.2-win-x64-portable.zip` 和 `SHA256SUMS.txt`。日常使用只需要这一个 ZIP。
 2. [核对 SHA-256](packaging/README.md#收到-zip-后)，在 Windows 文件资源管理器中右键单击绿色版 ZIP，选择「全部解压缩」，解压到可写的新目录。**只解压外层 ZIP，保留内置的 `pro-source-pack.zip` 原样。** 首次启动前可在解压目录运行 `.\Verify-Bundle.ps1` 检查文件完整性。
-3. 双击启动器，也可以直接双击包内的 `PlcMcgsSync.App.exe`。请保留完整目录结构。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查[原厂软件、驱动和访问权限](#运行环境与桥接组件)。需要桌面入口时双击 `安装桌面快捷方式.cmd`。
+3. 双击根目录的 `启动-昆仑通态变量同步助手.cmd`。保留完整目录结构。使用博图、汇川或组态工程前，可先双击 `环境体检-Doctor.cmd` 检查本机原厂组件。
 
-绿色版可使用 Windows PowerShell 5.1。包内附带 Python 3.14.7、.NET 8.0.21 Windows Desktop Runtime 和自研桥接组件，无需另装 PowerShell 7 或下载源码包。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.1)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
+绿色版支持 Windows PowerShell 5.1，已内置 Python、.NET 桌面运行时和自研桥接组件。无需另装 PowerShell 7。开发者可另取 [源码](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.2)，按[构建步骤](#从源码构建)生成轻量包或绿色版。
+
+**从旧版升级。** 请解压到新目录，保留旧目录中的台账和备份。先等旧版任务结束，再退出旧版桌面端，运行旧目录里的 `停止-昆仑通态变量同步助手.cmd`。从新版目录双击启动脚本。若端口仍由另一目录的服务占用，启动器会提示核对服务路径，避免把新窗口接到旧引擎上。
+
+## v0.1.2 更新
+
+- **多台 PLC 和多个设备。** PLC 名和符号树根别名可使用实际工程名称。遇到同名 CPU，可用站点名和 CPU 名消歧。一个 `.MCP` 中有多个 S7Plus 设备时，按目标设备及父路径选择，保留同级设备。
+- **McgsPro 兼容性。** 支持 Pro 13.0 实时库的变长字符串向量。遇到 12 字节空名 `TLV 10` 时，在唯一有效根和缓存身份一致的前提下推断 CPU，保留原始载荷。查找设备先读隔离副本，文件锁阻止读取时再查询在线目录。
+- **名称和路径。** 生成库名时将连字符等不适用的标点转换为下划线。博图升级增加块分组后，按唯一符号、数组下标和类型重新定位，遇到歧义请核对映射。
+- **采集和对比。** 改进博图多站点采集、汇川工程发现、PLCopen 类型解析和多工作表导入。驱动能力由引擎返回，是否能写入还取决于实际工程结构和原厂组件。
 
 ## 核心能力
 
@@ -79,14 +88,14 @@
 | PLC 来源 | 设备驱动 | McgsStu · MCS | McgsPro · MCP |
 | --- | --- | --- | --- |
 | 西门子博图 V14 SP1 / V15 / V15.1 / V16–V21，符号寻址 | S7Plus | 可写 | 可写 |
-| 汇川 iFA Evolution，`.inoapp`、`.fasln` 或工程目录，可配置本机 OpenApi 9000 | FreeTag | 可写 | 自动匹配只读 |
-| 通用 CSV、TSV、XLSX | 西门子 S7 TCP / S7-200 SMART、三菱 MC、信捷、Modbus TCP | 只读比对 | 只读比对 |
+| 汇川 iFA Evolution，`.inoapp`、`.fasln` 或工程目录，可配置HTTP 或 HTTPS OpenApi 地址 | FreeTag | 可写 | 自动匹配只读 |
+| 通用 CSV、TSV、TXT、XLSX、XLSM | 按设备和地址匹配，例如西门子、三菱、信捷和 Modbus | 只读比对 | 只读比对 |
 | CODESYS / PLCopen XML | CODESYS / OPC UA | 只读比对 | 只读比对 |
 
 表中能力以工程内的实际设备和驱动匹配为前提。**驱动**决定能否写入，**执行模式**决定如何写入。手动指定在线或离线模式不会让只读驱动获得写权限。
 
-1. **表单选型。** 桌面端先查本地兼容表，再向引擎查询驱动目录。绿色可写，琥珀色仅比对和导出，红色表示组合不兼容。
-2. **保存绑定。** 引擎复核 PLC 来源、HMI 平台、驱动和执行模式，拦截不兼容配置。
+1. **表单选型。** 桌面端向引擎查询驱动目录。请核对实际设备路径、驱动和支持的访问方式。
+2. **保存绑定。** 允许跨协议对比。能识别地址或符号的组合可先查看差异，再按驱动实际能力选择执行方式。
 3. **实际执行。** 扫描和提交时再次核对工程、设备行、名称与驱动。工程已变化、身份不明或设备不匹配时，先重新探测和扫描。
 
 本机接口包括 `POST /api/plc/inspect-cpus`、`POST /api/hmi/inspect-devices` 和 `GET /api/drivers?plc_platform=tia_portal&hmi_platform=mcgs_stu&hmi_mode=auto`。驱动目录中的 `compatible` 表示组合兼容，`real_write_supported` 表示支持写入。命令行可用 `binding-add --hmi-driver` 指定目录中的驱动 ID。以下查询无需创建绑定。绿色版请把命令开头的 `python` 换成 `.\runtime\python\python.exe`。变量表样本仅随源码提供，请将样本和 HMI 路径替换为自己的工作副本。
@@ -130,10 +139,10 @@ PLC 当前标签 + 触摸屏当前设备通道、实时库与业务引用
 McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中间行或末行的用户变量，也可清理撤销可见性的变量和孤儿变量。**无业务引用的变量可在线改名、改类型或改读写权限**，可以和删除、新增、注释更新一起勾选。助手会先预检整批，再分阶段执行，不关闭或重开工程。
 
 1. **提交前先保存。** 若已在 McgsStu 手工修改工程，请按 Ctrl+S 保存，再点「仅对比查看」。助手核对当前会话、v2 引擎、变量名、原生 ID 和通道绑定。核验失败时停止提交，工程保持打开。
-2. **确认删除和替换范围。** 同一设备共享变量的通道需要一并核对。仍有其他设备绑定、画面或策略引用，或者关联关系不明时，禁止删除或替换。四个系统变量 `InputSTime`、`InputETime`、`InputUser1`、`InputUser2` 和通讯状态通道及其绑定变量受保护。
-3. **原地改名保序。** 变量仅绑定一条可核实的目标通道、实时库类型大类不变且新库名符合原厂规则时，助手解除旧通道绑定，在原实时库行改名，再把新通道绑定到同一变量。单独改名保留原行位置和原 ID，设备通道的排列位置可能改变。只改权限、同类改类型或保留原别名时，也可复用原变量。若多个变量互换名称，请勾选完整的改名批次。
-4. **检查是否需要重建。** 原地改名的新库名限 1 至 64 个字符，首字符为字母（含汉字）或下划线，后续还可用十进制数字和组合标记，仅支持 Unicode 基本多文种平面字符。类型大类改变或新库名不符合原地改名规则时，须先通过驱动预检，再删除旧变量并重新导入，行位置与 ID 可能改变。不能借同批删除占用其他变量的名称。
-5. **核对混合批次。** 若同批含实际删除或重建，助手先移除相关通道和变量并执行原厂 F4。保存时先写实时库 `ObjData`。若原厂重排编号，须再次通过 F4 刷新通道的 `ch.obj_id`，核对绑定后保存设备窗口 `WndDevice`。后续原地改名保留的是重排后的行位置和 ID。助手回读在线目录及磁盘 12 张表，按变量名、通道路径和类型核对新旧 ID 对应关系，再更新 SQLite 台账。保留变量编号可能改变，但通道须仍指向原变量。
+2. **确认删除和替换范围。** 系统变量（含 `$` 前缀）及通讯状态槽 `ch_index == -2` 的绑定受保护。实际删除前需核对全部依赖。修改共享变量的注释会影响使用它的全部通道。
+3. **保留变量身份。** 保持同一变量名、ID 和类型大类时，可以只改所选通道的绑定或方向。原地改名时须核对所有关联通道和引用。多个变量互换名称时，请勾选完整的改名批次。
+4. **检查是否需要重建。** 原地改名最多 256 个 UTF-16 单元，名称还需符合原厂标识符规则。类型大类改变或需要重建时，先核对预检结果。重建可能改变实时库行位置和 ID。
+5. **核对混合批次。** 若同批含实际删除或重建，助手先移除相关通道和变量并执行原厂 F4。保存时先写实时库 `ObjData`。若原厂重排编号，须再次通过 F4 刷新通道的 `ch.obj_id`，核对绑定后保存设备窗口 `WndDevice`。后续原地改名保留的是重排后的行位置和 ID。助手回读在线目录及磁盘上的工程表，按变量名、通道路径和类型核对新旧 ID 对应关系，再更新 SQLite 台账。保留变量编号可能改变，但通道须仍指向原变量。
 
 **遇到中途失败请勿重复提交。** 解除旧绑定、改名和重新绑定会分阶段保存。若后续导入或回读失败，已保存的部分可能仍然生效。保留现场，先核对原请求、同步记录及备份。
 
@@ -149,7 +158,7 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 全局表也保留层级。例如 `PLC.Tags.默认变量表.急停` 对应 `设备0_PLC_Tags_默认变量表_急停`。数组成员的 `[0].` 在 Stu 中生成 `_0__`，在 Pro S7Plus 中生成 `_0_`。请以原厂符号树核对 PLC 的具体类型，实时库的数值大类 `kind=2` 无法单独区分 `Int` 和 `Real`。
 
-**长名称按全名审核。** 以上组合保留完整名称，不截断或附加哈希。当前 Stu 和通过长名校验的 Pro S7Plus 在线桥创建变量时允许最多 512 字节 UTF-16LE（256 个 UTF-16 单元）。Stu 原地改名另有限制，见[在线增删改](#mcgsstu-v2-在线增删改不关闭工程)。若 Pro 提示旧桥 62 字节限制，请核对实际加载的业务引擎和整合包版本，不要自行删除设备前缀或缩短名称。
+**长名称按全名审核。** Stu 和支持长名的 Pro S7Plus 在线桥允许最多 512 字节 UTF-16LE（256 个 UTF-16 单元）。以实际桥接能力和目标驱动预检为准。
 
 ### 如何确认写入结果
 
@@ -178,7 +187,7 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 | 汇川工程 | 准备 iFA Evolution、相应的符号导出条件和 FreeTag 驱动。使用在线 OpenApi 时核对本机地址与端口。 |
 | 触摸屏工程 | 对应的 McgsStu 或 McgsPro、工程实际使用的驱动、本机数据库访问组件（如 ACE）。在线操作还需已验证的桥接产物及与工程匹配的编辑器会话。 |
 
-博图工程按扩展名选择对应的 Openness 版本。V14 SP1 使用 `.ap14`，V15 使用 `.ap15`，V15.1 使用 `.ap15_1`，V16–V21 依次使用 `.ap16`–`.ap21`。版本路由已通过离线测试，现场采集仍需匹配的原厂组件和授权。
+博图工程按后缀和已安装的 Openness API 选择版本。V14 SP1 使用 `.ap14`，V15 使用 `.ap15`，V15.1 使用 `.ap15_1`，V16–V21 依次使用 `.ap16`–`.ap21`。也可识别其他数字版本及 `.als*`、`.ams*`、`.zap*` 后缀。识别路径后，能否采集仍取决于本机 API、工程状态和授权。
 
 - 查找 CPU 时，如博图打开了其他工程，提示会列出实际打开的完整路径。请核对同名副本，或勾选「未打开工程时，允许在后台只读打开」。
 - 跨权限访问被拒绝时，请以普通权限打开博图，或右键选择「以管理员身份运行」启动助手。只读查找 CPU 时允许工程刚打开时的后台时间戳更新，导出仍会检查工程是否发生变化。
@@ -187,16 +196,16 @@ McgsStu S7Plus 和汇川 FreeTag 可在已打开的工程中删除首行、中�
 
 **桥接目录。** 绿色版默认使用包内 `bridges/mcgs-engineering/`，其中 `turnkey-location.json` 按相对路径指向同目录下的 `bundle/`。整包可以一起移动，勿单独拷贝启动器、脚本或 DLL。内置 Stu v2 支持在线删除与替换，Pro 支持 512 字节长名。在线写入仍需核验业务引擎、清单、驱动和编辑器会话。
 
-**已有环境。** 显式配置或 `MCGS_ENGINEERING_ROOT` 优先于内置桥接。未指定时，引擎先查包内整合包，再查本机安装（`$HOME\.codex\skills\mcgs-engineering`）和源码树。显式配置错误或检测到损坏的内置包时，请修复配置或完整重新解压。非标准驱动目录可用 `MCGS_STU_DRIVERS` 和 `MCGS_PRO_DRIVERS` 指定。
+**已有环境。** 可显式配置桥接路径或设置 `MCGS_ENGINEERING_ROOT`。默认使用内置桥接。内置文件损坏时请完整重新解压。非标准驱动目录可用 `MCGS_STU_DRIVERS` 和 `MCGS_PRO_DRIVERS` 指定。
 
 **McgsPro 运行资料。** 绿色版附带 ABI 参考资料。桥接程序从 `pro-source-pack.zip` 直接在内存中校验 178 份源码和 161 份配套文件，避免在磁盘创建过深的目录。绿色版外层文件的相对路径最长 109 个字符。若 Windows 提示 `0x80010135`，请按[解压说明](packaging/README.md#收到-zip-后)检查下载版本和目标路径。
 
-从源码单独构建绿色版时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/bridges/mcgs-engineering/README.md)另备 ABI 参考资料和 161 份配套文件。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
+从源码单独构建绿色版时，需按[桥接构建说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.2/bridges/mcgs-engineering/README.md)另备 ABI 参考资料和 161 份配套文件。新建工程和部分离线测试还需本机准备 `blank-project*.json` 模板，两种 ZIP 均不提供空白工程导出。
 
 ## 连续扫描与缓存
 
 - **博图常驻热附着。** 首次需要 CPU 探测或导出时，引擎按需启动 `TiaOpennessCollector.exe daemon`。同一引擎通过一条串行管道发出请求，命中同一个已打开工程时复用连接。首次附着仍需 Openness 权限。工程关闭或发生变化时须重新核实，扫描前请先保存工程。
-- **Jet 直读。** 在工程副本上核对 SHA-256、平台和 12 张本地表。读取清单时优先读取 `System` 和 `WndDevice`，需要分析引用时再扩展读取。写入预检和提交仍使用完整基线，并保留备份与回读检查。
+- **Jet 直读。** 在工程副本上核对 SHA-256、平台和所需的本地表。读取清单时优先读取 `System` 和 `WndDevice`，需要分析引用时再扩展读取。写入预检和提交仍使用完整基线，并保留备份与回读检查。
 - **常驻工作进程。** Stu 客户端和 S7Plus G2 符号转换各自复用隔离的 Worker，减少重复启动开销。Stu 请求串行执行，写入前重新核对会话与工程状态。通信中断或超时后，先查原请求，写入不会因 Worker 重建而自动重放。
 - **缓存复用。** 未变化的 XML 可复用，解析上下文和筛选条件一致时可复用解析结果。S7Plus 符号缓存还要核对工程、清单、平台和 AGLink 指纹。扫描回执里的 `reused_connection`、`connect_ms`、`collection_ms`、`xml_cache_hits`、`ir_cache_hit` 可用来区分连接、采集和解析耗时。
 
@@ -229,9 +238,9 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 若 PublicAPI 安装位置不同，给采集器构建命令追加 `"-p:OpennessDir=$env:TIA_OPENNESS_DIR"`，变量须指向包含 `Siemens.Engineering.Base.dll` 和 `Siemens.Engineering.Step7.dll` 的本机目录。两个程序集均不应复制到 Release 输出。
 
-桌面端产品版本含构建时的 Git 修订号。复现 v0.1.1 定版元数据时，在桌面端构建命令末尾追加 `-p:SourceRevisionId=f994e59eba53d5672319af026131fcde8143d690`。采集器不嵌入 Git 修订号。还需匹配源码、编译工具链和依赖，最终以 SHA-256 校验结果为准。
+构建时使用当前源码和匹配的工具链。每个发行包的 `bundle-manifest.json` 记录对应的组件摘要。请用同版 `SHA256SUMS.txt` 核对下载文件。
 
-自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.1/bridges/mcgs-engineering)。
+自研桥接组件单独构建，使用 PowerShell 7.3+、Python 3.11+、.NET Framework x86 编译器。Pro 生成器还需要 Capstone 5.x。具体步骤和依赖见[桥接源码说明](https://github.com/SuperWater925/mcgs-var-sync-assistant/tree/v0.1.2/bridges/mcgs-engineering)。
 
 ## 发行与无头验收
 
@@ -245,12 +254,12 @@ python -B -X utf8 -m unittest discover -s tests -v
 
 总验收也可单独运行 `.\scripts\Verify-All.ps1`。默认不编译。`-IncludePackaging` 加入只读体检、隔离打包和快捷方式回读。`-ReportOut` 可保存各检查项、跳过原因和清理证据。任一检查失败返回非零退出码。
 
-- **采集器**核对定版 SHA-256 `7CED8714A4FA5D84D2463917631C480A457409B6DF5302C1CD2C2EEEF73F2CCF`，输出目录及子目录须无 `Siemens.*.dll`。独立启动常驻采集器，检查 `ready → ping → shutdown`、进程身份、零附着和退出码 0。验收不枚举博图会话。
-- **引擎与桌面契约。** 本版包含 819 项 Python 测试。仅使用仓内源码和合成夹具时，预期通过 778 项，其余 41 项依赖外部工程、私有缓存或实物条件，按环境跳过。标准 Release 的 SelfTest 覆盖 1,352 项断言，含内置解释器选择、启动与重连、超时及提前退出诊断。UiCheck 静态检查 XAML、167 处文案、窗口置顶与系统消息提醒两个开关、弹窗归属和非模态操作要求。两者都不启动桌面界面。
+- **采集器。** 检查输出目录不含 Siemens DLL。独立启动采集器，核对 `ready → ping → shutdown`、零附着和正常退出，并比较验收前后文件摘要。
+- **引擎与桌面端。** 隔离运行 Python 用例，依赖真实工程、私有缓存和现场环境的用例按条件跳过。SelfTest 检查离线契约和模拟 HTTP 交互，UiCheck 静态检查 XAML、文案和窗口行为。
 - **真实 HTTP 链路**用独立临时端口和台账启动引擎，检查健康状态、驱动、CPU 和设备探测。使用仓库 `siemens.csv` 和临时生成的最小只读 MCS 数据建绑定，核对默认 `auto`、差异计划与历史回读，再停机清理。该流程不打开桌面端，不提交工程写入。
 
 **现场验证。** 无头验收不连接真实编辑器，也不执行现场 PLC 通信。投用前请在授权副本上验证设备寻址、原厂 F4、保存和重开后的读数，以及独立备份恢复。引用扫描不完整时，不能仅凭“未找到引用”判断某变量可删除。
 
 ## 开源协议与参与
 
-本项目与 `bridges/mcgs-engineering/` 自研桥接代码均以 **GNU AGPL-3.0**（SPDX `AGPL-3.0-only`）开源。参见[协议全文](LICENSE)、[第三方说明](THIRD_PARTY_NOTICES.md)、[贡献指南](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/CONTRIBUTING.md)与[安全问题反馈](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.1/SECURITY.md)。
+本项目与 `bridges/mcgs-engineering/` 自研桥接代码均以 **GNU AGPL-3.0**（SPDX `AGPL-3.0-only`）开源。参见[协议全文](LICENSE)、[第三方说明](THIRD_PARTY_NOTICES.md)、[贡献指南](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.2/CONTRIBUTING.md)与[安全问题反馈](https://github.com/SuperWater925/mcgs-var-sync-assistant/blob/v0.1.2/SECURITY.md)。

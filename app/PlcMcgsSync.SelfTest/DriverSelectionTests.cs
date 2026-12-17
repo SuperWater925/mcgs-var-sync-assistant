@@ -47,14 +47,14 @@ internal static class DriverSelectionTests
         var local = Evaluate(null, device);
         Check(local is { Compatible: true, Severity: "ok", RealWriteSupported: true }, "内置驱动表");
         Check(!Evaluate(local with { Compatible = false, Severity = "error" }, device).Compatible, "本地服务明确拒绝");
-        Check(!Evaluate(local with { ResolvedDriver = "siemens_smart200" }, device).Compatible, "拒绝驱动解析不一致");
+        Check(Evaluate(local with { ResolvedDriver = "future.driver" }, null).ResolvedDriver == "future.driver", "服务解析结果优先");
         Check(!Evaluate(local, device with { DriverId = "siemens_smart200" }).Compatible, "拒绝绕过选定设备驱动");
         Check(!Evaluate(local, device with { Compatible = false, CompatibilityReason = "模块不合规" }).Compatible, "设备拒绝优先");
         Check(Evaluate(local, device with { DeviceName = "" }) is { Compatible: false, Reason: "缺少设备名称或行号，请检查触摸屏工程后重新查找。" },
             "缺少设备名称时提示下一步操作");
         Check(!Evaluate(local, device with { DeviceRow = "" }).Compatible, "空行号");
-        Check(!DriverSelection.Evaluate("tia_portal", "mcgs_stu", "auto", "auto",
-            device: device with { DriverId = "auto" }).Compatible, "自动推荐不能代替找到的具体驱动");
+        Check(DriverSelection.Evaluate("tia_portal", "mcgs_stu", "auto", "auto",
+            device: device with { DriverId = "auto" }).Compatible, "允许自动推荐");
         foreach (var mode in new[] { "auto", "online_stu", "offline_mcs" })
         {
             Check(Evaluate(local, device with { RealWriteSupported = false }, mode)
@@ -71,8 +71,8 @@ internal static class DriverSelectionTests
             PlcFilter = new() { ["ifa_mode"] = JsonSerializer.SerializeToElement("offline"),
                 ["ifa_addr"] = JsonSerializer.SerializeToElement(PlatformOptions.LocalAddress) }
         };
-        Check(!BindingUpsertRequest.From(press).PlcFilter.ContainsKey("ifa_addr") && press.PlcFilter.ContainsKey("ifa_addr"),
-            "离线 FreeTag 不提交本机接口地址，保留表单原值");
+        Check(BindingUpsertRequest.From(press).PlcFilter["ifa_addr"].GetString() == PlatformOptions.LocalAddress && press.PlcFilter.ContainsKey("ifa_addr"),
+            "离线 FreeTag 提交已保存的接口地址，保留表单原值");
         return checks;
     }
 }

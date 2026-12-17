@@ -25,7 +25,7 @@ PRIMITIVES = {
     "DWORD": ("DWord", 4, 2), "DINT": ("DInt", 4, 2), "UDINT": ("UDInt", 4, 2),
     "LWORD": ("LWord", 8, 2), "LINT": ("LInt", 8, 2), "ULINT": ("ULInt", 8, 2),
     "REAL": ("Real", 4, 2), "LREAL": ("LReal", 8, 2),
-    "TIME": ("Time", 4, 2), "LTIME": ("LTime", 8, 2),
+    "S5TIME": ("S5Time", 2, 2), "TIME": ("Time", 4, 2), "LTIME": ("LTime", 8, 2),
     "DATE": ("Date", 2, 2), "DT": ("DateAndTime", 8, 2),
     "LDT": ("LDateAndTime", 8, 2), "DTL": ("DTL", 12, 2),
     "TOD": ("TimeOfDay", 4, 2), "LTOD": ("LTimeOfDay", 8, 2),
@@ -35,7 +35,7 @@ IEC_ALIASES = {"DATE_AND_TIME": "DT", "TIME_OF_DAY": "TOD",
                "LDATE_AND_TIME": "LDT", "LTIME_OF_DAY": "LTOD"}
 ARRAY = re.compile(r"^ARRAY\s*\[([^\]]*)\]\s+OF\s+(.+)$", re.I | re.S)
 STRING = re.compile(r"^(W?STRING)(?:\s*\[\s*(\d+)\s*\])?$", re.I)
-MAX_ARRAY_ELEMENTS = 10_000
+MAX_ARRAY_ELEMENTS = 200_000
 MAX_SYMBOLS = 200_000
 MAX_DEPTH = 64
 
@@ -230,7 +230,7 @@ def codec(datatype):
     if not match:
         return None
     wide = match[1].startswith("W")
-    length = int(match[2]) if match[2] else None
+    length = int(match[2]) if match[2] else 254
     size = None if length is None else (4 + 2 * length if wide else 2 + length)
     return name, "WString" if wide else "String", size, 3
 
@@ -267,9 +267,48 @@ def object_parameters(node):
     return parameters
 
 
+def xml_inputs(root):
+    """Return only the current export. Collector recovery journals are not source XML."""
+    if root.is_file():
+        yield root.name, root
+        return
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if relative.parts[0].casefold().startswith((".recovered-", ".stage-")):
+            continue
+        if path.suffix.casefold() == ".xml" and path.is_file():
+            if not path.resolve().is_relative_to(root):
+                raise ValueError(f"导出文件位于 raw_root 外部: {relative}")
+            yield relative.as_posix(), path
+
+
+def export_index(entries):
+    result = {}
+    for name, entry in entries.items():
+        rel = name.replace("\\", "/")
+        if not isinstance(entry, dict) or rel in result or ".." in rel.split("/") or rel.startswith("/") or ":" in rel:
+            raise ValueError(f"采集回执中的 XML 路径无效或重复: {rel}")
+        result[rel] = entry
+    return result
+
+
+def collection_for(kind):
+    return {"plc_tag_table": "tag_tables", "udt": "types", "technology_object": "technology"}.get(kind, "db")
+
+
 class Manifest:
-    def __init__(self, raw_root):
-        self.root = Path(raw_root)
+    def __init__(self, raw_root, *, index=None, include_branch=None, limits=None):
+        self.root = Path(raw_root).resolve()
+        self.index = index or {}
+        # An old bare digest index can describe only a subset. A collector
+        # inventory with named collections attests the entire native export.
+        self.indexed_export = index is not None and all(row.get("collection") for row in self.index.values())
+        self.include_branch = include_branch
+        self.pruned = False
+        limits = limits or {}
+        self.max_array = int(limits.get("max_elements") or MAX_ARRAY_ELEMENTS)
+        self.max_symbols = max(self.max_array, int(limits.get("max_symbols") or MAX_SYMBOLS))
+        self.max_depth = int(limits.get("max_depth") or MAX_DEPTH)
         self.files = {key: [] for key in COLLECTIONS}
         self.containers = []
         self.types = []
@@ -285,6 +324,8 @@ class Manifest:
         sidecar = self.root / "tag_attributes.json"
         if sidecar.is_file():
             try:
+                if not sidecar.resolve().is_relative_to(self.root):
+                    raise ValueError("tag_attributes.json 位于导出目录外部")
                 data = json.loads(sidecar.read_text(encoding="utf-8-sig"))
                 if not isinstance(data, dict):
                     raise ValueError("Expected an object keyed by tag table name")
@@ -313,7 +354,8 @@ class Manifest:
                 bits = offset_metadata(address)
                 number = integer(address.get("BlockNumber"))
                 if bits is not None and number is not None:
-                    self.offsets[number, names].add((bits, source))
+                    unit = self.index.get(source, {}).get("unit_name")
+                    self.offsets[unit, number, names].add((bits, source))
 
     def read_constant(self, node, container, source):
         name = scalar(node, "Name")
@@ -324,32 +366,41 @@ class Manifest:
         row = {"name": name, "value": value, "integer_value": integer(value),
                "iec_type": scalar(node, "DataTypeName"), "container": container,
                "native_kind": local(node), "comments": comments(node), "source": source}
+        unit = self.index.get(source, {}).get("unit_name")
+        if unit:
+            row["unit_name"] = unit
         self.constants.append(row)
-        self.constant_index[name].append(row)
+        self.constant_index[unit, name.casefold()].append(row)
 
     def read(self):
         inputs = []
-        for collection in COLLECTIONS:
-            folder = self.root / collection
-            if not folder.is_dir():
-                self.gap("collection_directory_missing", collection)
+        seen = set()
+        for source, path in xml_inputs(self.root):
+            entry = self.index.get(source)
+            try:
+                raw = path.read_bytes()
+                if entry is not None:
+                    if hashlib.sha256(raw).hexdigest() != entry["sha256"].lower():
+                        raise ValueError(f"采集回执与 XML 指纹不一致: {source}")
+                    seen.add(source)
+                root = ET.fromstring(raw)
+            except (ET.ParseError, OSError) as exc:
+                self.gap("native_xml_unreadable", source, detail=str(exc))
                 continue
-            paths = sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() == ".xml")
-            self.files[collection] = [path.relative_to(self.root).as_posix() for path in paths]
-            if not paths and not (collection == "technology" and (folder / "typed_inventory.json").is_file()):
-                self.gap("collection_without_xml", collection)
-            for path, source in zip(paths, self.files[collection]):
-                try:
-                    root = ET.parse(path).getroot()
-                except (ET.ParseError, OSError) as exc:
-                    self.gap("native_xml_unreadable", source, detail=str(exc))
-                    continue
-                self.read_offsets(root, source)
-                setting = text(direct(direct(root, "DocumentInfo"), "ExportSetting"))
-                objects = [(node, kind) for node in export_objects(root) if (kind := export_kind(node))]
-                if not objects:
+            objects = [(node, kind) for node in export_objects(root) if (kind := export_kind(node))]
+            if not objects:
+                if local(root).casefold() not in {"project", "symbolconfiguration"}:
                     self.gap("native_object_unrecognized", source)
-                inputs.extend((node, kind, source, setting) for node, kind in objects)
+                continue
+            if self.indexed_export and entry is None:
+                raise ValueError(f"采集回执中未登记的 XML: {source}")
+            collection = collection_for(objects[0][1])
+            self.files[collection].append(source)
+            self.read_offsets(root, source)
+            setting = text(direct(direct(root, "DocumentInfo"), "ExportSetting"))
+            inputs.extend((node, kind, source, setting) for node, kind in objects)
+        if self.index.keys() - seen:
+            raise ValueError("采集回执中的 XML 不完整")
         for node, kind, source, setting in inputs:
             self.add_object(node, kind, source, setting)
 
@@ -360,6 +411,10 @@ class Manifest:
         if not name:
             self.gap("unnamed_native_object", source, detail=local(node))
             return
+        entry = self.index.get(source, {})
+        if entry and ((entry.get("source_name") or entry.get("name")) != name
+                      or entry.get("collection", collection_for(kind)) != collection_for(kind)):
+            raise ValueError(f"采集回执与块名称或类别不匹配: {source}")
         namespace = scalar(node, "Namespace")
         attributes = properties(node)
         info = {
@@ -371,6 +426,10 @@ class Manifest:
             "instance_of_type": scalar(node, "InstanceOfType"),
             "native_attributes": attributes, "comments": comments(node),
         }
+        if entry.get("unit_name"):
+            info["unit_name"] = entry["unit_name"]
+        if entry.get("name") and entry["name"] != name:
+            info["cache_name"] = entry["name"]
         if kind == "plc_tag_table":
             self.containers.append(info)
             entries = [item for item in node.iter() if local(item) == "SW.Tags.PlcTag"]
@@ -394,7 +453,7 @@ class Manifest:
                          "A non-verbose UDT export may omit members and inherited fields.")
             self.types.append(info)
             for key in {name, f"{namespace}.{name}" if namespace else name}:
-                self.type_index[key].append((info, members))
+                self.type_index[info.get("unit_name"), key.casefold()].append((info, members))
             return
         if kind == "technology_object":
             info["parameters"] = object_parameters(node)
@@ -406,32 +465,46 @@ class Manifest:
         self.containers.append(info)
         info["_members"] = members
 
-    def constant_bound(self, term):
+    @staticmethod
+    def _scoped(index, name, unit):
+        key = name.casefold()
+        # Software units can use a PLC-global declaration. Never bind a
+        # missing type or constant to a namesake in a different unit.
+        return index.get((unit, key)) or index.get((None, key), [])
+
+    def constant_bound(self, term, unit=None):
         plain = integer(term)
         if plain is not None:
             return plain
-        candidates = self.constant_index.get(term.replace('"', "").strip(), [])
+        term = term.replace('"', "").strip()
+        candidates = self._scoped(self.constant_index, term, unit)
+        if not candidates:
+            expression = re.fullmatch(r"(.+?)\s*([+-])\s*(\d+)", term)
+            if expression:
+                candidates = self._scoped(self.constant_index, expression[1].rstrip(), unit)
+                if len(candidates) == 1 and candidates[0]["integer_value"] is not None:
+                    return candidates[0]["integer_value"] + int(expression[2] + expression[3])
         return candidates[0]["integer_value"] if len(candidates) == 1 else None
 
-    def array_bounds(self, dimension_text):
+    def array_bounds(self, dimension_text, unit=None):
         parsed = []
         for dimension in dimension_text.split(","):
             split = dimension.strip().split("..")
             if len(split) != 2:
                 return None
-            low, high = map(self.constant_bound, split)
+            low, high = (self.constant_bound(term, unit) for term in split)
             if low is None or high is None or high < low:
                 return None
             parsed.append((low, high))
         return parsed
 
-    def resolve_type(self, reference, namespace):
+    def resolve_type(self, reference, namespace, unit=None):
         reference = reference.replace('"', "").strip()
         if "." not in reference and namespace:
-            candidates = self.type_index.get(f"{namespace}.{reference}", [])
+            candidates = self._scoped(self.type_index, f"{namespace}.{reference}", unit)
             if candidates:
                 return candidates[0] if len(candidates) == 1 else (None, [])
-        options = self.type_index.get(reference, [])
+        options = self._scoped(self.type_index, reference, unit)
         return options[0] if len(options) == 1 else (None, [])
 
     def merge_overrides(self, declarations, overrides):
@@ -456,10 +529,15 @@ class Manifest:
         source = member.source
         symbol = symbol_name(parts)
         datatype = member.datatype or ""
-        if depth > MAX_DEPTH:
+        if self.include_branch and not self.include_branch(info, symbol) and codec(datatype) is None:
+            # Keep simple filtered keys in the inventory so a narrower scan
+            # cannot turn an existing mapping into a deletion.
+            self.pruned = True
+            return
+        if depth > self.max_depth:
             self.gap("member_depth_limit", source, symbol)
             return
-        if len(self.tags) >= MAX_SYMBOLS:
+        if len(self.tags) >= self.max_symbols:
             return
         override = member.subelements.get(array_index, {})
         local_flags = member.flags | override.get("external_flags", {})
@@ -474,17 +552,25 @@ class Manifest:
         )
         match = ARRAY.fullmatch(datatype)
         if match:
-            bounds = self.array_bounds(match[1])
+            bounds = self.array_bounds(match[1], info.get("unit_name"))
             if bounds is None:
                 self.gap("array_bounds_unresolved", source, symbol, match[1])
+                self.add_leaf(info, parts, datatype, frame, local_comments, attributes,
+                              bit_offset=absolute_offset, section=member.section, declaration_source=source,
+                              root_logical_address=root_logical_address, array_dimensions=array_dimensions)
                 return
             count = math.prod(high - low + 1 for low, high in bounds)
-            if count > MAX_ARRAY_ELEMENTS:
+            if count > self.max_array or count > self.max_symbols - len(self.tags):
                 self.gap("array_expansion_limit", source, symbol, count)
+                self.add_leaf(info, parts, datatype, frame, local_comments, attributes,
+                              bit_offset=absolute_offset, section=member.section, declaration_source=source,
+                              root_logical_address=root_logical_address, array_dimensions=array_dimensions)
                 return
             lower_indexes = tuple(low for low, _ in bounds)
             dimensions = array_dimensions + ({"part_index": len(parts), "bounds": bounds},)
             for indexes in product(*(range(low, high + 1) for low, high in bounds)):
+                if len(self.tags) >= self.max_symbols:
+                    break
                 path = ",".join(map(str, indexes))
                 entry = member.subelements.get(path, {})
                 offset = entry.get("bit_offset")
@@ -503,7 +589,7 @@ class Manifest:
                           bit_offset=absolute_offset, section=member.section, declaration_source=source,
                           root_logical_address=root_logical_address, array_dimensions=array_dimensions)
             return
-        type_info, defaults = self.resolve_type(datatype, info.get("namespace"))
+        type_info, defaults = self.resolve_type(datatype, info.get("namespace"), info.get("unit_name"))
         if type_info and type_info["source"] + ":" + type_info["name"] in seen:
             self.gap("cyclic_user_type", source, symbol, datatype)
             return
@@ -511,6 +597,9 @@ class Manifest:
         if not nested:
             code = "structure_members_unresolved" if datatype.upper() == "STRUCT" or type_info else "unsupported_or_unresolved_datatype"
             self.gap(code, source, symbol, datatype)
+            self.add_leaf(info, parts, datatype, frame, local_comments, attributes,
+                          bit_offset=absolute_offset, section=member.section, declaration_source=source,
+                          root_logical_address=root_logical_address, array_dimensions=array_dimensions)
             return
         if not type_info and datatype.upper() != "STRUCT":
             self.notes.append({"code": "expanded_from_inline_native_members", "source": source,
@@ -528,7 +617,7 @@ class Manifest:
     def add_leaf(self, info, parts, datatype, chain, row_comments, attributes, *,
                  bit_offset=None, logical_address=None, section=None, declaration_source=None,
                  root_logical_address=None, array_dimensions=()):
-        if len(self.tags) >= MAX_SYMBOLS:
+        if len(self.tags) >= self.max_symbols:
             return
         symbol = symbol_name(parts)
         parsed = codec(datatype)
@@ -559,7 +648,7 @@ class Manifest:
         if bit_offset is not None:
             offset_sources.append(declaration_source or info["source"])
         if number is not None and all(isinstance(part, str) for part in parts):
-            observations = self.offsets.get((number, parts), set())
+            observations = self.offsets.get((info.get("unit_name"), number, parts), set())
             values = {bits for bits, _ in observations}
             if bit_offset is not None:
                 values.add(bit_offset)
@@ -580,6 +669,7 @@ class Manifest:
                 db_address = f"DB{number}.DB{designator}{bit_offset // 8}"
         alias = re.sub(r"[^\w]+", "_", symbol, flags=re.UNICODE).strip("_")
         self.tags.append({
+            **({"unit_name": info["unit_name"]} if info.get("unit_name") else {}),
             "plc_tag": symbol, "hmi_name": alias or "Tag", "iec_type": iec, "typeclass": typeclass,
             "mcgs_kind": kind, "access": access, "gvl": info["name"], "container_kind": info["kind"],
             "size": size, "declared_datatype": datatype, "symbol_parts": list(parts),
@@ -598,12 +688,20 @@ class Manifest:
         })
 
     def read_tags(self, info):
-        sidecar = self.tag_attributes.get(info["name"], {})
+        sidecar = self.tag_attributes.get(info.get("cache_name", info["name"]), {})
         sidecar = sidecar if isinstance(sidecar, dict) else {}
-        for item in info.pop("_tag_entries", []):
+        entries = info.pop("_tag_entries", [])
+        duplicates = Counter(scalar(item, "Name").casefold() for item in entries)
+        used = set()
+        for item in entries:
             name = scalar(item, "Name")
             datatype = scalar(item, "DataTypeName") or scalar(item, "Datatype")
-            readback = sidecar.get(name)
+            key, ordinal = name, 1
+            while key in used:
+                ordinal += 1
+                key = f"{name}#{ordinal}"
+            used.add(key)
+            readback = sidecar.get(key)
             flags = declared_flags(item)
             annotation = comments(item)
             evidence = info["source"]
@@ -618,7 +716,9 @@ class Manifest:
                     annotation = annotation | extra
             empty_chain = {flag: [] for flag in FLAGS}
             address = scalar(item, "LogicalAddress")
-            if datatype and (ARRAY.fullmatch(datatype) or self.resolve_type(datatype, info["namespace"])[0]):
+            first = len(self.tags)
+            if datatype and (ARRAY.fullmatch(datatype) or self.resolve_type(
+                    datatype, info["namespace"], info.get("unit_name"))[0]):
                 member = replace(read_member(item, None, info["source"]), flags=flags, comments=annotation)
                 self.expand(info, (name,), member, empty_chain, parent_offset=None,
                             root_logical_address=address)
@@ -626,6 +726,15 @@ class Manifest:
                 chain = flag_path(empty_chain, flags, f"{evidence}#{name}")
                 self.add_leaf(info, (name,), datatype, chain, annotation, properties(item),
                               logical_address=address)
+            if duplicates[name.casefold()] > 1:
+                # Collector keys identify permission evidence, never a physical
+                # channel. A repeated literal in one table needs human review.
+                self.gap("ambiguous_table_tag", info["source"], name, key)
+                for row in self.tags[first:]:
+                    row["ambiguous_tag"] = True
+                    row["source_symbol"] = row["plc_tag"]
+                    row["tag_selector"] = key
+                    row["plc_tag"] = key + row["plc_tag"][len(name):]
 
     def add_technology_inventory(self, value, location="capture.technology_objects"):
         if isinstance(value, list):
@@ -638,14 +747,15 @@ class Manifest:
         name = keys.get("name")
         if name and any(key in keys for key in ("ofsystemlibelement", "parametercount", "isconsistent")):
             compatible = [info for info in self.containers
-                          if info["kind"] == "technology_object" and info["name"] == name]
+                          if info["kind"] == "technology_object" and info["name"] == name
+                          and (not keys.get("unitname") or info.get("unit_name") == keys["unitname"])]
             if len(compatible) == 1:
                 existing = compatible[0]
                 existing["typed_readback"] = existing.get("typed_readback", {}) | value
                 existing["typed_evidence_sources"] = existing.get("typed_evidence_sources", []) + [location]
             elif not compatible:
                 self.containers.append({
-                    "name": name, "kind": "technology_object", "namespace": None,
+                    "unit_name": keys.get("unitname"), "name": name, "kind": "technology_object", "namespace": None,
                     "source": location, "native_kind": keys.get("blockclass"),
                     "number": keys.get("number"), "memory_layout": None,
                     "member_count": None, "declarations": [], "typed_readback": value,
@@ -670,7 +780,7 @@ class Manifest:
             expected_rows = capture.get(key)
             if not isinstance(expected_rows, list):
                 continue
-            expected = Counter(row if isinstance(row, str) else row.get("name")
+            expected = Counter(row if isinstance(row, str) else row.get("source_name") or row.get("name")
                                for row in expected_rows if isinstance(row, (str, dict)))
             actual = Counter(info["name"] for info in available)
             missing, extra = expected - actual, actual - expected
@@ -685,6 +795,8 @@ class Manifest:
         typed_path = self.root / "technology" / "typed_inventory.json"
         if typed_path.is_file():
             try:
+                if not typed_path.resolve().is_relative_to(self.root):
+                    raise ValueError("typed_inventory.json 位于导出目录外部")
                 value = json.loads(typed_path.read_text(encoding="utf-8-sig"))
                 self.add_technology_inventory(value, "technology/typed_inventory.json")
             except (OSError, ValueError) as exc:
@@ -697,10 +809,24 @@ class Manifest:
                     self.gap("unnamed_member", info["source"], info["name"])
                     continue
                 self.expand(info, (info["name"], member.name), member, {flag: [] for flag in FLAGS})
-        if len(self.tags) >= MAX_SYMBOLS:
-            self.gap("total_symbol_limit", ".", detail=MAX_SYMBOLS)
+        if len(self.tags) >= self.max_symbols:
+            self.gap("total_symbol_limit", ".", detail=self.max_symbols)
         groups = defaultdict(list)
-        symbols = Counter(row["plc_tag"] for row in self.tags)
+        # Keep the native path and table literal intact. A unit's identity
+        # must be stable even when a namesake in another unit is skipped.
+        for row in self.tags:
+            if row.get("unit_name"):
+                row.setdefault("source_symbol", row["plc_tag"])
+                row["plc_tag"] = row["unit_name"] + "/" + row["plc_tag"]
+        collisions = Counter(row["plc_tag"].casefold() for row in self.tags)
+        for row in self.tags:
+            if collisions[row["plc_tag"].casefold()] > 1 and row["container_kind"] == "plc_tag_table":
+                symbol = row.setdefault("source_symbol", row["plc_tag"])
+                name = self.index.get(row["source"], {}).get("name") or row["gvl"]
+                if row.get("unit_name") and not name.startswith(row["unit_name"] + "/"):
+                    name = row["unit_name"] + "/" + name
+                row["plc_tag"] = name + "." + symbol
+        symbols = Counter(row["plc_tag"].casefold() for row in self.tags)
         for row in self.tags:
             groups[row["hmi_name"].casefold()].append(row)
         for rows in groups.values():
@@ -709,9 +835,24 @@ class Manifest:
             for ordinal, row in enumerate(rows, 1):
                 key = repr((row["source"], row["gvl"], row["symbol_parts"], ordinal))
                 row["hmi_name"] += "_" + hashlib.sha256(key.encode()).hexdigest()[:8]
-        for alias, occurrences in symbols.items():
-            if occurrences > 1:
-                self.gap("symbol_text_ambiguous", ".", alias, occurrences)
+        if any(count > 1 for count in symbols.values()):
+            # Even equal selectors within a table must not abort the rest
+            # of a CPU. Keep the original symbol_parts for inspection.
+            allocated = set(symbols)
+            for row in self.tags:
+                alias = row["plc_tag"]
+                if symbols[alias.casefold()] <= 1:
+                    continue
+                self.gap("symbol_text_ambiguous", row["source"], alias, symbols[alias.casefold()])
+                row["ambiguous_tag"] = True
+                row.setdefault("source_symbol", alias)
+                unique = alias
+                ordinal = 0
+                while unique.casefold() in allocated:
+                    ordinal += 1
+                    unique = f"{alias}#{ordinal}"
+                allocated.add(unique.casefold())
+                row["tag_selector"] = row["plc_tag"] = unique
         by_flag = {
             flag: dict(Counter(str(row["external_flags"][flag]).lower() if row["external_flags"][flag] is not None
                                else "unknown" for row in self.tags))
@@ -764,8 +905,12 @@ class Manifest:
         }
 
 
-def build_manifest(raw_root, *, project=None, capture=None):
+def build_manifest(raw_root, *, project=None, capture=None, index=None):
     """Read tag_tables/, db/, types/, and technology/ below raw_root without modifying them."""
-    parser = Manifest(raw_root)
+    if index is None:
+        receipt = Path(raw_root) / "collector_receipt.json"
+        if receipt.is_file():
+            index = json.loads(receipt.read_text(encoding="utf-8-sig")).get("cache_index")
+    parser = Manifest(raw_root, index=export_index(index) if index is not None else None)
     parser.read()
     return parser.finish(project, capture)

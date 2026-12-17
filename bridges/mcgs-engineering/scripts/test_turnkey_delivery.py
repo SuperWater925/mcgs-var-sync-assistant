@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from types import SimpleNamespace
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -95,7 +96,8 @@ class SetupReadinessTests(unittest.TestCase):
 
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
-        self.root = WORK / uuid.uuid4().hex
+        work = WORK or Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = work / uuid.uuid4().hex
         self.root.mkdir(parents=True)
         self.skill = self.root / 'skill'
         self.skill.mkdir()

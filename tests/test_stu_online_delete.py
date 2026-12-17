@@ -374,8 +374,8 @@ class OnlineDelete(TestCase):
         self.preserved("tia_portal", changes=(("aaaa","AAAA"),))
         self.assertEqual(self.f.events.count(hot.RENAME), 2)
 
-    def test_long_rename_explicitly_rebuilds(self):
-        self.preserved("tia_portal", changes=(("aaaa","d"*65),), rebuilt=True)
+    def test_long_rename_preserves_identity(self):
+        self.preserved("tia_portal", changes=(("aaaa","d"*65),), rebuilt=False)
 
     def test_cannot_vacate_another_name_by_selecting_partial_chain(self):
         with self.assertRaisesRegex(ValueError,"重名"):
@@ -557,6 +557,8 @@ class OnlineDelete(TestCase):
 
     def test_foreign_and_protected_blocked(self):
         for n in ("InputSTime", "InputETime", "InputUser1", "InputUser2", "设备0_通讯状态"):
+            self.assertIsNone(hot.check_selection([self.deletion(n, 2)]))
+        for n in ("$内置", "$通信状态"):
             with self.assertRaises(ValueError):
                 hot.check_selection([self.deletion(n, 2)])
         self.f.problem = "foreign"

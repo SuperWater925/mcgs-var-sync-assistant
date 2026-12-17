@@ -25,7 +25,7 @@ class ReplacementProjection(TestCase):
             ("isolated.MCS", "isolated.json", "symbols.aglink")]
         for path in (self.project, self.connection, self.cache):
             path.write_bytes(b"fixture")
-        self.binding = BindingConfig(plc_cpu="G2_PLC_1", hmi_mode="online_stu", hmi_project_path=str(self.project),
+        self.binding = BindingConfig(hmi_device="设备0", plc_cpu="G2_PLC_1", hmi_mode="online_stu", hmi_project_path=str(self.project),
             hmi_options={"connection":str(self.connection), "aglink_cache":str(self.cache)})
         self.items = []
         self.old = {}
@@ -239,16 +239,18 @@ class FreeTagReimport(TestCase):
         def preview(*edges):
             return f.bridge.execute_online(f.binding, [f.item], retiring_channels=edges, **f.args)
 
-        for approval in ((), ((old, "旧变量", 8, 1, 2),), ((old, "旧变量", 7, 1, 0),)):
-            with self.subTest(edges=approval), self.assertRaisesRegex(ValueError, "未选中或被拦截"):
+        without_removal = preview()
+        self.assertFalse(without_removal.receipt["requires_replan"])
+        for approval in (((old, "旧变量", 8, 1, 2),), ((old, "旧变量", 7, 1, 0),)):
+            with self.subTest(edges=approval), self.assertRaisesRegex(bridge.StuPlanConflict, "身份已改变"):
                 preview(*approval)
         plan = preview(retiring)
         self.assertTrue(plan.receipt["requires_replan"])
         self.assertFalse(plan.receipt["committed"])
         f.rows.append(dict(f.rows[0], vector_index=1, ch_index=1, tag_name=old + "_2", var_name="未选变量"))
         f.records.append(dict(f.records[0], native_id=9, index=1, name="未选变量"))
-        with self.assertRaisesRegex(ValueError, "_retired_2"):
-            preview(retiring)
+        self.assertTrue(preview(retiring).receipt["requires_replan"])
+        self.assertEqual(f.rows[1]["var_name"], "未选变量")
         self.assertFalse({"sync", "project-save"} & set(f.calls))
 
     def test_retype_frees_only_approved_variable_and_channel_for_preview(self):
@@ -262,7 +264,7 @@ class FreeTagReimport(TestCase):
         result = f.bridge.execute_online(f.binding, [f.item], retiring_channels=retiring, **f.args)
         self.assertTrue(result.receipt["requires_replan"])
         self.assertEqual(f.calls, ["device-catalog", "data-catalog"])
-        with self.assertRaisesRegex(ValueError, "未覆盖"):
+        with self.assertRaisesRegex(ValueError, "冲突"):
             f.bridge.execute_online(f.binding, [f.item], **f.args)
         self.assertNotIn("sync", f.calls)
         f.rows, f.records = [], []
@@ -292,7 +294,9 @@ class FreeTagReimport(TestCase):
         item = replace(f.item, new_tag=replace(f.item.new_tag, access="RO", external_writable=False))
         xml = [dict(f.leaf, rw_dir=0)]
         spec, = ft._selected([item], xml, online=True)
-        self.assertEqual(spec["rw_dir"], 2)
+        self.assertEqual(spec["rw_dir"], 0)
         for variation in (dict(rw_dir=0), dict(external_writable=True), dict(external_writable=None)):
-            with self.assertRaisesRegex(ValueError, "方向"):
-                ft._selected([replace(item, new_tag=replace(item.new_tag, **variation))], xml, online=True)
+            candidate, = ft._selected([replace(item, new_tag=replace(item.new_tag, **variation))], xml, online=True)
+            self.assertEqual(candidate["rw_dir"], 0)
+        with self.assertRaisesRegex(ValueError, "方向"):
+            ft._selected([replace(item, new_tag=replace(item.new_tag, rw_dir=2))], xml, online=True)

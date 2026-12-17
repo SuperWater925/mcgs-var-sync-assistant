@@ -8,7 +8,7 @@ using System.Text;
 namespace McgsInternalBridge {
     internal static class ProS7Native {
         private const int MaxPayload = 128 * 1024 * 1024;
-        private const int MaxChannels = 65536;
+        private const int MaxChannels = 1000000;
         private const string SymbolPrefix = "AGL_Symbolic_";
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -137,7 +137,7 @@ namespace McgsInternalBridge {
         };
 
         internal static DetachedResult Build(ProS7RoleBinding roles, byte[] cache, string stageDirectory,
-            int mode, IDictionary<string, string> rootAliases = null) {
+            int mode, ProS7TypeTree baseline = null) {
             Check(roles != null && IntPtr.Size == 4 && mode == 0, "The observed S7Plus detached import requires x86 and mode 0.");
             Check(cache != null && cache.Length >= 10 && cache.Length <= MaxPayload &&
                 Encoding.ASCII.GetString(cache, 0, 8) == "AGLINK\0\0", "Invalid detached S7Plus cache header or size.");
@@ -166,7 +166,8 @@ namespace McgsInternalBridge {
                 Check(root != IntPtr.Zero, "AGLink returned no detached root.");
                 var result = new DetachedResult { Cache = cache };
                 result.InnerBytes = BuildInner(roles, root, freeEntry, mode, out result.NativeParserRecords);
-                var tree = ProS7TypeTree.Read(result.InnerBytes, rootAliases);
+                var tree = ProS7TypeTree.Read(result.InnerBytes, baseline == null ? null : baseline.RootAliases);
+                if (baseline != null) tree = tree.AlignTo(baseline);
                 result.InnerBytes = tree.Inner;
                 result.EmptySkipped = tree.EmptySkipped;
                 result.RootAliases = tree.RootAliases;
@@ -444,27 +445,32 @@ namespace McgsInternalBridge {
         }
         private sealed class Member {
             internal string Name, Type;
-            internal int NameStart, NameEnd;
+            internal int NameStart, NameEnd, End;
         }
         private sealed class Axis {
             internal int First, Last;
         }
         private sealed class Definition {
             internal byte Kind;
-            internal string Name, Element;
+            internal string Name, Element, Signature;
+            internal int Start, End;
             internal List<Member> Members;
             internal List<Axis> Dimensions;
         }
 
         internal byte[] Inner;
+        internal string Cpu;
+        private byte[] typeBytes;
+        private readonly Dictionary<string,string> scalarTypes = new Dictionary<string,string>(StringComparer.Ordinal);
         internal int EmptySkipped;
         internal readonly List<string> Paths = new List<string>();
-        internal readonly Dictionary<string, string> RootAliases = new Dictionary<string, string>(StringComparer.Ordinal);
+        internal readonly Dictionary<string, string> RootAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Definition> definitions = new Dictionary<string, Definition>(StringComparer.Ordinal);
         private readonly HashSet<string> pathsSeen = new HashSet<string>(StringComparer.Ordinal);
         private int nodes;
 
-        internal static ProS7TypeTree Read(byte[] inner, IDictionary<string, string> aliases) {
+        internal static ProS7TypeTree Read(byte[] inner, IDictionary<string, string> aliases,
+            byte[] projected = null) {
             var result = new ProS7TypeTree();
             using (var source = new MemoryStream(inner, false))
             using (var reader = new BinaryReader(source)) {
@@ -490,7 +496,8 @@ namespace McgsInternalBridge {
                     if (entry.Id == 3) {
                         byte[] bytes = new byte[entry.Length];
                         Buffer.BlockCopy(inner, entry.Offset, bytes, 0, bytes.Length);
-                        newType = result.ReadTypes(bytes, aliases);
+                        newType = result.ReadTypes(projected ?? bytes, aliases);
+                        result.typeBytes = newType;
                         originalTypeSize = bytes.Length;
                     }
                 }
@@ -531,8 +538,7 @@ namespace McgsInternalBridge {
                     uint code = reader.ReadUInt32();
                     var item = new Definition { Kind = kind, Name = Text(reader) };
                     Text(reader);
-                    reader.ReadUInt32();
-                    reader.ReadUInt32();
+                    item.Signature = item.Name + "\0" + code + "/" + reader.ReadUInt32() + "/" + reader.ReadUInt32();
                     if (kind == 1 && code == 19) {
                         item.Element = Text(reader);
                         int rank = Count(reader, 8);
@@ -544,6 +550,7 @@ namespace McgsInternalBridge {
                             item.Dimensions.Add(axis);
                         }
                     } else if (kind == 2 && code == 20) {
+                        item.Start = (int)stream.Position;
                         int members = Count(reader, 16);
                         item.Members = new List<Member>(members);
                         for (int index = 0; index < members; index++) {
@@ -552,8 +559,10 @@ namespace McgsInternalBridge {
                             row.Type = Text(reader);
                             Text(reader);
                             reader.ReadUInt32();
+                            row.End = (int)stream.Position;
                             item.Members.Add(row);
                         }
+                        item.End = (int)stream.Position;
                     } else Check(kind == 0, "Unknown S7Plus type kind.");
                     Check(item.Name.Length > 0 && !definitions.ContainsKey(item.Name), "Duplicate or empty S7Plus type name.");
                     definitions.Add(item.Name, item);
@@ -561,30 +570,150 @@ namespace McgsInternalBridge {
                 Check(stream.Position == stream.Length && name == "MCGS_ROOT" && definitions.ContainsKey(name),
                     "Invalid S7Plus root type.");
                 Definition root = definitions[name];
-                Check(root.Kind == 2 && root.Members.Count == 1,
-                    "S7Plus requires exactly one PLC symbol project; the request has no project selector.");
-                Member project = root.Members[0];
-                Check(project.Type.Length > 0 && definitions.ContainsKey(project.Type), "Unresolved S7Plus PLC root type.");
-                string alias;
-                if (aliases == null || !aliases.TryGetValue(project.Type, out alias)) alias = "PLC";
-                Check(!String.IsNullOrWhiteSpace(alias) && alias.IndexOf('\0') < 0 && alias.IndexOf('.') < 0,
-                    "Invalid S7Plus PLC display alias.");
-                RootAliases.Add(project.Type, alias);
-                string oldAlias = project.Name;
-                project.Name = alias;
-                Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0);
-                Check(Paths.Count > 0, "The detached S7Plus tree exposes no scalar channels.");
-                if (oldAlias == alias) return bytes;
-                byte[] encodedName = Utf8.GetBytes(alias);
+                Check(root.Kind == 2 && root.Members.Count > 0, "S7Plus tree has no PLC root.");
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 using (var rewritten = new MemoryStream())
                 using (var writer = new BinaryWriter(rewritten)) {
-                    writer.Write(bytes, 0, project.NameStart);
-                    writer.Write(encodedName.Length);
-                    writer.Write(encodedName);
-                    writer.Write(bytes, project.NameEnd, bytes.Length - project.NameEnd);
+                    int at = 0;
+                    foreach (Member project in root.Members) {
+                        Check(!String.IsNullOrWhiteSpace(project.Type) && !HasControl(project.Type)
+                            && definitions.ContainsKey(project.Type) && definitions[project.Type].Kind == 2,
+                            "Unresolved S7Plus PLC root type.");
+                        string alias;
+                        if (aliases == null || !aliases.TryGetValue(project.Type, out alias)) alias = project.Name;
+                        Check(!String.IsNullOrWhiteSpace(alias) && !HasControl(alias) && names.Add(alias),
+                            "Invalid or ambiguous S7Plus PLC display alias.");
+                        RootAliases.Add(project.Type, alias);
+                        if (Cpu == null) Cpu = project.Type;
+                        if (project.Name == alias) continue;
+                        writer.Write(bytes, at, project.NameStart - at);
+                        byte[] encodedName = Utf8.GetBytes(alias);
+                        writer.Write(encodedName.Length);
+                        writer.Write(encodedName);
+                        at = project.NameEnd;
+                        project.Name = alias;
+                    }
+                    Walk(name, "", new HashSet<string>(StringComparer.Ordinal), 0);
+                    if (at == 0) return bytes;
+                    writer.Write(bytes, at, bytes.Length - at);
                     return rewritten.ToArray();
                 }
             }
+        }
+
+        private static bool HasControl(string value) {
+            foreach (char ch in value) if (Char.IsControl(ch)) return true;
+            return false;
+        }
+
+        internal readonly HashSet<string> Bound = new HashSet<string>(StringComparer.Ordinal);
+
+        private Definition Group(string cpu, string name) {
+            foreach (Member row in definitions[cpu].Members)
+                if (row.Name == name && definitions.ContainsKey(row.Type)) return definitions[row.Type];
+            return null;
+        }
+
+        // Move a complete, uniquely identified DB out of a newly introduced
+        // folder, never an individual leaf picked by a previous DFS ordinal.
+        private void Locate(Definition parent, SortedSet<string> wanted,
+            Dictionary<string,KeyValuePair<Definition,Member>> found) {
+            if (parent.Members == null) return;
+            foreach (Member m in parent.Members) {
+                Definition child;
+                if (!definitions.TryGetValue(m.Type,out child) || child.Kind != 2) continue;
+                if (wanted.Contains(m.Name)) {
+                    Check(!found.ContainsKey(m.Name), "Ambiguous Pro DB or table: " + m.Name);
+                    found.Add(m.Name,new KeyValuePair<Definition,Member>(parent,m));
+                } else Locate(child,wanted,found);
+            }
+        }
+
+        internal ProS7TypeTree AlignTo(ProS7TypeTree prior) {
+            if (prior.Bound.Count == 0) return this;
+            foreach (string key in prior.RootAliases.Keys)
+                Check(RootAliases.ContainsKey(key), "PLC identity changed.");
+            // Read again after the root name changed: all original member spans
+            // below refer to the exact input bytes, including length prefixes.
+            var source = Read(Inner,null);
+            var edited = new HashSet<Definition>();
+            foreach (string cpu in prior.RootAliases.Keys)
+            foreach (string group in new[]{"Blocks","Tags"}) {
+
+                string prefix = RootAliases[cpu] + "." + group + ".";
+                var wanted = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (string path in prior.Bound) {
+                    if (!path.StartsWith(prefix,StringComparison.Ordinal) || source.scalarTypes.ContainsKey(path)) continue;
+                    int end = path.IndexOf('.',prefix.Length);
+                    Check(end > prefix.Length, "Incomplete Pro DB or table path.");
+                    wanted.Add(path.Substring(prefix.Length,end-prefix.Length));
+                }
+                if (wanted.Count == 0) continue;
+                Definition top = source.Group(cpu,group);
+                Check(top != null && top.Members != null, "Missing Pro source group.");
+                var found = new Dictionary<string,KeyValuePair<Definition,Member>>(StringComparer.Ordinal);
+                source.Locate(top,wanted,found);
+                foreach (string name in wanted) {
+                    KeyValuePair<Definition,Member> item;
+                    if (!found.TryGetValue(name,out item)) {
+                        // The flat legacy Tags.Table can only be reconstructed
+                        // if every symbol has one unique name across all tables.
+                        Definition old = prior.Group(cpu,group);
+                        Check(group == "Tags" && name == "Table" && old.Members.Count == 1 &&
+                            top.Members.Count > 0, "Channel absent from replacement tree: " + name);
+                        var all = new List<Member>();
+                        var known = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (Member table in top.Members) {
+                            var members = source.definitions[table.Type].Members;
+                            Check(members != null, "Invalid Pro tag table.");
+                            foreach (Member field in members) {
+                                Check(known.Add(field.Name), "Ambiguous Pro DB or table: " + field.Name);
+                                all.Add(field);
+                            }
+                        }
+                        Member first = top.Members[0];
+                        Definition combined = source.definitions[first.Type];
+                        combined.Members = all;
+                        first.Name = name;
+                        top.Members = new List<Member>{first};
+                        edited.Add(combined);
+                    } else if (item.Key != top) {
+                        item.Key.Members.Remove(item.Value);
+                        top.Members.Add(item.Value);
+                        edited.Add(item.Key);
+                    }
+                    edited.Add(top);
+                }
+            }
+            if (edited.Count != 0) {
+                var ordered = new List<Definition>(edited);
+                ordered.Sort((a,b) => a.Start.CompareTo(b.Start));
+                using (var stream = new MemoryStream())
+                using (var writer = new BinaryWriter(stream)) {
+                    int at = 0;
+                    foreach (var def in ordered) {
+                        writer.Write(source.typeBytes,at,def.Start-at);
+                        writer.Write(def.Members.Count);
+                        foreach (var member in def.Members) {
+                            byte[] name = Utf8.GetBytes(member.Name);
+                            writer.Write(name.Length);
+                            writer.Write(name);
+                            writer.Write(source.typeBytes,member.NameEnd,member.End-member.NameEnd);
+                        }
+                        at = def.End;
+                    }
+                    writer.Write(source.typeBytes,at,source.typeBytes.Length-at);
+                    var projected = Read(source.Inner,null,stream.ToArray());
+                    Check(source.Paths.Count == projected.Paths.Count, "Pro projection changed scalar count.");
+                    source = projected;
+                }
+            }
+            foreach (string tag in prior.Bound) {
+                string type;
+                Check(source.scalarTypes.TryGetValue(tag,out type) && type == prior.scalarTypes[tag],
+                    "Missing or changed Pro scalar: " + tag);
+            }
+            return source;
         }
 
         private void Walk(string type, string path, HashSet<string> active, int depth) {
@@ -596,9 +725,10 @@ namespace McgsInternalBridge {
             Definition definition;
             Check(definitions.TryGetValue(type, out definition) && active.Add(type), "Missing or cyclic S7Plus type: " + type);
             if (definition.Kind == 0) {
-                Check(path.Length > 0 && Paths.Count < 65536 && pathsSeen.Add(path),
+                Check(path.Length > 0 && pathsSeen.Add(path),
                     "Duplicate, empty or oversized S7Plus channel path set.");
                 Paths.Add(path);
+                scalarTypes.Add(path, definition.Signature);
             } else if (definition.Kind == 2) {
                 foreach (Member member in definition.Members) {
                     Check(member.Name.Length > 0, "Empty S7Plus symbol name.");

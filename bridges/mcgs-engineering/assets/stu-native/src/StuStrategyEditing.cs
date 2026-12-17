@@ -251,6 +251,12 @@ namespace McgsInternalBridge {
             }
 
             private List<object> StrategyPreservationProof(List<StrategyBlock> blocks, IntPtr? changedProgram) {
+                var changed = new HashSet<IntPtr>();
+                if (changedProgram.HasValue) changed.Add(changedProgram.Value);
+                return StrategyProjection(blocks, changed);
+            }
+
+            private List<object> StrategyProjection(List<StrategyBlock> blocks, HashSet<IntPtr> changed) {
                 var projection = new List<object>();
                 int selectedPositions = 0;
                 foreach (var block in blocks) {
@@ -262,7 +268,7 @@ namespace McgsInternalBridge {
                         Abi.CheckTable(row, "strategy_row");
                         IntPtr program = context.Ptr(row, "strategy_row_action"), cell = context.Ptr(row, "strategy_row_cell");
                         projection.AddRange(new object[] { row, program, cell });
-                        if (changedProgram.HasValue && program == changedProgram.Value) selectedPositions++;
+                        if (changed.Contains(program)) selectedPositions++;
                         else if (program != IntPtr.Zero && Abi.IsTable(program, "strategy_program"))
                             projection.Add(StrategySource(program));
                         if (cell == IntPtr.Zero) continue;
@@ -275,7 +281,7 @@ namespace McgsInternalBridge {
                         }
                     }
                 }
-                Require(selectedPositions == (changedProgram.HasValue ? 1 : 0),
+                Require(selectedPositions == changed.Count,
                     "The selected original Stu Prog object is absent or shared between strategy rows.");
                 return projection;
             }

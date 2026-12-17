@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import uuid
 
+from native.s7plus_aglink import TIA_PROJECT, tia_major
 from stu_native_client import (
     DEVICE_S7PLUS_IMPORT_COMMAND,
     DEVICE_S7PLUS_PLAN_COMMAND,
@@ -41,11 +43,7 @@ BINDING_SCHEMA = "mcgs-portable-engine-binding/v1"
 READ_OPS = {"inspect", "capabilities", "page-catalog", "data-catalog", "device-catalog", DEVICE_S7PLUS_PLAN_COMMAND}
 WRITE_OPS = {"data-create-batch", "device-freetag-import", "project-save", DEVICE_S7PLUS_IMPORT_COMMAND}
 S7PLUS_DRIVER = "siemens-s7plus"
-S7PLUS_UI = "siemens_s7plus_1200_1500_tag.ui"
-G2_DIRECTION_DRIVER_SHA256 = "3dd2a66a7c3fac73ad6789fd5b2486574adc78d23c21050ce179240b7489bea0"
-G2_DIRECTION_EDITOR_SHA256 = "550036f13be1053a05b037e6a86ad55d30c2305a19359f39e84cef0d289cfec0"
-G2_NATIVE_RW_DIR = 2
-AP21_ALIAS_PROJECT_KEY = "G2_PLC_1"
+
 S7PLUS_OPS = {DEVICE_S7PLUS_PLAN_COMMAND, DEVICE_S7PLUS_IMPORT_COMMAND}
 SUPPORTED_OPS = READ_OPS | WRITE_OPS | {"compile"}
 
@@ -443,6 +441,44 @@ def cmd_call(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") is True else 1
 
 
+def compile_delta(before, after):
+    """Require complete F4 reports and compare diagnostic multiplicity, ignoring ordering."""
+    def errors(receipt):
+        entries = receipt.get("diagnostics") or ()
+        return Counter(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in entries
+                       if not isinstance(row, dict) or str(row.get("severity", "")).strip().casefold()
+                       not in ("warning", "info", "警告", "提示", "信息"))
+
+    for receipt in (before, after):
+        count = receipt.get("errors")
+        complete = type(count) is int and count >= 0 and receipt.get("ok") is True
+        # OriginalCheck only sets native_compile_verified when there are zero errors.
+        # A non-clean but fully executed F4 can still prove the diagnostic delta.
+        if complete and count:
+            complete = ((receipt.get("native_compile_executed") is True or
+                         receipt.get("native_compile_verified") is True)
+                        and isinstance(receipt.get("diagnostics"), list)
+                        and sum(errors(receipt).values()) == count)
+        elif complete:
+            complete = receipt.get("native_compile_verified") is True
+        if not complete:
+            raise RuntimeError("F4 verification incomplete: " + str(receipt.get("error") or count))
+    if after["errors"] > before["errors"] or (after["errors"] and errors(after) - errors(before)):
+        raise RuntimeError("F4 found new errors: " + str(after.get("first_error_message") or after["errors"]))
+    return {"errors_before": before["errors"], "errors_after": after["errors"], "new_errors": 0}
+
+
+def _device_matches(row, selector):
+    if not selector:
+        return True
+    name = row.get("name", "")
+    path = row.get("full_path") or row.get("path")
+    if not path and row.get("parent_name"):
+        path = [row["parent_name"], name]
+    full = "/".join(path) if isinstance(path, (list, tuple)) else str(path or "")
+    return selector.casefold() in (name.casefold(), full.casefold())
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     work_dir = Path(args.out_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -497,23 +533,33 @@ def cmd_sync(args: argparse.Namespace) -> int:
             if st != "located":
                 raise RuntimeError(f"Required online capability '{k}' is not located (state={st})")
 
-        before_dev = bridge.call("device-catalog", project, options={"device": args.device, "include_channels": True}, timeout=args.timeout)
+        query = {"include_channels": True}
+        if args.device:
+            query["device"] = args.device
+        before_dev = bridge.call("device-catalog", project, options=query, timeout=args.timeout)
         write_json(work_dir / "03_device_catalog_before.json", before_dev)
         if before_dev.get("ok") is not True:
             raise RuntimeError(f"Pre-import device-catalog failed: {before_dev.get('error')}")
-        before_channels = before_dev["devices"][0].get("channels", [])
+        candidates = [r for r in before_dev["devices"] if
+                      (args.device and _device_matches(r, args.device))
+                      or (not args.device and "freetag" in re.sub(r"[ _.-]", "", str(r.get("ui_path", "")).casefold()))]
+        if len(candidates) != 1:
+            raise ValueError("Specify one FreeTag device with --device")
+        args.device = args.device or candidates[0]["name"]
+        report["device"] = candidates[0]["name"]
+        before_channels = candidates[0].get("channels", [])
         before_bindings = {c["tag_name"]: c["var_name"] for c in before_channels if c.get("var_name")}
         report["stages"]["before_device_catalog"] = {
             "channel_count": len(before_channels),
             "bound_channel_count": len(before_bindings),
-            "cold_loaded": before_dev["devices"][0].get("cold_loaded"),
+            "cold_loaded": candidates[0].get("cold_loaded"),
         }
 
         tag_specs = load_tag_specs(args, manifest_path)
         import_opts: dict = {
             "device": args.device,
             "xml_path": str(xml_path),
-            "var_prefix": args.var_prefix if args.var_prefix is not None else f"{args.device}_",
+            "var_prefix": args.var_prefix if args.var_prefix is not None else report["device"] + "_",
             "auto_create_variables": not args.no_auto_create_variables,
             "bind_variables": not args.no_bind_variables,
             "preserve_existing_bindings": not args.no_preserve_existing_bindings,
@@ -528,6 +574,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
         else:
             import_opts["import_all"] = True
 
+        if not args.no_compile:
+            initial_compile = bridge.call("compile", project, timeout=args.timeout)
+            compile_delta(initial_compile, initial_compile)
+            report["stages"]["compile_before"] = initial_compile
         imp = bridge.call("device-freetag-import", project, options=import_opts, timeout=args.timeout)
         write_json(work_dir / "04_device_freetag_import.json", imp)
         report["stages"]["device_freetag_import"] = imp
@@ -545,9 +595,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 "first_error_object": comp.get("first_error_object"),
                 "first_error_message": comp.get("first_error_message"),
             }
-            if comp.get("ok") is not True or comp.get("native_compile_verified") is not True or comp.get("errors") != 0:
-                raise RuntimeError(f"F4 compile failed: errors={comp.get('errors')}, msg={comp.get('first_error_message') or comp.get('error')}")
-
+            report["stages"]["compile_delta"] = compile_delta(initial_compile, comp)
         if not args.no_save:
             # F4 compile resolves newly added channels' (obj_id, bound_flag=-1) in memory without always marking m_bModified;
             # persist WndDevice after compile so the saved .MCS has zero cold-reopen drift.
@@ -562,7 +610,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
         write_json(work_dir / "07_device_catalog_after.json", after_dev)
         if after_dev.get("ok") is not True:
             raise RuntimeError(f"Post-import device-catalog failed: {after_dev.get('error')}")
-        after_channels = after_dev["devices"][0].get("channels", [])
+        matches = [row for row in after_dev["devices"] if _device_matches(row, args.device)]
+        if len(matches) != 1 or matches[0]["name"] != report["device"]:
+            raise RuntimeError("FreeTag target changed during import")
+        after_channels = matches[0].get("channels", [])
         after_by_tag = {c["tag_name"]: c for c in after_channels}
 
         all_vars: dict[str, dict] = {}
@@ -633,10 +684,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 
 def tia_source_hashes(project: Path) -> dict[str, str]:
-    if not project.is_file() or not re.fullmatch(r"\.ap[0-9]+", project.suffix, re.IGNORECASE):
-        raise ValueError("Provide the original .ap* project marker in a complete TIA project copy")
+    if not project.is_file() or not TIA_PROJECT.fullmatch(project.suffix):
+        raise ValueError("Provide a TIA project, archive or local session")
     system = project.parent / "System"
-    files = [project, system / "PEData.idx", system / "PEData.plf", *sorted(system.glob("PEData-*.plf"))]
+    files = [project]
+    if not project.suffix.casefold().startswith(".zap"):
+        files += sorted(p for p in system.glob("PEData*") if p.is_file() and p.suffix.casefold() in (".idx", ".plf"))
     return {path.relative_to(project.parent).as_posix(): sha256_file(path) for path in files}
 
 
@@ -651,14 +704,20 @@ def latest_tia_snapshot() -> tuple[Path, Path]:
                 "source_before_snapshot_destination_and_source_after_hashes_identical",
             )):
                 continue
-            snapshot = Path(receipt["snapshot_ap21"]).resolve(strict=True)
-            source = Path(receipt["source_ap21"]).resolve()
+            def marker(prefix):
+                hits = {v for k, v in receipt.items() if isinstance(v, str) and
+                        re.fullmatch(prefix + r"_(?:project|file|(?:ap|als|ams|zap)\d+(?:_\d+)?)", k, re.I)}
+                if len(hits) != 1:
+                    raise ValueError("Ambiguous TIA marker")
+                return Path(hits.pop())
+            snapshot = marker("snapshot").resolve(strict=True)
+            source = marker("source").resolve()
             if not snapshot.is_relative_to(evidence.parent.resolve()) or snapshot == source:
                 continue
             recorded = receipt["engineering_save_markers"]
             actual = tia_source_hashes(snapshot)
-            markers = (snapshot.name, "System/PEData.idx", "System/PEData.plf")
-            if any(actual[name] != recorded[name]["sha256_copy"] for name in markers):
+            if snapshot.name not in recorded or any(actual.get(name) != row["sha256_copy"]
+                                                    for name, row in recorded.items()):
                 continue
             timestamp = datetime.fromisoformat(receipt["read_finished"])
             if timestamp.tzinfo is not None:
@@ -680,7 +739,7 @@ def verify_cache_output(receipt: dict, path: Path, digest: str) -> None:
         raise RuntimeError("The written AGLink cache differs from the native plan")
 
 
-def export_verified_cache(source: Path, destination: Path, digest: str) -> None:
+def export_verified_cache(source: Path, destination: Path, digest: str, *, overwrite=False) -> None:
     with tempfile.NamedTemporaryFile(prefix=".s7plus-", dir=destination.parent, delete=False) as stream:
         staged = Path(stream.name)
         try:
@@ -689,7 +748,9 @@ def export_verified_cache(source: Path, destination: Path, digest: str) -> None:
             stream.close()
             if sha256_file(staged) != digest:
                 raise RuntimeError("The AGLink export differs from the verified detached cache")
-            if os.name == "nt":
+            if overwrite:
+                staged.replace(destination)
+            elif os.name == "nt":
                 staged.rename(destination)  # Windows rename fails if the destination exists.
             else:
                 os.link(staged, destination)
@@ -698,16 +759,109 @@ def export_verified_cache(source: Path, destination: Path, digest: str) -> None:
             staged.unlink(missing_ok=True)
 
 
+def prefixed_rows(plan, prefix):
+    rows = []
+    for item in plan["channels"]:
+        row = {"tag": item["tag"]}
+        if item.get("var_name"):
+            row["var_name"] = ("" if item.get("existing_channel") else prefix) + item["var_name"]
+        if "rw_dir" in item:
+            row["rw_dir"] = item["rw_dir"]
+        rows.append(row)
+    return rows
+
+
+def root_for_tag(tag, aliases):
+    # Dots can belong to aliases, so match against declared roots, longest first.
+    choices = [(len(alias), cpu) for cpu, alias in aliases.items()
+               if isinstance(alias, str) and alias.strip() and tag.startswith(alias + ".")]
+    if not choices:
+        return None
+    length = max(size for size, _ in choices)
+    hits = [cpu for size, cpu in choices if size == length]
+    if len(hits) != 1:
+        raise ValueError("Ambiguous S7Plus root alias")
+    return hits[0]
+
+
+def requested_root(aliases, cpu):
+    if not cpu:
+        return None
+    for name in (cpu, cpu.rsplit("/", 1)[-1]):
+        matches = [key for key in aliases if key.casefold() == name.casefold()]
+        if len(matches) == 1:
+            return matches[0]
+    raise ValueError(f"S7Plus plan has no unique root for {cpu!r}")
+
+
+def narrow_plan(plan, args, source, options, importing, variables):
+    """Convert a detached catalog to an exact native selection, then require a second plan."""
+    aliases = plan.get("root_aliases") or {}
+    records = getattr(args, "_symbol_selection", None)
+    cpu = requested_root(aliases, args.tia_plc or source.get("manifest_cpu"))
+    selected = plan["channels"]
+    if cpu:
+        selected = [r for r in selected if root_for_tag(r["tag"], aliases) == cpu]
+        if plan["channels"] and not selected:
+            raise ValueError("Selected PLC has no matching channel in the native catalog")
+    if records:
+        native = str(Path(__file__).resolve().parent / "native")
+        if native not in sys.path:
+            sys.path.insert(0, native)
+        from mcs_device_s7plus import manifest_selection
+        catalog = {}
+        for row in selected:
+            tag = row["tag"]
+            alias = aliases.get(root_for_tag(tag, aliases))
+            if alias:
+                parts = re.findall(r'(?:"(?:[^"]|"")*"|[^."]+)+', tag[len(alias) + 1:])
+                if parts:
+                    catalog[tag] = (alias, *parts)
+        by_tag = {r["tag"]: r for r in selected}
+        selected = []
+        for path, item in manifest_selection(records, catalog):
+            row = dict(by_tag[path])
+            if item.get("mcgs_kind") in (1, 2, 3) and item["mcgs_kind"] != row["native_type"]:
+                raise ValueError(f"Manifest type does not match native S7Plus channel {path!r}")
+            if options["bind_variables"] and not row["existing_channel"]:
+                row["var_name"] = item.get("var_name") or item.get("hmi_name") or row["var_name"]
+            if not args.s7plus_direction_policy and item.get("rw_dir") is not None:
+                row["rw_dir"] = item["rw_dir"]
+            selected.append(row)
+    if not selected:
+        return False
+    rows = prefixed_rows({"channels": selected}, args.var_prefix or "")
+    reuse = False
+    if args.reuse_existing_obj and options["bind_variables"]:
+        for row, channel in zip(rows, selected, strict=True):
+            prior = variables.get(row.get("var_name", "").casefold())
+            if prior and not channel["existing_channel"]:
+                if (prior["native_type"] != channel["native_type"] or prior.get("is_system")
+                        or prior["name"].startswith("$")):
+                    raise ValueError("Incompatible S7Plus variable reuse")
+                row["var_name"] = prior["name"]
+                reuse = True
+    if not (records or cpu or args.var_prefix or reuse):
+        return False
+    if "cache_out" in options:
+        previous = Path(options["cache_out"])
+        verify_cache_output(plan, previous, plan["cache_sha256"])
+        options["cache_out"] = str(Path(tempfile.mkdtemp(prefix="selection-", dir=previous.parent)) / "selected.aglink")
+    for opts in (options, importing):
+        opts.pop("path_prefixes", None)
+        opts.update(tags=rows, import_all=False)
+    return True
+
+
 def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict, dict]:
     if (args.tia_project is not None) == (args.aglink_cache is not None):
         raise ValueError("Choose exactly one of --tia-project or --aglink-cache")
     if any((args.xml, args.ifa_addr, args.plc_project, args.inoapp, args.plcopen, args.tags,
-            args.tags_manifest, args.var_prefix, args.device_id, args.no_inoapp,
-            args.no_preserve_existing_bindings, args.allow_dirty, args.no_save, args.no_compile)):
-        raise ValueError("Siemens sync requires its own source and selection options, preserved bindings, saving and F4")
-    if not (args.import_all or args.path_prefix or args.tags_file):
+            args.device_id, args.no_inoapp)):
+        raise ValueError("Siemens sync requires a TIA project or AGLink input")
+    if not (args.import_all or args.path_prefix or args.tags_file or args.tags_manifest):
         raise ValueError("Specify --import-all, --path-prefix or --tags-file")
-    if args.import_all and (args.path_prefix or args.tags_file):
+    if args.import_all and (args.path_prefix or args.tags_file or args.tags_manifest):
         raise ValueError("Use --import-all or the explicit tag/path selection, not both")
     if args.resume_report and (not args.aglink_cache or not args.tags_file or args.path_prefix
                                or args.activate_candidate or args.no_bind_variables or args.no_auto_create_variables
@@ -728,7 +882,6 @@ def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict
         source_key = "cache_file"
     source_evidence["path"] = str(source)
     options = {
-        "device": args.device,
         source_key: str(source),
         "import_all": args.import_all,
         "include_udts": args.include_udts,
@@ -736,21 +889,67 @@ def s7plus_options(args: argparse.Namespace, work_dir: Path) -> tuple[dict, dict
         "auto_create_variables": not (args.no_auto_create_variables or args.no_bind_variables),
         "bind_variables": not args.no_bind_variables,
     }
+    if args.device:
+        options["device"] = args.device
     if args.path_prefix is not None:
         options["path_prefixes"] = args.path_prefix
-    if args.tags_file:
-        selected = json.loads(Path(args.tags_file).expanduser().read_text(encoding="utf-8-sig"))
-        if isinstance(selected, dict) and selected.keys() == {"tags"}:
-            selected = selected["tags"]
+    spec_file = args.tags_file or args.tags_manifest
+    if spec_file:
+        selected = json.loads(Path(spec_file).expanduser().read_text(encoding="utf-8-sig"))
+        if isinstance(selected, dict):
+            document = selected
+            selected = document.get("tags")
+            if (isinstance(selected, list) and selected
+                    and all(isinstance(item, dict) and item.get("symbol_parts") for item in selected)):
+                records = [item for item in selected if not any(
+                    (item.get("external_flags") or {}).get(k) is False for k in ("ExternalAccessible", "ExternalVisible"))]
+                if not records:
+                    source_evidence["empty_selection"] = True
+                    return {}, {}, source_evidence
+                args._symbol_selection = records
+                source_evidence["selected_symbol_count"] = len(records)
+                plc = document.get("plc") or {}
+                source_evidence["manifest_cpu"] = plc.get("software_name") or plc.get("name")
+                options["import_all"] = True
+                selected = []
         if not isinstance(selected, list):
-            raise ValueError("--tags-file must contain an array or a JSON object with only a tags array")
-        options["tags"] = [{"tag": row} if isinstance(row, str) else row for row in selected]
+            raise ValueError("Provide an array or a JSON manifest with a tags array")
+        rows = []
+        for item in selected:
+            row = {"tag": item} if isinstance(item, str) else item
+            if not isinstance(row, dict):
+                raise ValueError("Invalid S7Plus selection row")
+            tag = row.get("tag") or row.get("plc_tag") or row.get("path")
+            name = row.get("var_name") or row.get("hmi_name")
+            resolved = {"tag": tag}
+            if name:
+                resolved["var_name"] = name
+            if row.get("rw_dir") is not None:
+                resolved["rw_dir"] = row["rw_dir"]
+            rows.append(resolved)
+        if rows:
+            options["tags"] = rows
+        elif not args.path_prefix and not source_evidence.get("selected_symbol_count"):
+            source_evidence["empty_selection"] = True
+            return {}, {}, source_evidence
+    if getattr(args, "family", None) != "pro":
+        if args.allow_dirty:
+            options["allow_dirty"] = True
+        if args.reuse_existing_obj:
+            options["reuse_existing_obj"] = True
     import_options = dict(options, save=False)
     if args.batch_size is not None:
         import_options["batch_size"] = args.batch_size
     if args.cache_out:
-        import_options["cache_out"] = str(Path(args.cache_out).expanduser().resolve())
-    if args.tia_project is not None and (source.suffix.casefold() == ".ap21" or not args.dry_run or args.cache_out):
+        destination = Path(args.cache_out).expanduser()
+        cache_target = destination.parent.resolve() / destination.name
+        if cache_target.exists() and args.overwrite:
+            if source.samefile(cache_target):
+                raise ValueError("Cache output cannot replace the input")
+            source_evidence["replace_cache"] = str(cache_target)
+            cache_target = Path(tempfile.mkdtemp(prefix="cache-", dir=work_dir)) / "result.aglink"
+        import_options["cache_out"] = str(cache_target)
+    if args.tia_project is not None and (tia_major(source) >= 21 or not args.dry_run or args.cache_out):
         stage = Path(tempfile.mkdtemp(prefix="s7plus-plan-", dir=work_dir))
         options["cache_out"] = str(stage / "planned.aglink")
     elif args.dry_run and args.cache_out:
@@ -768,13 +967,14 @@ def s7plus_device_catalog(receipt: dict, device: str) -> tuple[dict, list]:
         raise RuntimeError("Invalid Stu device-catalog")
     if receipt.get("device_count") != len(devices) or receipt.get("total_device_count") != len(devices):
         raise RuntimeError("Incomplete Stu device-catalog")
-    targets = [row for row in devices if row.get("name") == device]
-    if len(targets) != 1:
-        raise RuntimeError(f"Expected one exact Stu device named {device!r}, found {len(targets)}")
+    def is_target(row):
+        ui = row.get("ui_path")
+        return (row.get("is_tag_device") is True and isinstance(ui, str)
+                and re.search(r"s7[ _.-]*(?:plus|\+).*\.ui$", PureWindowsPath(ui).name, re.I))
+    targets = [row for row in devices if is_target(row) and _device_matches(row, device)]
+    if len(targets) != 1 or sum(_device_matches(row, device or targets[0]["name"]) for row in devices) != 1:
+        raise RuntimeError(f"Expected one exact Stu S7Plus device named {device!r}, found {len(targets)}")
     target = targets[0]
-    path = target.get("ui_path")
-    if target.get("is_tag_device") is not True or not isinstance(path, str) or PureWindowsPath(path).name.casefold() != S7PLUS_UI:
-        raise RuntimeError(f"Stu device {device!r} does not use {S7PLUS_UI}")
     for row in devices:
         if row.get("is_tag_device") is not True:
             continue
@@ -785,16 +985,8 @@ def s7plus_device_catalog(receipt: dict, device: str) -> tuple[dict, list]:
 
 
 def s7plus_g2_driver(receipt: dict, target: dict) -> Path | None:
-    # Cold-open direction evidence applies to this exact driver and editor pair.
-    if (receipt.get("editor_image_sha256") != G2_DIRECTION_EDITOR_SHA256
-            or target.get("ui_module_loaded") is not True):
-        return None
-    try:
-        image = Path(target["ui_path"]).resolve(strict=True)
-        if sha256_file(image) == G2_DIRECTION_DRIVER_SHA256:
-            return image
-    except OSError:
-        pass
+    if target.get("ui_module_loaded") is True and target.get("ui_path"):
+        return Path(target["ui_path"]).resolve()
     return None
 
 
@@ -838,18 +1030,22 @@ def s7plus_data_catalog(call, phase: str) -> tuple[dict, bool]:
 
 
 def s7plus_channels(device: dict) -> dict:
-    channels, channel_numbers = {}, set()
+    channels, channel_numbers, positions = {}, set(), set()
     for offset, row in enumerate(device["channels"]):
         if not isinstance(row, dict):
             raise RuntimeError(f"Invalid S7Plus channel at vector index {offset}")
         tag, number = row.get("tag_name"), row.get("ch_index")
-        if (not isinstance(tag, str) or not tag or tag in channels or type(number) is not int
-                or number in channel_numbers or row.get("vector_index") != offset
+        position = row.get("vector_index")
+        if (not isinstance(tag, str) or (not tag and number != -2) or tag in channels
+                or type(number) is not int or (number != -2 and not 0 <= number <= 0x7fffffff)
+                or number in channel_numbers or type(position) is not int
+                or not 0 <= position <= 0x7fffffff or position in positions
                 or not isinstance(row.get("var_name"), str)
                 or any(type(row.get(key)) is not int for key in ("data_type", "rw_dir", "var_type"))):
             raise RuntimeError(f"Invalid or ambiguous S7Plus channel at vector index {offset}")
         channels[tag] = row
         channel_numbers.add(number)
+        positions.add(position)
     return channels
 
 
@@ -859,11 +1055,15 @@ def verify_s7plus_source(plan: dict, options: dict, source: dict) -> bool:
     alias_staged = plan.get("tia_project_alias_used")
     if alias_staged is True:
         parser_count = plan.get("native_parser_records")
-        if (not is_project or path.suffix.casefold() != ".ap21" or "cache_out" not in options
-                or plan.get("live_project_key") != AP21_ALIAS_PROJECT_KEY
-                or plan.get("root_aliases") != {AP21_ALIAS_PROJECT_KEY: "PLC"}
-                or type(parser_count) is not int or parser_count <= 0
-                or not all(row["tag"].startswith("PLC.") for row in plan["channels"])):
+        cpu, roots = plan.get("live_project_key"), plan.get("root_aliases")
+        selected = plan.get("selected_project_keys") or ([cpu] if cpu else [])
+        if (not is_project or tia_major(path) < 21 or "cache_out" not in options
+                or not isinstance(roots, dict) or not isinstance(selected, list)
+                or (cpu and cpu not in selected)
+                or not all(isinstance(k, str) and k.strip() and isinstance(roots.get(k), str)
+                           and roots[k].strip() for k in selected)
+                or type(parser_count) is not int or parser_count < int(bool(plan["channels"]))
+                or not all(root_for_tag(row["tag"], roots) in selected for row in plan["channels"])):
             raise RuntimeError("S7Plus AP21 alias lacks the verified G2 PLC root or staged cache")
     elif alias_staged is not False:
         raise RuntimeError("S7Plus plan did not declare whether it staged an AP21 alias")
@@ -893,6 +1093,7 @@ def s7plus_plan_rows(receipt: dict, options: dict, before: dict, before_vars: di
     requested = {item["tag"]: item for item in options.get("tags", [])}
     prefixes = tuple(prefix.rstrip(".") for prefix in options.get("path_prefixes", []))
     result = {}
+    created = {}
     for row in rows:
         if not isinstance(row, dict):
             raise RuntimeError("Invalid S7Plus plan row")
@@ -912,24 +1113,34 @@ def s7plus_plan_rows(receipt: dict, options: dict, before: dict, before_vars: di
             raise RuntimeError(f"S7Plus plan changed the requested binding for {tag!r}")
         if "rw_dir" in selection and selection["rw_dir"] != row["rw_dir"]:
             raise RuntimeError(f"S7Plus plan changed the requested read/write direction for {tag!r}")
+        if tag in before and before[tag]["ch_index"] == -2:
+            raise RuntimeError(f"S7Plus status slot cannot be imported: {tag!r}")
+        preserve = tag in before and options["skip_existing_channels"]
         if tag in before and tag not in placeholders and (
-            before[tag]["var_type"] != row["native_type"]
-            or any(before[tag][key] != row[key] for key in ("data_type", "rw_dir"))
+            before[tag]["var_type"] != row["native_type"] or before[tag]["data_type"] != row["data_type"]
+            or (before[tag]["rw_dir"] != row["rw_dir"] and (preserve or "rw_dir" not in selection))
         ):
             raise RuntimeError(f"S7Plus plan changed existing channel data type or direction for {tag!r}")
         previous = before.get(tag, {}).get("var_name", "")
-        preserve = tag in before and options["skip_existing_channels"]
-        if (preserve or not options["bind_variables"]) and name != previous:
+        implicit_rebind = tag in before and tag not in placeholders and "var_name" not in selection
+        if (preserve or implicit_rebind or not options["bind_variables"]) and name != previous:
             raise RuntimeError(f"S7Plus plan would alter the existing binding for {tag!r}")
         existing_var = before_vars.get(name.casefold())
+        if name and not preserve and (name.startswith("$") or (existing_var and existing_var.get("is_system"))):
+            raise RuntimeError(f"Cannot bind S7Plus channel to a system or device status variable: {name!r}")
         if options["bind_variables"] and not preserve and (
             not name or (existing_var is None and not options["auto_create_variables"])
         ):
             raise RuntimeError(f"S7Plus plan has no available binding for {tag!r}")
         if name and existing_var is not None and existing_var["native_type"] != row["native_type"]:
             raise RuntimeError(f"S7Plus plan conflicts with the variable type for {tag!r}")
-        if row["create_variable"] is not bool(name and existing_var is None):
+        key = name.casefold()
+        if key in created and created[key] != row["native_type"]:
+            raise RuntimeError(f"Incompatible shared variable for {tag!r}")
+        if row["create_variable"] is not bool(name and existing_var is None and key not in created):
             raise RuntimeError(f"S7Plus variable plan does not match the original variable catalog for {tag!r}")
+        if row["create_variable"]:
+            created[key] = row["native_type"]
         result[tag] = row
     retained_bindings = sum(bool(before[row["tag"]]["var_name"]) for row in rows
                             if options["skip_existing_channels"] and row["existing_channel"])
@@ -946,7 +1157,7 @@ def verify_s7plus_resume(path, project, device, source, options, caps, current_d
     previous = read_json(path)
     stages = previous.get("stages", {})
     if (previous.get("ok") is not False or previous.get("driver") != S7PLUS_DRIVER
-            or previous.get("device") != device or previous.get("dry_run") is not False
+            or previous.get("device") != current_dev["name"] or previous.get("dry_run") is not False
             or not isinstance(previous.get("project"), str) or Path(previous["project"]).resolve() != project
             or stages.get("source") != source
             or any(key in stages for key in ("06_compile", "07_project_save"))):
@@ -1001,7 +1212,7 @@ def verify_s7plus_resume(path, project, device, source, options, caps, current_d
             or failed.get("channels_added") != 0 or not s7plus_plan_counts_match(original_plan)
             or failed.get("channels") != original_plan["channels"]
             or any(failed.get(key) != original_plan.get(key) for key in ("live_project_key", "root_aliases", "cache_sha256"))
-            or original_plan.get("device") != device or failed.get("device") != device):
+            or original_plan.get("device") != current_dev["name"] or failed.get("device") != current_dev["name"]):
         raise RuntimeError("Recovery only accepts the verified, unsaved first-channel-batch placeholder failure")
 
     original_rows = list(s7plus_plan_rows(original_plan, options, {}, original_vars).values())
@@ -1015,7 +1226,7 @@ def verify_s7plus_resume(path, project, device, source, options, caps, current_d
     batch = failed.get("batch_size")
     committed = failed.get("variables_created")
     channels = current_dev["channels"]
-    if (type(batch) is not int or not 1 <= batch <= 4500
+    if (type(batch) is not int or not 1 <= batch <= 0x7fffffff
             or type(committed) is not int or committed != min(batch, len(original_rows))
             or len(channels) != committed or current_dev.get("bound_channel_count") != 0):
         raise RuntimeError("Current recovery channel/variable count is not the original partial batch")
@@ -1062,16 +1273,19 @@ def s7plus_channel_readback(before_dev, after_dev, plan, before_other, after_oth
         prior = before.get(tag)
         intended = plan.get(tag)
         if prior is not None:
-            stable = ("vector_index", "ch_index", "extra_name", "data_type", "rw_dir", "comment")
+            stable = ("vector_index", "ch_index", "extra_name", "data_type", "comment")
+            preserve = intended is None or prior["ch_index"] == -2
+            if preserve:
+                stable += ("rw_dir",)
             if any(prior.get(key) != actual.get(key) for key in stable):
                 issues.append(f"Existing channel metadata or index changed: {tag}")
-            if prior["var_name"] != actual["var_name"] or prior["var_type"] != actual["var_type"]:
+            if prior["var_type"] != actual["var_type"] or (preserve and prior["var_name"] != actual["var_name"]):
                 issues.append(f"Existing channel binding changed: {tag}")
         if intended is not None:
             if (actual["var_type"] != intended["native_type"]
                     or any(intended[key] != actual[key] for key in ("data_type", "rw_dir", "var_name"))):
                 issues.append(f"Channel type, direction or binding does not match plan: {tag}")
-    stable_device = ("name", "model", "parent_name", "depth", "native_class", "ui_path", "channels")
+    stable_device = ("name", "model", "parent_name", "full_path", "depth", "native_class", "ui_path", "channels")
     if any(before_dev.get(key) != after_dev.get(key) for key in stable_device[:-1]):
         issues.append("Target device identity changed")
     if [[row.get(key) for key in stable_device] for row in before_other] != [
@@ -1125,6 +1339,11 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
     try:
         options, import_options, source = s7plus_options(args, work_dir)
         stages["source"] = source
+        if source.get("empty_selection"):
+            report.update(ok=True, status="no_changes", write_attempted=False)
+            write_json(work_dir / "online_sync_report.json", report)
+            print(json.dumps(report, ensure_ascii=False))
+            return 0
         if not project.is_file() or project.suffix.casefold() != ".mcs":
             raise ValueError("Specify the authorized Stu .MCS target with --project")
         conn_path = Path(args.connection).resolve()
@@ -1158,7 +1377,11 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
         caps = call("capabilities", "01_capabilities")
         required = ["device-catalog", "data-catalog", DEVICE_S7PLUS_PLAN_COMMAND]
         if not args.dry_run:
-            required += [DEVICE_S7PLUS_IMPORT_COMMAND, "compile", "project-save"]
+            required.append(DEVICE_S7PLUS_IMPORT_COMMAND)
+            if not args.no_compile:
+                required.append("compile")
+            if not args.no_save:
+                required.append("project-save")
         for op in required:
             state = caps.get("features", {}).get(op, {}).get("state")
             if state != "located":
@@ -1166,13 +1389,12 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
         catalog = {"include_channels": True}
         before_dev_receipt = call("device-catalog", "02_device_catalog_before", catalog)
         before_dev, before_other = s7plus_device_catalog(before_dev_receipt, args.device)
+        report["device"] = before_dev["name"]
+        args.device = options["device"] = import_options["device"] = args.device or before_dev["name"]
         g2_driver = s7plus_g2_driver(before_dev_receipt, before_dev)
         native_direction = args.s7plus_direction_policy == "native"
         tags = options.get("tags", [])
         narrowed = sum(row.get("rw_dir") == 0 for row in tags)
-        if g2_driver is not None and narrowed and not native_direction and not args.dry_run:
-            raise RuntimeError("Verified G2 restores rw_dir=2 on cold open. Explicitly select eligible tags with "
-                               "--s7plus-direction-policy native to accept that direction")
         if native_direction and tags:
             selection = [{key: value for key, value in row.items() if key != "rw_dir"} for row in tags]
             options["tags"] = import_options["tags"] = selection
@@ -1184,13 +1406,15 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
                 "selectors_using_native_direction": sum("rw_dir" in row for row in tags) if native_direction else 0,
             }
         if g2_driver is not None:
-            stages["direction_policy"].update(
-                driver_sha256=G2_DIRECTION_DRIVER_SHA256,
-                editor_image_sha256=G2_DIRECTION_EDITOR_SHA256,
-                expected_cold_open_rw_dir=G2_NATIVE_RW_DIR,
-            )
+            stages["direction_policy"]["editor_image_sha256"] = before_dev_receipt.get("editor_image_sha256")
         before_vars, data_dirty = s7plus_data_catalog(call, "03_data_catalog_before")
         before_channels = s7plus_channels(before_dev)
+        if not getattr(args, "skip_existing_channels", False) and any(
+            row["tag"] in before_channels and any(
+                key in row and row[key] != before_channels[row["tag"]][key] for key in ("rw_dir", "var_name")
+            ) for row in options.get("tags", [])
+        ):
+            options["skip_existing_channels"] = import_options["skip_existing_channels"] = False
         compare_dev, compare_other = before_dev, before_other
         original_plan = None
         placeholders = ()
@@ -1204,12 +1428,15 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
             placeholders = before_channels.keys()
             options["skip_existing_channels"] = import_options["skip_existing_channels"] = False
         plan = call(DEVICE_S7PLUS_PLAN_COMMAND, "04_device_s7plus_plan", options)
-        expected = s7plus_plan_rows(plan, options, before_channels, before_vars, placeholders)
-        if native_direction or g2_driver is not None:
+        if narrow_plan(plan, args, source, options, import_options, before_vars):
+            digest = plan["cache_sha256"]
+            plan = call(DEVICE_S7PLUS_PLAN_COMMAND, "04b_selected_plan", options)
+            if plan.get("cache_sha256") != digest:
+                raise RuntimeError("S7Plus cache changed during selection")
+        expected = s7plus_plan_rows(plan, options, before_channels, before_vars, placeholders,
+                                    require_available=not args.dry_run)
+        if plan.get("driver_location") and (native_direction or g2_driver is not None):
             s7plus_verify_loaded_driver(plan, Path(before_dev["ui_path"]).resolve())
-        if g2_driver is not None and (native_direction or not narrowed):
-            if any(row["rw_dir"] != G2_NATIVE_RW_DIR for row in expected.values()):
-                raise RuntimeError("Verified G2 plan contains a selected direction other than native rw_dir=2")
         if original_plan is not None:
             fields = ("tag", "var_name", "native_type", "data_type", "rw_dir")
             expected_rows = [tuple(row[key] for key in fields) for row in original_plan["channels"]]
@@ -1227,12 +1454,18 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
             if args.tia_project is not None:
                 export_verified_cache(Path(options["cache_out"]), Path(import_options["cache_out"]), plan["cache_sha256"])
             stages["cache_out"] = {"path": import_options["cache_out"], "sha256": plan["cache_sha256"]}
-        if not args.dry_run:
-            if before_dev_receipt.get("device_doc_dirty") != 0 or (data_dirty and original_plan is None):
+        if not args.dry_run and not expected:
+            report.update(status="no_changes", write_attempted=False)
+        if not args.dry_run and expected:
+            if not args.allow_dirty and (before_dev_receipt.get("device_doc_dirty") != 0 or (data_dirty and original_plan is None)):
                 raise RuntimeError("Stu device or data module already has unsaved changes")
             if "project_file" in options:
                 import_options.pop("project_file")
                 import_options["cache_file"] = options["cache_out"]
+            if not args.no_compile:
+                initial_compile = call("compile", "04c_compile_before")
+                compile_delta(initial_compile, initial_compile)
+                stages["04c_compile_before"] = initial_compile
             applied = call(DEVICE_S7PLUS_IMPORT_COMMAND, "05_device_s7plus_import", import_options)
             if (applied.get("status") != "imported_unsaved" or not s7plus_plan_counts_match(applied)
                     or applied.get("saved") is not False or applied.get("native_result_may_be_partial") is not False
@@ -1265,12 +1498,13 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
             if args.cache_out:
                 verify_cache_output(applied, Path(import_options["cache_out"]), plan["cache_sha256"])
                 stages["cache_out"] = {"path": import_options["cache_out"], "sha256": plan["cache_sha256"]}
-            compiled = call("compile", "06_compile")
-            stages["06_compile"] = compiled
-            if (compiled.get("native_compile_verified") is not True
-                    or type(compiled.get("errors")) is not int or compiled["errors"] != 0):
-                raise RuntimeError("F4 did not verify zero errors: " + (
-                    compiled.get("first_error_message") or str(compiled.get("errors"))))
+            if not args.no_compile:
+                compiled = call("compile", "06_compile")
+                stages["06_compile"] = compiled
+                stages["compile_delta"] = compile_delta(initial_compile, compiled)
+                report["native_compile_verified"] = compiled.get("native_compile_verified") is True
+            else:
+                report["native_compile_verified"] = False
             before_save_dev, before_save_other = s7plus_device_catalog(
                 call("device-catalog", "06b_device_catalog_before_save", catalog), args.device)
             before_save = s7plus_channel_readback(compare_dev, before_save_dev, expected, compare_other, before_save_other)
@@ -1278,18 +1512,25 @@ def cmd_s7plus_sync(args: argparse.Namespace) -> int:
             if not before_save["readback_ok"]:
                 raise RuntimeError("S7Plus channel readback after F4 did not match the plan; project was not saved")
             create = original_plan is not None or any(row["create_variable"] for row in expected.values())
-            save = call("project-save", "07_project_save", {"save_device": True, "save_data": create})
-            if (save.get("project_saved") is not True or save.get("device_module_saved") is not True
-                    or create and save.get("data_module_saved") is not True
-                    or any(save.get(key) is not False for key in ("device_dirty_after", "data_dirty_after", "root_dirty_after"))):
-                stages["07_project_save"]["failure"] = save
-                raise RuntimeError("Stu did not verify the expected project/module saves and clean dirty flags")
+            if args.no_save:
+                report.update(saved=False, status="imported_unsaved")
+            else:
+                save = call("project-save", "07_project_save", {"save_device": True, "save_data": create})
+                if (save.get("project_saved") is not True or save.get("device_module_saved") is not True
+                        or create and save.get("data_module_saved") is not True
+                        or any(save.get(key) is not False for key in ("device_dirty_after", "data_dirty_after", "root_dirty_after"))):
+                    stages["07_project_save"]["failure"] = save
+                    raise RuntimeError("Stu did not verify the expected project/module saves and clean dirty flags")
             after_dev, after_other = s7plus_device_catalog(call("device-catalog", "08_device_catalog_after", catalog), args.device)
             after_vars, _ = s7plus_data_catalog(call, "09_data_catalog_after")
             result = s7plus_readback(compare_dev, after_dev, expected, before_vars, after_vars, compare_other, after_other)
             stages["readback_verify"] = result
             if not result["readback_ok"]:
                 raise RuntimeError("S7Plus channel and variable readback did not match the plan")
+        if source.get("replace_cache") and "cache_out" in stages:
+            destination = Path(source["replace_cache"])
+            export_verified_cache(Path(stages["cache_out"]["path"]), destination, plan["cache_sha256"], overwrite=True)
+            stages["cache_out"]["path"] = str(destination)
         report["ok"] = True
     except Exception as exc:
         report["errors"].append(str(exc))
@@ -1335,7 +1576,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--prepare-empty-g2", metavar="ABSOLUTE_MCP",
                         help="仅限 Pro 零通道 G2 隔离副本。重复指定该副本绝对路径，授权先原厂保存并释放驱动前端，禁与 --dry-run 同用")
     p_sync.add_argument("--project", required=True, help="已打开的目标 .MCS 或 .MCP 隔离副本路径")
-    p_sync.add_argument("--device", default="设备0", help="目标设备名（默认 设备0）")
+    p_sync.add_argument("--device", default="", help="目标设备名，单一匹配时自动选择")
+    p_sync.add_argument("--reuse-existing-obj", action="store_true")
+    p_sync.add_argument("--overwrite", "--force", action="store_true")
     p_sync.add_argument("--out-dir", required=True, help="运行证据输出目录")
     p_sync.add_argument("--xml", help="直接指定 FreeTag XML 路径（跳过 PLC 导出）")
     p_sync.add_argument("--ifa-addr", help="连接运行中的汇川 iFA OpenApi 导出 XML")
@@ -1348,11 +1591,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--plc-export-script", default=str(DEFAULT_PLC_EXPORT_SCRIPT), help="plc_export_tags.py 路径")
     p_sync.add_argument("--tia-project", nargs="?", const="", metavar="AP_FILE",
                         help="Siemens TIA .ap* 完整工程中的项目文件。不带路径时选取已核验的最新只读副本")
+    p_sync.add_argument("--tia-plc", "--cpu", help="目标 PLC 名称或站点/CPU")
     p_sync.add_argument("--aglink-cache", help="Siemens 原生 AGLink 缓存，和 --tia-project 互斥")
     p_sync.add_argument("--cache-out", help="Siemens 输出新 AGLink 缓存的路径")
     p_sync.add_argument("--include-udts", action="store_true", help="Siemens 包含已解析的 UDT 成员")
     p_sync.add_argument("--path-prefix", action="append", help="Siemens 按原生路径前缀过滤，可重复")
-    p_sync.add_argument("--batch-size", type=int, help="Siemens 单批最多新增的通道，默认 2000，范围 1..4500")
+    p_sync.add_argument("--batch-size", type=int, help="Siemens 单批最多新增的通道，默认 2000，须为正整数")
     p_sync.add_argument("--dry-run", action="store_true", help="Siemens 只读目录和计划")
     p_sync.add_argument("--s7plus-direction-policy", choices=["native"],
                         help="按实际驱动计划核对方向，Stu G2 可采用已验证的冷开读写方向")
